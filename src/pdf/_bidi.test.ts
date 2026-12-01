@@ -1,0 +1,121 @@
+import { describe, expect, it } from "vitest";
+import { type BidiClass, bidiClass, bidiLevels, hasRtl, mirrored, visualOrder } from "./_bidi.js";
+
+const levelsOf = (text: string, rtl: boolean) => {
+  const chars = [...text];
+  return bidiLevels({
+    classes: chars.map((c) => bidiClass(c.codePointAt(0) as number)),
+    chars,
+    rtl,
+  });
+};
+/** What a line looks like, left to right. */
+const seen = (text: string, rtl: boolean) => {
+  const chars = [...text];
+  const levels = levelsOf(text, rtl);
+  return visualOrder(levels)
+    .map((i) => (levels[i] % 2 === 1 ? mirrored(chars[i]) : chars[i]))
+    .join("");
+};
+
+describe("bidi levels", () => {
+  // Lines of BidiCharacterTest-18.0.0.txt: characters, paragraph direction, levels, order.
+  // The whole file and BidiTest.txt (605,201 cases) pass as well; they are too large to keep here.
+  it.each([
+    "0061 0028 0062 0029 0331;1;2 2 2 2 2;0 1 2 3 4",
+    "0028 0061 0029 0062 0028 2680 05D0 0029;0;0 0 0 0 0 0 1 0;0 1 2 3 4 5 6 7",
+    "0028 0028 0029 2680 0061 05D0 0029 2681;1;1 1 1 1 2 1 1 1;7 6 5 4 3 2 1 0",
+    "0028 0029 05D0 005B 2680 05D1 005D 05D2;0;0 0 1 1 1 1 1 1;0 1 7 6 5 4 3 2",
+    "0061 0028 005B 0062 005D 2680 0063 0029;1;2 2 2 2 2 2 2 2;0 1 2 3 4 5 6 7",
+    "2680 0028 0061 05D0 005B 2681 0029 005D;0;0 0 0 1 0 0 0 0;0 1 2 3 4 5 6 7",
+    "0028 0061 05D0 0028 2680 0029;1;1 2 1 1 1 1;5 4 3 2 1 0",
+    "05D0 0028 0029 05D1 005D 2680;0;1 1 1 1 0 0;3 2 1 0 4 5",
+    "0028 05D0 0028 005B 0061 005D 0029;1;1 1 1 1 2 1 1;6 5 4 3 2 1 0",
+  ])("%s", (line) => {
+    const [codes, rtl, levels, order] = line.split(";");
+    const text = String.fromCodePoint(...codes.split(" ").map((c) => Number.parseInt(c, 16)));
+    const got = levelsOf(text, rtl === "1");
+    expect([...got].join(" ")).toBe(levels);
+    expect(visualOrder(got).join(" ")).toBe(order);
+  });
+
+  it("keeps numbers left to right inside right-to-left text", () => {
+    expect(seen("אב 15/11/2026 גד", true)).toBe("דג 15/11/2026 בא");
+    expect(seen("אב 1,250.50 גד", true)).toBe("דג 1,250.50 בא");
+    expect(seen("ا١٢ب", true)).toBe("ب١٢ا");
+  });
+
+  it("turns brackets with the text, and keeps Latin words in order", () => {
+    expect(seen("אב (גד) ה", true)).toBe("ה (דג) בא");
+    expect(seen("אב Alpha Ltd גד", true)).toBe("דג Alpha Ltd בא");
+    expect(seen("see (אב גד) end", false)).toBe("see (דג בא) end");
+  });
+
+  it("obeys embeddings, overrides and isolates", () => {
+    expect([...levelsOf("a\u202eb c\u202cd", false)]).toEqual([0, 0, 1, 1, 1, 1, 0]);
+    expect([...levelsOf("א\u2066a b\u2069ב", true)]).toEqual([1, 1, 2, 2, 2, 1, 1]);
+    // the mark makes the full stop part of the Hebrew text
+    expect(seen("אב.\u200f", false).replace("\u200f", "")).toBe(".בא");
+    expect(seen("אב.", false)).toBe("בא.");
+  });
+
+  it("signs of a run marked right-to-left go with its letters, not those between Latin ones", () => {
+    const run = (text: string) => {
+      const chars = [...text];
+      const classes = chars.map((c) => bidiClass(c.codePointAt(0) as number));
+      const levels = bidiLevels({ classes, chars, rtl: false, forced: chars.map(() => true) });
+      return visualOrder(levels)
+        .map((i) => (levels[i] % 2 === 1 ? mirrored(chars[i]) : chars[i]))
+        .join("");
+    };
+    expect(run("אב.")).toBe(".בא");
+    expect(run("(אב)")).toBe("(בא)");
+    expect(run("Alpha Ltd")).toBe("Alpha Ltd");
+  });
+
+  it("knows the classes of letters, digits and signs", () => {
+    const want: Array<[string, BidiClass]> = [
+      ["a", "L"],
+      ["Я", "L"],
+      ["漢", "L"],
+      ["א", "R"],
+      ["ب", "AL"],
+      ["5", "EN"],
+      ["٥", "AN"],
+      ["۵", "EN"],
+      ["+", "ES"],
+      ["%", "ET"],
+      ["€", "ET"],
+      [":", "CS"],
+      ["،", "CS"],
+      ["؟", "AL"],
+      ["\u064b", "NSM"],
+      [" ", "WS"],
+      ["—", "ON"],
+      ["(", "ON"],
+      ["😀", "ON"],
+      ["\u200f", "R"],
+      ["\u200d", "BN"],
+    ];
+    for (const [c, cls] of want)
+      expect([c, bidiClass(c.codePointAt(0) as number)]).toEqual([c, cls]);
+    expect(hasRtl("plain текст 漢字")).toBe(false);
+    expect(hasRtl("a א")).toBe(true);
+  });
+
+  it("finishes on hostile input", () => {
+    const many = (c: BidiClass, n: number): BidiClass[] => Array.from({ length: n }, () => c);
+    const started = performance.now();
+    expect(bidiLevels({ classes: many("RLE", 20_000), rtl: false })).toHaveLength(20_000);
+    expect(bidiLevels({ classes: many("FSI", 20_000), rtl: true })).toHaveLength(20_000);
+    for (const text of [
+      "(".repeat(20_000),
+      "()".repeat(10_000),
+      "([א".repeat(7000),
+      "א)".repeat(9000),
+    ]) {
+      levelsOf(text, true);
+    }
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+});

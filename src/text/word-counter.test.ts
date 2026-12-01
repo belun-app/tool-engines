@@ -3,6 +3,15 @@ import { segmentGraphemes } from "../_graphemes.js";
 import { countCharacters } from "./character-counter.js";
 import { countWords, minutesFor, readingNorms, targetProgress } from "./word-counter.js";
 
+describe("targetProgress with the exam unit", () => {
+  it("measures the exam count, not the plain one", () => {
+    const r = countWords("В 1812 году.");
+    expect(r.words).toBe(3);
+    expect(targetProgress(r, 150, "exam", 2)).toMatchObject({ used: 2, left: 148, over: false });
+    expect(targetProgress(r, 2, "exam", 2)).toMatchObject({ reached: true, over: false });
+  });
+});
+
 describe("countWords", () => {
   it("returns the all-zero result for empty input", () => {
     const r = countWords("");
@@ -98,16 +107,17 @@ describe("countWords", () => {
     expect(countWords("123").syllables).toBe(0);
   });
 
-  it("uses the Words to Minutes norms: 238 wpm EN / 184 wpm RU silent, 140 wpm aloud", () => {
+  it("uses the Words to Minutes norms: 238 / 252 wpm silent, 140 / 120 wpm aloud (EN / RU)", () => {
     expect(readingNorms("en")).toEqual({ readingWpm: 238, speakingWpm: 140 });
-    expect(readingNorms("ru")).toEqual({ readingWpm: 184, speakingWpm: 140 });
+    expect(readingNorms("ru")).toEqual({ readingWpm: 252, speakingWpm: 120 });
     const words = (n: number) => Array.from({ length: n }, () => "word").join(" ");
     expect(countWords(words(238)).readingTimeMinutes).toBe(1);
     expect(countWords(words(239)).readingTimeMinutes).toBe(2);
-    expect(countWords(words(184), "ru").readingTimeMinutes).toBe(1);
-    expect(countWords(words(185), "ru").readingTimeMinutes).toBe(2);
+    expect(countWords(words(252), "ru").readingTimeMinutes).toBe(1);
+    expect(countWords(words(253), "ru").readingTimeMinutes).toBe(2);
     expect(countWords(words(140)).speakingTimeMinutes).toBe(1);
-    expect(countWords(words(141), "ru").speakingTimeMinutes).toBe(2);
+    expect(countWords(words(120), "ru").speakingTimeMinutes).toBe(1);
+    expect(countWords(words(121), "ru").speakingTimeMinutes).toBe(2);
     expect(minutesFor(0, 238)).toBe(0);
     expect(minutesFor(1, 238)).toBe(1);
   });
@@ -116,6 +126,34 @@ describe("countWords", () => {
     const r = countWords("abc 12345");
     expect(r.digits).toBe(5);
     expect(r.averageWordLength).toBe(4);
+  });
+
+  // Review finding: rounded to one decimal, printed with two.
+  it("rounds the averages to two decimals", () => {
+    // 26 letters in 9 words, 9 words in 2 sentences; 14 words in 3 sentences.
+    expect(countWords("The cat sat on the mat. The dog ran!").averageWordLength).toBe(2.89);
+    expect(countWords("w w w w w. W w w w w. W w w w.").averageSentenceWords).toBe(4.67);
+  });
+
+  it("counts syllables of accented words", () => {
+    expect(countWords("naïve café résumé").syllables).toBe(7);
+  });
+
+  it("counts the sentences and the longest one past abbreviations", () => {
+    const r = countWords("Mr. Brown went to the U.S. in 1999. He came back.");
+    expect(r.sentences).toBe(2);
+    expect(r.longestSentenceWords).toBe(8);
+    expect(r.averageSentenceWords).toBe(5.5);
+  });
+
+  it("tells text without spaces between words", () => {
+    expect(countWords("日本語のテキストです。これは二つ目の文。")).toMatchObject({
+      words: 1,
+      sentences: 2,
+      unspaced: true,
+    });
+    expect(countWords("Plain text.").unspaced).toBe(false);
+    expect(countWords("").unspaced).toBe(false);
   });
 
   it("does not throw on a large input", () => {

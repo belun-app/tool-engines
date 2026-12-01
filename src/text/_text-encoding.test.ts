@@ -1,0 +1,56 @@
+import { describe, expect, it } from "vitest";
+import { decodeTextBytes, guessWindows } from "./_text-encoding.js";
+
+/** Encodes А–я, Ё, ё and Latin-1 text; a Cyrillic letter takes its Windows-1251 byte. */
+const cp = (text: string) =>
+  Uint8Array.from(text, (ch) => {
+    const c = ch.charCodeAt(0);
+    if (c >= 0x410 && c <= 0x44f) return c - 0x350;
+    if (c === 0x401) return 0xa8;
+    if (c === 0x451) return 0xb8;
+    return c;
+  });
+
+describe("guessWindows", () => {
+  it.each([
+    ["Привет мир", "windows-1251"],
+    ["ДА", "windows-1251"],
+    ["Ёлка и ёж", "windows-1251"],
+    ["Текст с Latin words and URL https://belun.app/ внутри", "windows-1251"],
+    ["a café", "windows-1252"],
+    ["Über den Wäldern", "windows-1252"],
+    ["déjà vu à la carte", "windows-1252"],
+  ])("%s → %s", (text, encoding) => {
+    expect(guessWindows(cp(text))).toBe(encoding);
+  });
+
+  it("does not guess when there is nothing to judge by", () => {
+    expect(guessWindows(cp("plain ASCII"))).toBeNull();
+    expect(guessWindows(new Uint8Array([0x61, 0x20, 0xe0, 0x20, 0x62]))).toBeNull();
+    expect(guessWindows(new Uint8Array())).toBeNull();
+  });
+});
+
+describe("decodeTextBytes", () => {
+  // Review finding: a Windows-1251 file opened as mojibake on the English page.
+  it("reads Windows-1251 and Windows-1252 whatever the page falls back to", () => {
+    for (const fallback of ["windows-1251", "windows-1252"] as const) {
+      expect(decodeTextBytes(cp("Привет мир"), fallback)).toBe("Привет мир");
+      expect(decodeTextBytes(cp("a café"), fallback)).toBe("a café");
+    }
+  });
+
+  it("falls back to the encoding of the page for a lone letter", () => {
+    const lone = new Uint8Array([0x61, 0x20, 0xe0, 0x20, 0x62]);
+    expect(decodeTextBytes(lone, "windows-1252")).toBe("a à b");
+    expect(decodeTextBytes(lone, "windows-1251")).toBe("a а b");
+  });
+
+  it("keeps UTF-8 and UTF-16 with a mark", () => {
+    expect(decodeTextBytes(new TextEncoder().encode("Привет, café"), "windows-1252")).toBe(
+      "Привет, café",
+    );
+    expect(decodeTextBytes(new Uint8Array([0xff, 0xfe, 0x1f, 0x04]), "windows-1252")).toBe("П");
+    expect(decodeTextBytes(new Uint8Array([0xfe, 0xff, 0x04, 0x1f]), "windows-1252")).toBe("П");
+  });
+});

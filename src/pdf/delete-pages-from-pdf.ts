@@ -199,10 +199,19 @@ export async function deletePdfPages(
   const plan = planDeletion(options.pages ?? "", pageCount);
   if (!plan.ok) return { ...EMPTY_RESULT, originalPages: pageCount, error: plan.error };
 
-  const bytes = buildPdf(
-    doc,
-    plan.kept.map((p) => ({ index: p - 1 })),
-  );
+  let bytes: Uint8Array;
+  try {
+    bytes = buildPdf(
+      doc,
+      plan.kept.map((p) => ({ index: p - 1 })),
+    );
+  } catch {
+    return {
+      ...EMPTY_RESULT,
+      originalPages: pageCount,
+      error: "removing pages failed — the file may be malformed",
+    };
+  }
 
   return {
     ok: true,

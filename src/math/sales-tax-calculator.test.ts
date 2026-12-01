@@ -1,14 +1,21 @@
 import { describe, expect, it } from "vitest";
 import {
   MAX_AMOUNT,
+  US_RATES_SOURCE,
+  US_SALES_TAX_RATES,
   addSalesTax,
   calculateSalesTax,
   combineTaxRates,
+  discountedSale,
+  findUsState,
   isPlausibleRate,
   removeSalesTax,
+  reverseTaxTable,
   round2,
   splitTaxAmount,
   taxRateFromPrices,
+  usStateRange,
+  usStatesByCombined,
 } from "./sales-tax-calculator.js";
 
 describe("addSalesTax", () => {
@@ -186,6 +193,46 @@ describe("rounding, reverse mode and rate checks", () => {
     expect(addSalesTax(MAX_AMOUNT, 10).valid).toBe(true);
   });
 
+  it("keeps the cents of amounts of 10 billion and more", () => {
+    expect(addSalesTax(12345678901.23, 0).netAmount).toBe(12345678901.23);
+    // 98 765 432 109.87 × 22% = 21 728 395 064.1714
+    expect(addSalesTax(98765432109.87, 22)).toMatchObject({
+      netAmount: 98765432109.87,
+      taxAmount: 21728395064.17,
+      grossAmount: 120493827174.04,
+    });
+    expect(removeSalesTax(120493827174.04, 22)).toMatchObject({
+      netAmount: 98765432109.87,
+      taxAmount: 21728395064.17,
+      grossAmount: 120493827174.04,
+    });
+    expect(addSalesTax(1234567890.12, 22).grossAmount).toBe(1506172825.95);
+    expect(taxRateFromPrices(98765432109.87, 120493827174.04)).toMatchObject({
+      ratePercent: 22,
+      taxAmount: 21728395064.17,
+    });
+    const sale = discountedSale({
+      price: 98765432109.87,
+      discount: 0.01,
+      discountIsPercent: false,
+      kind: "store",
+      ratePercent: 0,
+    });
+    expect(sale.netAmount).toBe(98765432109.86);
+    expect(splitTaxAmount(98765432109.87, [10, 12])).toEqual([9876543210.99, 11851851853.18]);
+  });
+
+  it("is exact to the cent against integer arithmetic up to the declared limit", () => {
+    for (let i = 1; i <= 2000; i++) {
+      const cents = Math.floor((MAX_AMOUNT * 100 * i) / 2000) - 7 * i;
+      const tax = Number((BigInt(cents) * 8875n + 50000n) / 100000n);
+      const r = addSalesTax(cents / 100, 8.875);
+      expect(Math.round(r.netAmount * 100)).toBe(cents);
+      expect(Math.round(r.taxAmount * 100)).toBe(tax);
+      expect(Math.round(r.grossAmount * 100)).toBe(cents + tax);
+    }
+  });
+
   it("tells plausible rates from typos", () => {
     expect(isPlausibleRate(22)).toBe(true);
     expect(isPlausibleRate(0)).toBe(true);
@@ -193,5 +240,141 @@ describe("rounding, reverse mode and rate checks", () => {
     expect(isPlausibleRate(-5)).toBe(false);
     expect(isPlausibleRate(5000)).toBe(false);
     expect(isPlausibleRate(Number.NaN)).toBe(false);
+  });
+});
+
+describe("US_SALES_TAX_RATES", () => {
+  it("has the 50 states and D.C., each code once", () => {
+    expect(US_SALES_TAX_RATES).toHaveLength(51);
+    expect(new Set(US_SALES_TAX_RATES.map((s) => s.code)).size).toBe(51);
+    expect(findUsState("dc")?.name).toBe("District of Columbia");
+  });
+
+  it("combined is state + average local, to the published two decimals", () => {
+    for (const s of US_SALES_TAX_RATES) {
+      // NJ: published local average is -0.02 (Salem County), stored as 0.
+      const local = s.code === "NJ" ? -0.02 : s.avgLocal;
+      expect(Math.abs(s.state + local - s.combined), s.code).toBeLessThanOrEqual(0.0051);
+      expect(s.avgLocal, s.code).toBeGreaterThanOrEqual(0);
+      expect(s.maxLocal, s.code).toBeGreaterThanOrEqual(s.avgLocal);
+    }
+  });
+
+  it("keeps the statutory third decimal where a state has one", () => {
+    expect(findUsState("MN")?.state).toBe(6.875);
+    expect(findUsState("NJ")?.state).toBe(6.625);
+    expect(findUsState("MO")?.state).toBe(4.225);
+    expect(findUsState("NM")?.state).toBe(4.875);
+    expect(findUsState("CA")?.state).toBe(7.25);
+    expect(findUsState("TX")?.state).toBe(6.25);
+  });
+
+  it("the no-statewide-tax states are AK, DE, MT, NH, OR; only Alaska has local tax", () => {
+    const zero = US_SALES_TAX_RATES.filter((s) => s.state === 0).map((s) => s.code);
+    expect(zero.sort()).toEqual(["AK", "DE", "MT", "NH", "OR"]);
+    expect(US_SALES_TAX_RATES.filter((s) => s.state === 0 && s.combined > 0)).toHaveLength(1);
+  });
+
+  it("ranks Louisiana highest combined and Tennessee second", () => {
+    const ranked = usStatesByCombined();
+    expect(ranked[0]?.code).toBe("LA");
+    expect(ranked[1]?.code).toBe("TN");
+    expect(ranked.at(-1)?.combined).toBe(0);
+  });
+
+  it("usStateRange spans state rate, average and local maximum", () => {
+    const tx = findUsState("TX");
+    expect(tx && usStateRange(tx)).toEqual({ min: 6.25, typical: 8.2, max: 8.25 });
+    const mn = findUsState("MN");
+    expect(mn && usStateRange(mn)).toEqual({ min: 6.875, typical: 8.135, max: 9.875 });
+  });
+
+  it("New Jersey: half the state rate in part of the state, never above the state rate", () => {
+    // NJ Division of Taxation: 3.3125% in Salem County and Urban Enterprise Zones, 6.625% else.
+    const nj = findUsState("NJ");
+    expect(nj && usStateRange(nj)).toEqual({ min: 3.3125, typical: 6.625, max: 6.625 });
+    expect(nj?.reduced).toBe((nj?.state ?? 0) / 2);
+    const others = US_SALES_TAX_RATES.filter((s) => s.code !== "NJ");
+    expect(others.filter((s) => s.reduced !== undefined)).toEqual([]);
+    // Only New Jersey is published with an average below its state rate.
+    expect(others.filter((s) => s.combined < s.state - 0.0051)).toEqual([]);
+  });
+
+  it("names its source and date", () => {
+    expect(US_RATES_SOURCE.asOf).toBe("2026-07-01");
+    expect(US_RATES_SOURCE.url).toMatch(/^https:\/\/taxfoundation\.org\//);
+  });
+});
+
+describe("discountedSale", () => {
+  const base = { price: 100, discount: 20, discountIsPercent: true, ratePercent: 8 } as const;
+
+  it("store discount: tax on the reduced price (100, 20% off, 8% -> 86.40)", () => {
+    expect(discountedSale({ ...base, kind: "store" })).toEqual({
+      price: 100,
+      discount: 20,
+      netAmount: 80,
+      taxableAmount: 80,
+      taxAmount: 6.4,
+      grossAmount: 86.4,
+      ratePercent: 8,
+      valid: true,
+    });
+  });
+
+  it("manufacturer coupon: tax on the full price (-> 88.00)", () => {
+    const r = discountedSale({ ...base, kind: "manufacturer" });
+    expect([r.netAmount, r.taxableAmount, r.taxAmount, r.grossAmount]).toEqual([80, 100, 8, 88]);
+  });
+
+  it("an amount off works like a percent off", () => {
+    const r = discountedSale({ ...base, discount: 15, discountIsPercent: false, kind: "store" });
+    expect([r.discount, r.netAmount, r.taxAmount, r.grossAmount]).toEqual([15, 85, 6.8, 91.8]);
+  });
+
+  it("net + tax always equals the total, with half-cents rounded up", () => {
+    // 19.99 with 15% off = 2.9985 -> 3.00 off, 16.99 net; tax 7.25% = 1.2318 -> 1.23
+    const r = discountedSale({
+      price: 19.99,
+      discount: 15,
+      discountIsPercent: true,
+      kind: "store",
+      ratePercent: 7.25,
+    });
+    expect([r.discount, r.netAmount, r.taxAmount, r.grossAmount]).toEqual([3, 16.99, 1.23, 18.22]);
+  });
+
+  it("no discount is the plain add-tax result", () => {
+    const r = discountedSale({ ...base, discount: 0, kind: "store" });
+    const plain = addSalesTax(100, 8);
+    expect([r.netAmount, r.taxAmount, r.grossAmount]).toEqual([
+      plain.netAmount,
+      plain.taxAmount,
+      plain.grossAmount,
+    ]);
+  });
+
+  it("100% off a store item is free; a manufacturer coupon still leaves the tax", () => {
+    expect(discountedSale({ ...base, discount: 100, kind: "store" }).grossAmount).toBe(0);
+    expect(discountedSale({ ...base, discount: 100, kind: "manufacturer" }).grossAmount).toBe(8);
+  });
+
+  it("rejects typos instead of clamping them", () => {
+    expect(discountedSale({ ...base, discount: 120, kind: "store" }).valid).toBe(false);
+    expect(
+      discountedSale({ ...base, discount: 150, discountIsPercent: false, kind: "store" }).valid,
+    ).toBe(false);
+    expect(discountedSale({ ...base, discount: -5, kind: "store" }).valid).toBe(false);
+    expect(discountedSale({ ...base, discount: Number.NaN, kind: "store" }).valid).toBe(false);
+    expect(discountedSale({ ...base, price: -1, kind: "store" }).valid).toBe(false);
+  });
+});
+
+describe("reverseTaxTable", () => {
+  it("each row is removeSalesTax and adds up", () => {
+    const rows = reverseTaxTable([100, 107.25, 54.13], 8.25);
+    expect(rows[0]).toEqual({ total: 100, net: 92.38, tax: 7.62 });
+    expect(rows[2]).toEqual({ total: 54.13, net: 50, tax: 4.13 });
+    for (const r of rows) expect(round2(r.net + r.tax)).toBe(r.total);
   });
 });

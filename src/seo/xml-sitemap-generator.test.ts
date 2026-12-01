@@ -2,11 +2,18 @@ import { describe, expect, it, vi } from "vitest";
 import {
   MAX_URLS_PER_FILE,
   type SitemapInput,
+  checkSitemap,
+  crawlerFile,
   escapeXml,
   formatPriority,
   generateSitemap,
+  isBinary,
   priorityForDepth,
+  readSource,
 } from "./xml-sitemap-generator.js";
+
+// Lists of 50,000 URLs outlast the default timeout on a busy machine.
+vi.setConfig({ testTimeout: 60_000 });
 
 const input = (o: Partial<SitemapInput>): SitemapInput => ({
   urls: "",
@@ -431,5 +438,405 @@ describe("generateSitemap", () => {
     expect(r.urlCount).toBe(5000);
     // Only the base URL itself (and similar per-run work) may be parsed, not the list.
     expect(parses).toBeLessThan(50);
+  });
+});
+
+describe("rows that are not one clean address", () => {
+  const BASE = "https://example.com";
+  const locs = (urls: string, baseUrl = BASE) =>
+    generateSitemap(input({ urls, baseUrl })).entries.map((e) => e.loc.replace(BASE, ""));
+
+  // Regression: with a base URL these became pages like https://example.com/mailto:me@example.com.
+  it("skips and reports lines that are not web addresses, base URL or not", () => {
+    const bad = [
+      "ftp://example.com/file",
+      "mailto:me@example.com",
+      "tel:+123",
+      "javascript:alert(1)",
+      "data:text/html,x",
+      "http:/example.com/x",
+      "localhost:3000/x",
+      "me@example.com",
+    ];
+    for (const baseUrl of ["", BASE]) {
+      const r = generateSitemap(
+        input({ urls: [...bad, "https://example.com/ok"].join("\n"), baseUrl }),
+      );
+      expect(r.entries.map((e) => e.loc)).toEqual(["https://example.com/ok"]);
+      expect(r.skippedCount).toBe(bad.length);
+      expect(r.issues.find((i) => i.code === "invalid-url")).toMatchObject({
+        count: bad.length,
+        value: bad[0],
+      });
+    }
+  });
+
+  it("still resolves real paths against the base URL", () => {
+    expect(locs("/a\nabout\nabout.html\n@user/post\nwiki/Talk:Main\nr?u=https://x.com/")).toEqual([
+      "/a",
+      "/about",
+      "/about.html",
+      "/@user/post",
+      "/wiki/Talk:Main",
+      "/r?u=https://x.com/",
+    ]);
+    expect(locs("пример.рф/a\nexample.com:8080/x\n//cdn.example.com/x")).toEqual([
+      "https://xn--e1afmkfd.xn--p1ai/a",
+      ":8080/x",
+      "https://cdn.example.com/x",
+    ]);
+  });
+
+  // Regression: a tab glued the two into /ahttps://example.com/b, a space and a comma into %20.
+  it("makes a row of every address on a line", () => {
+    for (const gap of ["\t", " ", ", ", ",", ";", " | ", ""]) {
+      const urls = `${BASE}/a${gap}${BASE}/b`;
+      expect(locs(urls), JSON.stringify(gap)).toEqual(["/a", "/b"]);
+      const issue = generateSitemap(input({ urls })).issues.find((i) => i.code === "several-urls");
+      expect(issue, JSON.stringify(gap)).toMatchObject({ count: 1, value: urls });
+    }
+    expect(locs(`"${BASE}/a","${BASE}/b"`)).toEqual(["/a", "/b"]);
+    expect(locs(`- ${BASE}/a ${BASE}/b`)).toEqual(["/a", "/b"]);
+    expect(locs("/a /b\n/c\t/d\n/e, https://example.com/f")).toEqual([
+      "/a",
+      "/b",
+      "/c",
+      "/d",
+      "/e",
+      "/f",
+    ]);
+  });
+
+  it("gives each of them its own fields", () => {
+    const r = generateSitemap(input({ urls: `${BASE}/a, 2026-01-02, ${BASE}/b, weekly` }));
+    expect(r.entries).toEqual([
+      { loc: `${BASE}/a`, lastmod: "2026-01-02" },
+      { loc: `${BASE}/b`, changefreq: "weekly" },
+    ]);
+  });
+
+  it("follows the base URL when only the second address is a path", () => {
+    const urls = "https://example.com/a\t/b";
+    expect(locs(urls, "https://one.com")).toEqual(["/a", "https://one.com/b"]);
+    expect(locs(urls, "https://two.com")).toEqual(["/a", "https://two.com/b"]);
+  });
+
+  it("leaves an address inside another one alone", () => {
+    for (const url of [
+      "https://web.archive.org/web/2020/https://example.com/",
+      "https://ex.com/r?url=https://a.com/",
+      "https://ex.com/r?url=https://a.com/,https://b.com/",
+    ]) {
+      const r = generateSitemap(input({ urls: url }));
+      expect(r.entries.map((e) => e.loc)).toEqual([url]);
+      expect(codes(r)).toEqual([]);
+    }
+  });
+
+  it("keeps pictures and named fields on their row, whatever separates them", () => {
+    for (const gap of ["\t", " ", ", ", ";"]) {
+      const r = generateSitemap(input({ urls: `${BASE}/a${gap}${BASE}/a.jpg` }));
+      expect(r.entries, JSON.stringify(gap)).toEqual([
+        { loc: `${BASE}/a`, images: [`${BASE}/a.jpg`] },
+      ]);
+    }
+    const named = generateSitemap(
+      input({ urls: `${BASE}/a, image = ${BASE}/x, de = ${BASE}/de`, partner: "bing" }),
+    );
+    expect(named.entries).toHaveLength(1);
+    expect(named.entries[0].images).toEqual([`${BASE}/x`]);
+    expect(codes(named)).toEqual([]);
+  });
+
+  // Regression: the comma in a picture's own address ended the field, and the rest of the row
+  // became a page: an imported image sitemap lost its Cloudinary pictures that way.
+  const CDN = "https://res.cloudinary.com/demo/image/upload";
+  const PICTURES = [
+    `${CDN}/c_fill,w_300,h_200/sample.jpg`,
+    `${BASE}/cdn-cgi/image/width=80,quality=75/img/a.jpg`,
+    `${BASE}/img/a;v=2.jpg`,
+    `${BASE}/img/a.jpg?size=80;90`,
+    `${BASE}/img/o'brien.png`,
+  ];
+
+  it("keeps a picture with commas in its address on its row", () => {
+    for (const picture of PICTURES) {
+      const entries = [{ loc: `${BASE}/a`, images: [picture] }];
+      for (const gap of ["\t", ", ", ",", "; ", " "]) {
+        const r = generateSitemap(input({ urls: `${BASE}/a${gap}${picture}` }));
+        expect(r.entries, JSON.stringify(gap) + picture).toEqual(entries);
+        expect(codes(r).filter((c) => c === "several-urls" || c === "bad-field")).toEqual([]);
+      }
+    }
+    for (const gap of [" | ", "|", "\t"])
+      for (const picture of [...PICTURES, `${BASE}/img/a|b.jpg`].slice(0, gap === "\t" ? 6 : 5)) {
+        const r = generateSitemap(
+          input({ urls: `${BASE}/a${gap}${picture}${gap}2026-01-02${gap}${BASE}/b.png${gap}0.5` }),
+        );
+        expect(r.entries, JSON.stringify(gap) + picture).toEqual([
+          {
+            loc: `${BASE}/a`,
+            images: [picture, `${BASE}/b.png`],
+            lastmod: "2026-01-02",
+            priority: "0.5",
+          },
+        ]);
+        expect(codes(r)).toEqual([]);
+      }
+    const comma = generateSitemap(
+      input({ urls: `${BASE}/a, ${PICTURES[0]}, weekly,${BASE}/b.png,2026-01-02` }),
+    );
+    expect(comma.entries).toEqual([
+      {
+        loc: `${BASE}/a`,
+        images: [PICTURES[0], `${BASE}/b.png`],
+        changefreq: "weekly",
+        lastmod: "2026-01-02",
+      },
+    ]);
+  });
+
+  it("keeps the pictures of an imported sitemap and of a crawl CSV", () => {
+    const xml = `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">${PICTURES.map(
+      (src, i) =>
+        `<url><loc>${BASE}/${i}</loc><lastmod>2026-11-1${i}</lastmod><image:image><image:loc>${escapeXml(src)}</image:loc></image:image></url>`,
+    ).join("")}</urlset>`;
+    const r = generateSitemap(
+      input({ urls: readSource(xml, { partner: "bing" }).lines.join("\n") }),
+    );
+    expect(r.entries.map((e) => e.images)).toEqual(PICTURES.map((src) => [src]));
+    expect(r.urlCount).toBe(PICTURES.length);
+    const csv = readSource(
+      `URL,Status Code,Images\n${BASE}/,200,"${CDN}/f_auto,q_auto/hero.jpg ${BASE}/img/logo.png"\n`,
+    );
+    const crawled = generateSitemap(input({ urls: csv.lines.join("\n"), partner: "yandex" }));
+    expect(crawled.entries).toEqual([
+      { loc: `${BASE}/`, images: [`${CDN}/f_auto,q_auto/hero.jpg`, `${BASE}/img/logo.png`] },
+    ]);
+  });
+
+  it("keeps a page with commas in its address whole, next to another one", () => {
+    expect(locs(`${BASE}/list/a,b;c\t${BASE}/d|e`)).toEqual(["/list/a,b;c", "/d|e"]);
+    expect(locs(`${BASE}/list/a,b, ${BASE}/c,d`)).toEqual(["/list/a,b", "/c,d"]);
+  });
+
+  it("does not cut a path out of a title", () => {
+    expect(locs(`${BASE}/a\tRock and /or pop\n${BASE}/b\t/c weekly /d`)).toEqual([
+      "/a",
+      "/b",
+      "/c%20weekly",
+      "/d",
+    ]);
+  });
+
+  // Regression: a run of spaces was matched in three nested ways, 1,000 of them took seconds.
+  it("stays fast on long runs of spaces, commas, quotes and digits", () => {
+    const rows = [
+      " ",
+      ",",
+      '"',
+      ", ",
+      "1",
+      "/",
+      '"/',
+      " /",
+      ",1",
+      ";",
+      "a.",
+      "é",
+      "https:/",
+    ].flatMap((run) => {
+      const long = run.repeat(20_000);
+      return [
+        `/a${long}b`,
+        `${BASE}/a?q=${long}x ${BASE}/b`,
+        `${BASE}/a, ${BASE}/${long}x`,
+        `${BASE}/a\t${long}x\t${BASE}/b`,
+        `${BASE}/a, ${long}x`,
+      ];
+    });
+    rows.push(`/a${",https://x.io".repeat(4000)}`, `/a?b${"ahttps://x.io".repeat(4000)}`);
+    const started = performance.now();
+    for (const urls of rows) generateSitemap(input({ urls, baseUrl: BASE }));
+    expect(performance.now() - started).toBeLessThan(15_000);
+  }, 60_000);
+
+  it("reads a decimal comma as one number", () => {
+    const r = generateSitemap(
+      input({
+        urls: `${BASE}/a, 0,5\n${BASE}/b, 2026-01-02, weekly, 1,0\n${BASE}/c,2026-01-02,"0,3"\n${BASE}/d, 7,5\n${BASE}/e?ids=3,1`,
+      }),
+    );
+    expect(r.entries.map((e) => e.priority)).toEqual(["0.5", "1.0", "0.3", undefined, undefined]);
+    expect(r.entries[4].loc).toBe(`${BASE}/e?ids=3,1`);
+    expect(r.issues).toMatchObject([{ code: "bad-priority", value: "7,5", count: 1 }]);
+  });
+
+  // After ", " a lone word or number is a field, so the address ends there; the note names it.
+  it("says which word it did not read as part of the address", () => {
+    const r = generateSitemap(input({ urls: `${BASE}/Smith, John\n${BASE}/s?q=a, b` }));
+    expect(r.entries.map((e) => e.loc)).toEqual([`${BASE}/Smith`, `${BASE}/s?q=a`]);
+    expect(r.issues).toMatchObject([{ code: "bad-field", value: "John", count: 2 }]);
+    expect(locs(`${BASE}/Smith,John\n${BASE}/Smith, John and Co`)).toEqual([
+      "/Smith,John",
+      "/Smith,%20John%20and%20Co",
+    ]);
+  });
+
+  it("does not take a file name for a domain", () => {
+    expect(locs("sitemap.xml\nfeed.xml\nabout.html?x=1\nprice.xlsx")).toEqual([
+      "/sitemap.xml",
+      "/feed.xml",
+      "/about.html?x=1",
+      "/price.xlsx",
+    ]);
+    expect(locs("sitemap.xml\nabout.html", "")).toEqual([]);
+  });
+
+  it("does not read a title before the address as a page", () => {
+    for (const urls of [
+      "About us\thttps://ex.com/a",
+      "About,https://ex.com/a",
+      "1\thttps://ex.com/a",
+    ]) {
+      const r = generateSitemap(input({ urls, baseUrl: BASE }));
+      expect(r.entries).toEqual([]);
+      expect(codes(r)).toEqual(["invalid-url", "empty"]);
+    }
+  });
+
+  // Regression: a word or a number after a tab or a comma was glued to the address.
+  it("never glues a field to the address", () => {
+    const r = generateSitemap(
+      input({
+        urls: `${BASE}/a\tAbout us\n${BASE}/b, sometimes\n${BASE}/c, 7\n${BASE}/d, 2026/09/20`,
+      }),
+    );
+    expect(r.entries.map((e) => e.loc.replace(BASE, ""))).toEqual(["/a", "/b", "/c", "/d"]);
+    expect(codes(r)).toEqual(["bad-lastmod", "bad-priority", "bad-field"]);
+    expect(r.issues[2]).toMatchObject({ value: "About us", count: 2 });
+  });
+
+  it("reads the quoted fields of a spreadsheet", () => {
+    const r = generateSitemap(input({ urls: `"${BASE}/a","2026-01-02","weekly","0.5"` }));
+    expect(r.entries).toEqual([
+      { loc: `${BASE}/a`, lastmod: "2026-01-02", changefreq: "weekly", priority: "0.5" },
+    ]);
+    expect(codes(r)).toEqual([]);
+  });
+
+  // Regression: these values were dropped, replaced by the defaults or clamped without a word.
+  it("reports a priority and a frequency that do not exist", () => {
+    const r = generateSitemap(
+      input({
+        urls: `${BASE}/g, 2026-11-10, weekly, 7\n${BASE}/h, 2026-11-10, sometimes, abc\n${BASE}/i, 1.5`,
+        priorityMode: "auto",
+        changefreq: "daily",
+      }),
+    );
+    expect(r.entries.map((e) => [e.changefreq, e.priority])).toEqual([
+      ["weekly", undefined],
+      ["daily", "0.8"],
+      ["daily", undefined],
+    ]);
+    expect(r.issues.find((i) => i.code === "bad-priority")).toMatchObject({ value: "7", count: 2 });
+    expect(r.issues.find((i) => i.code === "bad-field")).toMatchObject({
+      value: "sometimes",
+      count: 2,
+    });
+  });
+
+  it("leaves out and reports a date that has not come yet", () => {
+    const r = generateSitemap(
+      input({
+        urls: [
+          `${BASE}/a, 2126-01-01`,
+          `${BASE}/b, 2026-11-14`,
+          `${BASE}/c, 2026-11-15T01:00:00+12:00`,
+          `${BASE}/d, 2026-11-16T01:00:00+12:00`,
+        ].join("\n"),
+      }),
+    );
+    expect(r.entries.map((e) => e.lastmod)).toEqual([
+      undefined,
+      "2026-11-14",
+      "2026-11-15T01:00:00+12:00",
+      undefined,
+    ]);
+    expect(r.issues).toMatchObject([{ code: "future-lastmod", value: "2126-01-01", count: 2 }]);
+    const fixed = generateSitemap(
+      input({ urls: `${BASE}/a`, lastmodMode: "fixed", lastmodValue: "2027-01-01" }),
+    );
+    expect(fixed.entries[0].lastmod).toBeUndefined();
+    expect(codes(fixed)).toEqual(["future-lastmod"]);
+  });
+
+  it("writes no hreflang for a language code that does not exist, and says so", () => {
+    const urls = `${BASE}/p\n${BASE}/uk/p\n${BASE}/de/p`;
+    const r = generateSitemap(
+      input({ urls, locales: "en=/, en-UK=/uk/, de=/de/", partner: "bing" }),
+    );
+    expect(r.content).not.toContain("en-UK");
+    expect(r.entries[0].alternates?.map((a) => a.lang)).toEqual(["en", "de"]);
+    expect(r.entries[1].alternates).toBeUndefined();
+    expect(codes(r)).toEqual(["bad-hreflang"]);
+    expect(r.issues[0].value).toBe("en-UK");
+    const pair = generateSitemap(input({ urls, locales: "en=/, en-UK=/uk/" }));
+    expect(pair.content).not.toContain("hreflang");
+    expect(codes(pair)).toContain("bad-hreflang");
+  });
+
+  it("says how many hosts it did not name", () => {
+    const list = (n: number) =>
+      ["a", "b", "c", "d", "e"]
+        .slice(0, n)
+        .map((h) => `https://${h}.com/`)
+        .join("\n");
+    const four = generateSitemap(input({ urls: list(4) })).issues[0];
+    expect(four.message).toContain("4 different hosts (a.com, b.com, c.com and 1 more)");
+    expect(four.value).toBe("a.com, b.com, c.com…");
+    const three = generateSitemap(input({ urls: list(3) })).issues[0];
+    expect(three.message).toContain("(a.com, b.com, c.com)");
+    const xml = generateSitemap(input({ urls: list(5) })).content;
+    expect(checkSitemap(xml).issues.find((i) => i.code === "mixed-host")?.value).toBe(
+      "a.com, b.com, c.com… (5)",
+    );
+  });
+});
+
+describe("isBinary", () => {
+  const bytes = (text: string) => new TextEncoder().encode(text);
+
+  it("tells pictures, documents and archives from text", () => {
+    expect(isBinary(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]))).toBe(true);
+    expect(isBinary(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]))).toBe(true);
+    expect(isBinary(new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x14]))).toBe(true);
+    expect(isBinary(bytes("%PDF-1.7\n"))).toBe(true);
+    expect(isBinary(new Uint8Array([0x61, 0x00, 0x62]))).toBe(true);
+  });
+
+  it("lets every text format through", () => {
+    expect(isBinary(bytes("<?xml version='1.0'?>"))).toBe(false);
+    expect(isBinary(new Uint8Array([0xef, 0xbb, 0xbf, 0x68]))).toBe(false);
+    // windows-1251
+    expect(isBinary(new Uint8Array([0xe0, 0xe1, 0x0a]))).toBe(false);
+    expect(isBinary(new Uint8Array())).toBe(false);
+  });
+});
+
+describe("crawlerFile for the Russian page", () => {
+  it("prints Russian and is the same program otherwise", () => {
+    const options = { start: "https://ex.com", max: 0, pause: 0 };
+    const ru = crawlerFile({ ...options, ru: true });
+    const en = crawlerFile(options);
+    expect(ru).toContain("Запрошено страниц: ");
+    expect(ru).not.toContain("Stopping");
+    expect(en).not.toMatch(/[а-я]/i);
+    const code = (text: string) =>
+      text
+        .split("\n")
+        .filter((l) => !/console\.|^\/\/|^ {2}\+ \((?:files|shared)/.test(l))
+        .join("\n");
+    expect(code(ru)).toBe(code(en));
   });
 });

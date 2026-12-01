@@ -1,13 +1,19 @@
 import { describe, expect, it } from "vitest";
 import {
+  LEVEL_BONUS,
   calculateGpa,
+  creditsToReach,
   cumulativeGpa,
   gpaToLetter,
+  isAboveScale,
   letterScaleTable,
   letterToPoints,
   normalizeLetter,
   parseGrade,
   percentToLetter,
+  requiredGpa,
+  weightedPoints,
+  weightedScaleTable,
 } from "./gpa-calculator.js";
 
 describe("letter helpers", () => {
@@ -136,9 +142,13 @@ describe("cumulativeGpa", () => {
   });
 
   it("falls back to whichever half is valid", () => {
-    expect(cumulativeGpa(Number.NaN, 0, 3.5, 12)).toEqual({ gpa: 3.5, credits: 12, valid: true });
-    expect(cumulativeGpa(3.1, 30, 4, 0)).toEqual({ gpa: 3.1, credits: 30, valid: true });
-    expect(cumulativeGpa(0, 0, 0, 0)).toEqual({ gpa: 0, credits: 0, valid: false });
+    expect(cumulativeGpa(Number.NaN, 0, 3.5, 12)).toMatchObject({
+      gpa: 3.5,
+      credits: 12,
+      valid: true,
+    });
+    expect(cumulativeGpa(3.1, 30, 4, 0)).toMatchObject({ gpa: 3.1, credits: 30, valid: true });
+    expect(cumulativeGpa(0, 0, 0, 0)).toMatchObject({ gpa: 0, credits: 0, valid: false });
   });
 });
 
@@ -216,5 +226,189 @@ describe("grade scales, excluded rows and credits", () => {
     expect(t[0]).toEqual({ letter: "A+", minPercent: 97, points: 4 });
     expect(t.find((r) => r.letter === "B")).toEqual({ letter: "B", minPercent: 83, points: 3 });
     expect(t[t.length - 1]).toEqual({ letter: "F", minPercent: 0, points: 0 });
+  });
+});
+
+describe("weighting rules (rewrite 2026-11-24)", () => {
+  it("gives no honors/AP bonus to an F, but does to a D", () => {
+    expect(weightedPoints(0, "ap")).toBe(0);
+    expect(weightedPoints(0, "honors")).toBe(0);
+    expect(weightedPoints(1, "ap")).toBe(2);
+    expect(weightedPoints(3, "honors")).toBe(3.5);
+    const r = calculateGpa([
+      { name: "AP Chem", grade: "F", credits: 1, level: "ap" },
+      { name: "AP Calc", grade: "A", credits: 1, level: "ap" },
+    ]);
+    // (0 + 5) / 2, not (1 + 5) / 2
+    expect(r.gpa).toBe(2.5);
+    expect(r.courses[0].points).toBe(0);
+    expect(r.unweightedGpa).toBe(2);
+  });
+
+  it("builds the letter x level table: a B is 3.0 / 3.5 / 4.0", () => {
+    const t = weightedScaleTable();
+    expect(t.find((r) => r.letter === "B")).toEqual({
+      letter: "B",
+      regular: 3,
+      honors: 3.5,
+      ap: 4,
+    });
+    expect(t[0]).toEqual({ letter: "A+", regular: 4, honors: 4.5, ap: 5 });
+    expect(t.at(-1)).toEqual({ letter: "F", regular: 0, honors: 0, ap: 0 });
+    expect(weightedScaleTable("4.3")[0].ap).toBeCloseTo(5.3, 10);
+    expect(LEVEL_BONUS).toEqual({ regular: 0, honors: 0.5, ap: 1 });
+  });
+});
+
+describe("retakes (grade replacement)", () => {
+  it("collects the replaced attempts' credits and weighted quality points", () => {
+    const r = calculateGpa([
+      { name: "Chem", grade: "B", credits: 4, replaces: "D" },
+      { name: "AP Bio", grade: "A", credits: 3, level: "ap", replaces: "C" },
+      { name: "Art", grade: "A", credits: 2 },
+    ]);
+    expect(r.replaced).toEqual({ credits: 7, qualityPoints: 4 * 1 + 3 * 3 });
+    expect(r.courses[0].replacedPoints).toBe(1);
+    expect(r.courses[1].replacedPoints).toBe(3);
+    expect(r.courses[2].replacedPoints).toBeNull();
+    // the term GPA itself is untouched by retakes
+    expect(r.gpa).toBeCloseTo((12 + 15 + 8) / 9, 10);
+  });
+
+  it("ignores old W/P attempts and flags an unreadable old grade", () => {
+    const r = calculateGpa([
+      { name: "a", grade: "B", credits: 3, replaces: "W" },
+      { name: "b", grade: "B", credits: 3, replaces: "??" },
+      { name: "c", grade: "B", credits: 3, replaces: "  " },
+    ]);
+    expect(r.replaced).toEqual({ credits: 0, qualityPoints: 0 });
+    expect(r.courses.map((c) => c.replacesInvalid)).toEqual([false, true, false]);
+    expect(r.courses[1].valid).toBe(true);
+  });
+
+  it("takes the old attempt out of the prior record (hand-calculated)", () => {
+    // Prior 2.8 x 30 = 84 QP. A D (1.0) in a 4-credit class is replaced by a B (3.0).
+    // Kept: 84 - 4 = 80 QP over 26 credits; + 12 QP over 4 = 92 / 30 = 3.0667
+    const c = cumulativeGpa(2.8, 30, 3, 4, { credits: 4, qualityPoints: 4 });
+    expect(c.replaced).toBe("applied");
+    expect(c.credits).toBe(30);
+    expect(c.gpa).toBeCloseTo(92 / 30, 10);
+    // without the retake: (84 + 12) / 34
+    expect(cumulativeGpa(2.8, 30, 3, 4).gpa).toBeCloseTo(96 / 34, 10);
+    expect(cumulativeGpa(2.8, 30, 3, 4).replaced).toBe("none");
+  });
+
+  it("ignores retakes that do not fit the prior record, or with no prior record", () => {
+    expect(cumulativeGpa(3, 3, 4, 4, { credits: 4, qualityPoints: 4 }).replaced).toBe("ignored");
+    expect(cumulativeGpa(3, 3, 4, 4, { credits: 4, qualityPoints: 4 }).credits).toBe(7);
+    // more quality points than the record holds (old A in a 1.0 record)
+    expect(cumulativeGpa(1, 4, 4, 4, { credits: 4, qualityPoints: 16 }).replaced).toBe("ignored");
+    const noPrior = cumulativeGpa(Number.NaN, 0, 3, 4, { credits: 4, qualityPoints: 4 });
+    expect(noPrior).toEqual({ gpa: 3, credits: 4, valid: true, replaced: "ignored" });
+    // replacing the whole record leaves only the new attempts
+    const whole = cumulativeGpa(1, 4, 4, 4, { credits: 4, qualityPoints: 4 });
+    expect(whole).toEqual({ gpa: 4, credits: 4, valid: true, replaced: "applied" });
+  });
+});
+
+describe("target GPA planner", () => {
+  it("finds the average needed over the next credits (hand-calculated)", () => {
+    // 3.2 x 60 = 192; 3.4 x 75 = 255; need 63 QP over 15 = 4.2 -> out of reach
+    const a = requiredGpa(3.2, 60, 3.4, 15);
+    expect(a?.required).toBeCloseTo(4.2, 10);
+    expect(a?.status).toBe("out-of-reach");
+    expect(a?.best).toBeCloseTo((192 + 60) / 75, 10);
+    // over 30 credits: 3.4 x 90 = 306 - 192 = 114 / 30 = 3.8
+    const b = requiredGpa(3.2, 60, 3.4, 30);
+    expect(b?.required).toBeCloseTo(3.8, 10);
+    expect(b?.status).toBe("reachable");
+  });
+
+  it("reports safe targets, exact maxima and bad input", () => {
+    const safe = requiredGpa(3.9, 100, 3, 10);
+    expect(safe?.status).toBe("safe");
+    expect(safe?.worst).toBeCloseTo(390 / 110, 10);
+    // needing exactly 4.0 is reachable
+    expect(requiredGpa(3, 10, 3.5, 10)?.status).toBe("reachable");
+    expect(requiredGpa(3, 10, 3.5, 10)?.required).toBeCloseTo(4, 10);
+    // no history: the target itself is needed
+    expect(requiredGpa(0, 0, 3.5, 15)?.required).toBeCloseTo(3.5, 10);
+    expect(requiredGpa(3, 10, 4.2, 10)).toBeNull(); // above a 4.0 max
+    expect(requiredGpa(3, 10, 4.2, 10, 4.3)?.status).toBe("out-of-reach");
+    expect(requiredGpa(3, 10, 3.5, 0)).toBeNull();
+    expect(requiredGpa(Number.NaN, 10, 3.5, 10)).toBeNull();
+    expect(requiredGpa(3, 10, 0, 10)).toBeNull();
+  });
+
+  it("counts whole credits of straight As to a target", () => {
+    // 3.0 over 60 to 3.5 at 4.0: 60 x 0.5 / 0.5 = 60
+    expect(creditsToReach(3, 60, 3.5)).toBe(60);
+    // 2.5 over 30 to 3.0: 30 x 0.5 / 1 = 15
+    expect(creditsToReach(2.5, 30, 3)).toBe(15);
+    // 3.3 over 45 to 3.5: 45 x 0.2 / 0.5 = 18 (not 18.000000001 -> 19)
+    expect(creditsToReach(3.3, 45, 3.5)).toBe(18);
+    // fractional result rounds up: 3.0 over 10 to 3.3 = 10 x 0.3 / 0.7 = 4.29 -> 5
+    expect(creditsToReach(3, 10, 3.3)).toBe(5);
+    expect(creditsToReach(3.6, 30, 3.5)).toBe(0);
+    expect(creditsToReach(3, 30, 4)).toBeNull();
+    expect(creditsToReach(3, 30, 3.5, 3.4)).toBeNull();
+    // weighted (AP As are 5.0): 30 x 1.2 / 0.8 = 45
+    expect(creditsToReach(3, 30, 4.2, 5)).toBe(45);
+  });
+});
+
+describe("refused grades and the 5-point record", () => {
+  it("names the numbers just above the scale, and nothing else", () => {
+    for (const raw of ["4.5", "4,5", " 5 ", "8", "10"]) {
+      expect(isAboveScale(raw), raw).toBe(true);
+      expect(parseGrade(raw), raw).toBeNull();
+    }
+    for (const raw of ["", "4", "3.7", "4.5%", "92", "A", "5abc", "-5", "11", "101"])
+      expect(isAboveScale(raw), raw).toBe(false);
+    expect(isAboveScale("4.2")).toBe(true);
+    expect(isAboveScale("4.2", "4.3")).toBe(false);
+    // In the 5-point system 5 is a mark, 4.5 and 8 are still refused.
+    expect(isAboveScale("5", "4.0", "ru5")).toBe(false);
+    expect(isAboveScale("4,5", "4.0", "ru5")).toBe(true);
+    expect(isAboveScale("8", "4.0", "ru5")).toBe(true);
+  });
+
+  it("keeps the credits behind the 5-point average and the marks a retake replaces", () => {
+    const r = calculateGpa(
+      [
+        { name: "", grade: "5", credits: 6 },
+        { name: "", grade: "4", credits: 4, replaces: "2" },
+        { name: "", grade: "зачёт", credits: 2 },
+        { name: "", grade: "A", credits: 3, replaces: "3" },
+      ],
+      "4.0",
+      { system: "ru5" },
+    );
+    expect(r.totalCredits).toBe(13);
+    expect(r.fivePointCredits).toBe(10); // the A is not a 5-point mark
+    expect(r.fivePointAverage).toBeCloseTo(4.6, 10);
+    expect(r.replacedMarks).toEqual({ credits: 4, qualityPoints: 8 });
+    expect(r.replaced).toEqual({ credits: 7, qualityPoints: 6 });
+    // 4.2 over 60 credits, the 2 leaves, 46 mark-credits join: (252 - 8 + 46) / 66
+    const cum = cumulativeGpa(4.2, 60, r.fivePointAverage ?? 0, r.fivePointCredits, {
+      ...r.replacedMarks,
+    });
+    expect(cum).toMatchObject({ credits: 66, replaced: "applied" });
+    expect(cum.gpa).toBeCloseTo(290 / 66, 10);
+    expect(calculateGpa([{ name: "", grade: "A", credits: 3 }]).fivePointCredits).toBe(0);
+  });
+
+  it("plans a 5-point target between 2 and 5", () => {
+    // (4.5 x 90 - 4.2 x 60) / 30 = 5.1: above 5
+    expect(requiredGpa(4.2, 60, 4.5, 30, 5, 2)?.status).toBe("out-of-reach");
+    const plan = requiredGpa(4.2, 60, 4.5, 60, 5, 2);
+    expect(plan?.required).toBeCloseTo(4.8, 10);
+    expect(plan?.status).toBe("reachable");
+    expect(plan?.best).toBeCloseTo(4.6, 10);
+    expect(plan?.worst).toBeCloseTo(3.1, 10); // all 2s, not all 0s
+    // Needing a 2 average is safe on this scale, though it is not 0.
+    expect(requiredGpa(4, 10, 3, 10, 5, 2)?.status).toBe("safe");
+    expect(requiredGpa(4, 10, 3, 10, 5)?.status).toBe("reachable");
+    expect(creditsToReach(4.2, 60, 4.5, 5)).toBe(36);
   });
 });

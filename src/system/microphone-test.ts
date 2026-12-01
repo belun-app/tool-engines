@@ -3,6 +3,8 @@
  * microphone test session.
  */
 
+export * from "./_mic-check.js";
+
 export interface AudioLevelResult {
   /** Root-mean-square level of the sample window, 0–1 */
   rms: number;
@@ -19,6 +21,8 @@ export interface AudioLevelResult {
 }
 
 const SILENCE_FLOOR_DB = -60;
+/** Below this the meter says there is no signal, dBFS. */
+export const ACTIVE_DB = SILENCE_FLOOR_DB + 5;
 const CLIP_THRESHOLD = 0.985;
 
 const EMPTY: AudioLevelResult = {
@@ -60,20 +64,32 @@ export function analyzeAudioLevel(samples: ArrayLike<number>): AudioLevelResult 
     db: Math.round(db * 10) / 10,
     percent,
     clipping: peak >= CLIP_THRESHOLD,
-    active: db > SILENCE_FLOOR_DB + 5,
+    active: db > ACTIVE_DB,
   };
 }
 
 export type AudioLevelVerdict = "clipping" | "silent" | "very-quiet" | "quiet" | "good" | "loud";
 
+/** Meter fill (percent) at which each level starts; also printed in the page's table. */
+export const LEVEL_BANDS = [
+  { id: "very-quiet", min: 0 },
+  { id: "quiet", min: 25 },
+  { id: "good", min: 45 },
+  { id: "loud", min: 86 },
+] as const;
+
+/** dBFS at which a meter percentage starts (the meter rounds to a whole percent). */
+export function percentToDb(percent: number): number {
+  return Math.round(((percent - 0.5) / 100) * -SILENCE_FLOOR_DB + SILENCE_FLOOR_DB);
+}
+
 /** Classify a level reading, for status text next to the meter. */
 export function classifyAudioLevel(result: AudioLevelResult): AudioLevelVerdict {
   if (result.clipping) return "clipping";
   if (!result.active) return "silent";
-  if (result.percent < 25) return "very-quiet";
-  if (result.percent < 45) return "quiet";
-  if (result.percent <= 85) return "good";
-  return "loud";
+  let id: AudioLevelVerdict = LEVEL_BANDS[0].id;
+  for (const band of LEVEL_BANDS) if (result.percent >= band.min) id = band.id;
+  return id;
 }
 
 export interface MicSessionSummary {

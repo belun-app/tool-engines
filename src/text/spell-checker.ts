@@ -1,3 +1,4 @@
+import { EN_EXTRA_WORDS, EN_FIXES, EN_MODERN_WORDS } from "./_en-words.js";
 /**
  * Spell checking for English and Russian against Hunspell dictionaries that the caller
  * supplies as text; no dictionary is bundled.
@@ -10,8 +11,14 @@
  * What is checked: words in Latin script against English, words in Cyrillic against
  * Russian. Skipped: numbers and anything containing a digit, URLs, e-mail addresses and
  * domain names, words of one or two letters, ALL-CAPS abbreviations, CamelCase names, and
- * capitalised words in the middle of a sentence that the dictionary does not know (names).
- * ё and е are interchangeable, as in everyday Russian writing.
+ * capitalised words in the middle of a sentence that the dictionary does not know (names),
+ * unless a common name or a long common word is one slip away (Febuary, Маскве).
+ * ё and е are interchangeable, as in everyday Russian writing. Words younger than
+ * the dictionaries (нейросеть, backend) are added in every form, see _ru-words.ts and
+ * _en-words.ts.
+ *
+ * `checkText` adds what a dictionary cannot see: -тся/-ться, joined and hyphenated spelling,
+ * the surest commas, spacing and letters from the wrong alphabet, see _text-rules.ts.
  *
  * Case mapping uses `toLowerCase`/`toUpperCase`, which do not depend on the host locale
  * (no Turkish dotless-i surprises), and suggestions that tie are ordered with a collator
@@ -19,6 +26,18 @@
  * budgets read an injectable clock (`now`, default `performance.now()`).
  */
 import { Hunspell } from "./_hunspell.js";
+import { RU_FIXES, RU_INVARIABLE, RU_MODERN_WORDS, RU_OBSOLETE } from "./_ru-words.js";
+import { COST, Slips } from "./_spell-slips.js";
+import { RULE_KIND, type TextIssue, findRuleIssues, withoutOverlaps } from "./_text-rules.js";
+import { frequencyKey, parseFrequencies } from "./_word-frequency.js";
+
+export {
+  type IssueKind,
+  type RuleId,
+  type TextIssue,
+  RULE_KIND,
+  applyFixes,
+} from "./_text-rules.js";
 
 export type SpellLang = "en" | "ru";
 
@@ -28,6 +47,8 @@ export interface MisspelledWord {
   length: number;
   suggestions: string[];
   lang: SpellLang;
+  /** The first suggestion is a guess: another one is nearly as likely. */
+  unsure?: boolean;
   /** Suggestions not worked out yet because the time budget ran out (see `deadline`). */
   pending?: boolean;
 }
@@ -58,6 +79,16 @@ export interface Speller {
    * to search exhaustively. Words longer than {@link MAX_SUGGEST_LENGTH} get none.
    */
   suggest(word: string, max?: number, deadline?: number, now?: () => number): string[];
+  /** Corrections for a capitalised word that may be a name; none when it looks like one. */
+  nameFixes(word: string, max?: number): Proposal;
+  /** The same suggestions, and whether the first one is far enough ahead to apply unseen. */
+  propose(word: string, max?: number, deadline?: number, now?: () => number): Proposal;
+}
+
+/** Corrections for a word; `sure` when the first one stands out. */
+export interface Proposal {
+  suggestions: string[];
+  sure: boolean;
 }
 
 /** A clock in milliseconds; the default reads `performance.now()`. */
@@ -76,19 +107,32 @@ const ALPHABET: Record<SpellLang, string> = {
   en: "esianrtolcdugmphbyfvkwzjxq'",
   ru: "оеаинтсрвлкмдпуяыьгзбчйхжшюцщэфъё",
 };
-const VOWELS: Record<SpellLang, string> = { en: "aeiouy", ru: "аеёиоуыэюя" };
-
-/**
- * Consonants that sound alike and get swapped in writing: voiced/voiceless pairs and
- * sibilants in Russian (зделать → сделать, конешно → конечно).
- */
-const SOUND_ALIKE: Record<SpellLang, readonly string[]> = {
-  en: ["ck", "sz", "cs"],
-  ru: ["бп", "вф", "гкх", "дт", "жшщ", "зсц", "чщш"],
-};
-
 /** Dictionary lookups between two clock reads in `suggest` (reading the clock is not free). */
 const LOOKUPS_PER_CLOCK_CHECK = 500;
+
+/** Bands a pair of words is rarer by: band 0 is about once in 2^5 words. */
+const PAIR_BANDS = 5;
+
+/** Most lookups spent on two slips away from a word the common words do not explain. */
+const LAST_RESORT_LOOKUPS = 25000;
+
+/** Bands a word that is not in the list is rarer by than the last line of the list. */
+const UNLISTED_BANDS = 4;
+
+/** Russian spellings by ear, replaced in any part of a word (щитать, севодня, учица). */
+const RU_BY_EAR: readonly (readonly [string, string])[] = [
+  ["щ", "сч"],
+  ["щ", "зч"],
+  ["сч", "щ"],
+  ["ово", "ого"],
+  ["ова", "ого"],
+  ["ево", "его"],
+  ["ева", "его"],
+  ["ца", "тся"],
+  ["ца", "ться"],
+  ["цца", "тся"],
+  ["цца", "ться"],
+];
 
 /** Words of one or two letters that may stand alone when a run-together word is split. */
 const SHORT_WORDS: Record<SpellLang, ReadonlySet<string>> = {
@@ -148,38 +192,15 @@ const SHORT_WORDS: Record<SpellLang, ReadonlySet<string>> = {
   ]),
 };
 
-/** Edit costs per language; lower is a likelier slip. */
-const COST: Record<SpellLang, { insert: number; twoVowels: number }> = {
-  en: { insert: 3.5, twoVowels: 4.2 },
-  // Unstressed vowels are the commonest Russian error, so two of them (малако → молоко)
-  // outrank a random extra letter, but not one sound-alike consonant.
-  ru: { insert: 3.95, twoVowels: 3.9 },
-};
-
-/** Accented loanwords en_US leaves out but English text uses all the time. */
-const EXTRA_WORDS: Record<SpellLang, readonly string[]> = {
-  en: [
-    "café",
-    "cafés",
-    "résumé",
-    "résumés",
-    "naïve",
-    "fiancé",
-    "fiancée",
-    "cliché",
-    "clichés",
-    "déjà",
-    "façade",
-    "entrée",
-    "protégé",
-    "rosé",
-    "sauté",
-    "soufflé",
-    "touché",
-    "doppelgänger",
-  ],
-  ru: [],
-};
+/**
+ * Fix all takes the first suggestion only when the second one scores this much worse. Closer
+ * candidates are a guess («помощ»: помощь or помощи), so the choice is left to the reader.
+ */
+const SURE_MARGIN = 1.2;
+/** A first suggestion that scores worse than this is a guess even when it is the only one. */
+const SURE_LIMIT = 10;
+/** The same for a capitalised word. */
+const SURE_LIMIT_NAME = 8;
 
 /** Second halves of hyphenated Russian words that are not words on their own. */
 const RU_PARTICLES = new Set(["то", "либо", "нибудь", "ка", "таки", "кое", "де", "с"]);
@@ -207,20 +228,81 @@ function yoVariants(word: string): string[] {
   return out;
 }
 
+/** A word of the frequency list, with its set of letters for a quick comparison. */
+interface CommonWord {
+  word: string;
+  lower: string;
+  mask: number;
+  /** The dictionary has it with a capital letter; worked out when first needed. */
+  name?: boolean;
+}
+
+/** Capitalised words at least this long may be misspelled common words (Goverment). */
+const WORD_NOT_NAME = 7;
+
+/** What a slip in a name of `n` letters may cost; short names resemble each other. */
+const nameLimit = (n: number) => (n <= 5 ? COST.swap : n === 6 ? COST.vowel : COST.missing);
+
+const RU_WITH_PARTICLE =
+  /^(кто|кого|кому|кем|что|чего|чему|чем|где|куда|откуда|когда|как|почему|зачем|отчего|сколько|как(?:ой|ая|ое|ие|их|им|ими|ого|ому|ую)|чей|чья|чьё|чьи)(то|либо|нибудь)$/;
+
+function letterMask(word: string): number {
+  let mask = 0;
+  for (let i = 0; i < word.length; i++) mask |= 1 << (word.charCodeAt(i) & 31);
+  return mask;
+}
+
+function bitCount(mask: number): number {
+  let n = 0;
+  for (let rest = mask; rest !== 0; rest &= rest - 1) n++;
+  return n;
+}
+
 class HunspellSpeller implements Speller {
-  private readonly extra: Set<string>;
   private readonly alphabet: string;
-  private readonly vowels: string;
+  private readonly slips: Slips;
+  /** Band of every common word (0 is the commonest); empty without a list. */
+  private readonly bands = new Map<string, number>();
+  /** Words of the list that are usually written with ё, by their spelling with е. */
+  private readonly withYo = new Map<string, string>();
+  /** Band of the words that are not in the list. */
+  private readonly rareBand: number;
+  /** The words of the list by length, for the search two slips away. */
+  private readonly byLength = new Map<number, CommonWord[]>();
   private readonly collator: Intl.Collator;
 
   constructor(
     readonly lang: SpellLang,
     private readonly hun: Hunspell,
+    frequencies: string,
   ) {
-    this.extra = new Set(EXTRA_WORDS[lang]);
     this.alphabet = ALPHABET[lang];
-    this.vowels = VOWELS[lang];
+    this.slips = new Slips(lang);
+    let last = 0;
+    for (const [word, band] of parseFrequencies(frequencies)) {
+      last = Math.max(last, band);
+      const key = frequencyKey(word);
+      this.bands.set(key, band);
+      if (key !== word) this.withYo.set(key, word);
+      const lower = word.toLowerCase();
+      const entry = { word, lower, mask: letterMask(frequencyKey(lower)) };
+      const list = this.byLength.get(word.length);
+      if (list) list.push(entry);
+      else this.byLength.set(word.length, [entry]);
+    }
+    this.rareBand = this.bands.size ? last + UNLISTED_BANDS : 0;
     this.collator = new Intl.Collator(lang);
+    for (const [like, words] of Object.entries(lang === "ru" ? RU_MODERN_WORDS : EN_MODERN_WORDS)) {
+      for (const word of words.split(" ")) hun.addLike(word, like);
+    }
+    // Only next to a real dictionary: a test dictionary of five words stays as given.
+    if (lang === "ru" && hun.hasStem("код")) {
+      for (const word of RU_INVARIABLE) hun.addWord(word);
+      for (const word of RU_OBSOLETE) hun.removeStem(word);
+    }
+    if (lang === "en" && hun.hasStem("snapshot")) {
+      for (const word of EN_EXTRA_WORDS) hun.addWord(word);
+    }
   }
 
   /**
@@ -229,7 +311,7 @@ class HunspellSpeller implements Speller {
    * pairs itself; this catches the rest). Suggestions skip it: it multiplies the lookups.
    */
   private form(word: string, yo: boolean): string | null {
-    if (this.hun.check(word) || this.extra.has(word)) return word;
+    if (this.hun.check(word)) return word;
     if (yo && this.lang === "ru" && /[еЕ]/.test(word)) {
       for (const v of yoVariants(word)) if (this.hun.check(v)) return v;
     }
@@ -253,19 +335,26 @@ class HunspellSpeller implements Speller {
   }
 
   suggest(word: string, max = 3, deadline?: number, now: Clock = defaultClock): string[] {
+    return this.propose(word, max, deadline, now).suggestions;
+  }
+
+  propose(word: string, max = 3, deadline?: number, now: Clock = defaultClock): Proposal {
     const typed = this.hun.normalize(word);
-    if (typed.length > MAX_SUGGEST_LENGTH) return [];
+    if (typed.length > MAX_SUGGEST_LENGTH) return { suggestions: [], sure: false };
     const base = typed.toLowerCase();
+    const listed = this.listed(base);
     const scores = new Map<string, number>();
     let budget = 60000;
     let sinceClock = 0;
+    let timedOut = false;
 
-    const consider = (cand: string, score: number) => {
+    const consider = (cand: string, cost: number) => {
       if (budget-- <= 0 || cand === base || !cand) return;
       if (deadline !== undefined && ++sinceClock >= LOOKUPS_PER_CLOCK_CHECK) {
         sinceClock = 0;
         if (now() > deadline) {
           budget = 0; // out of time: keep what was found, stop looking
+          timedOut = true;
           return;
         }
       }
@@ -281,42 +370,43 @@ class HunspellSpeller implements Speller {
       }
       if (!found || !this.hun.suggestable(found)) return;
       if (found.toLowerCase() === base) return;
+      const score = cost + this.rarity(found);
       const prev = scores.get(found);
       if (prev === undefined || score < prev) scores.set(found, score);
     };
 
     const n = base.length;
-    const cost = COST[this.lang];
-    const isVowel = (c: string) => this.vowels.includes(c);
+    const slips = this.slips;
     const edits: string[] = [];
 
     // Known typing slips from the dictionary (en_US: "alot" → "a lot", ei/ie …).
-    for (const [from, to] of this.hun.rep) {
+    for (const [from, to] of this.lang === "ru" ? RU_BY_EAR : this.hun.rep) {
       let at = base.indexOf(from);
       while (at >= 0) {
-        consider(base.slice(0, at) + to.replace(/_/g, " ") + base.slice(at + from.length), 0.8);
+        const e = base.slice(0, at) + to.replace(/_/g, " ") + base.slice(at + from.length);
+        consider(e, COST.rep);
         at = base.indexOf(from, at + 1);
       }
     }
     for (let i = 0; i < n - 1; i++) {
       // Swapped neighbours: teh → the, recieve → receive.
+      if (base[i] === base[i + 1]) continue;
       const e = base.slice(0, i) + base[i + 1] + base[i] + base.slice(i + 2);
       edits.push(e);
-      consider(e, 1);
+      consider(e, slips.swap(i));
     }
     for (let i = 0; i < n; i++) {
       // A letter too many; a doubled one is the likelier slip.
       const e = base.slice(0, i) + base.slice(i + 1);
       edits.push(e);
-      consider(e, base[i] === base[i - 1] || base[i] === base[i + 1] ? 2 : 3);
+      consider(e, slips.extra(base, i));
     }
     for (let i = 0; i <= n; i++) {
       for (const c of this.alphabet) {
         // A letter missing: tomorow → tomorrow, dont → don't.
         const e = base.slice(0, i) + c + base.slice(i);
         edits.push(e);
-        const doubled = c === base[i - 1] || c === base[i];
-        consider(e, c === "'" ? 1.5 : doubled ? 2 : cost.insert);
+        consider(e, slips.missing(base, i, c));
       }
     }
     for (let i = 0; i < n; i++) {
@@ -325,28 +415,40 @@ class HunspellSpeller implements Speller {
         // A wrong letter; a vowel for a vowel is the commonest (definately, харошая).
         const e = base.slice(0, i) + c + base.slice(i + 1);
         edits.push(e);
-        const alike = SOUND_ALIKE[this.lang].some((g) => g.includes(c) && g.includes(base[i]));
-        consider(e, isVowel(c) && isVowel(base[i]) ? 2.5 : alike ? 2.8 : 4);
+        consider(e, slips.wrong(base, i, c));
       }
     }
     // Two words run together: вообщем → в общем, alot → a lot.
-    for (let i = 1; i < n; i++) consider(`${base.slice(0, i)} ${base.slice(i)}`, 4.5);
+    for (let i = 1; i < n; i++) consider(`${base.slice(0, i)} ${base.slice(i)}`, COST.split);
 
-    // Two wrong vowels — the unstressed-vowel slip that dominates Russian spelling
-    // (малако → молоко, пашол → пошел). Cheap: only vowel pairs are tried.
+    // Two slips or more, among the common words.
+    if (n >= 4 && listed.length === 0) {
+      const limit = n >= 9 ? 9 : n >= 6 ? 7.5 : 6;
+      const letters = letterMask(frequencyKey(base));
+      for (let length = n - 2; length <= n + 2; length++) {
+        for (const common of this.byLength.get(length) ?? []) {
+          if (bitCount(common.mask ^ letters) > 5) continue;
+          const cost = slips.distance(base, common.lower, limit);
+          if (cost < Number.POSITIVE_INFINITY) consider(common.word, cost);
+        }
+      }
+    }
+
+    // Two wrong vowels in a rarer word — the unstressed-vowel slip that dominates Russian
+    // spelling (малако → молоко, пашол → пошел).
+    // Out of time before every likely word was seen: the best so far may be a wrong one.
+    const cutShort = timedOut;
     const vowelAt: number[] = [];
-    for (let i = 0; i < n; i++) if (isVowel(base[i])) vowelAt.push(i);
-    const twoVowels = cost.twoVowels;
+    for (let i = 0; i < n && listed.length === 0; i++) if (slips.isVowel(base[i])) vowelAt.push(i);
     for (let a = 0; a < vowelAt.length; a++) {
       for (let b = a + 1; b < vowelAt.length; b++) {
         const [i, j] = [vowelAt[a], vowelAt[b]];
-        for (const v of this.vowels) {
-          if (v === base[i]) continue;
-          for (const w of this.vowels) {
-            if (w === base[j]) continue;
+        for (const v of slips.soundalikes(base[i])) {
+          const one = slips.wrong(base, i, v) + COST.second;
+          for (const w of slips.soundalikes(base[j])) {
             consider(
               base.slice(0, i) + v + base.slice(i + 1, j) + w + base.slice(j + 1),
-              twoVowels,
+              one + slips.wrong(base, j, w),
             );
           }
         }
@@ -355,52 +457,121 @@ class HunspellSpeller implements Speller {
 
     // Nothing close yet: try two edits, but only the cheap kinds — a vowel swap or a
     // doubled letter — on top of every first edit.
-    if (scores.size === 0) {
+    if (scores.size === 0 && listed.length === 0) {
+      budget = Math.min(budget, LAST_RESORT_LOOKUPS);
       for (const e of edits) {
         if (budget <= 0) break;
         for (let i = 0; i < e.length; i++) {
-          if (isVowel(e[i])) {
-            for (const v of this.vowels) {
-              if (v !== e[i]) consider(e.slice(0, i) + v + e.slice(i + 1), 5);
+          if (slips.isVowel(e[i])) {
+            for (const v of slips.vowels) {
+              if (v !== e[i]) consider(e.slice(0, i) + v + e.slice(i + 1), 7);
             }
           }
-          if (e[i] === e[i + 1]) consider(e.slice(0, i) + e.slice(i + 1), 5.5);
-          else consider(e.slice(0, i) + e[i] + e.slice(i), 5.5);
+          if (e[i] === e[i + 1]) consider(e.slice(0, i) + e.slice(i + 1), 7.5);
+          else consider(e.slice(0, i) + e[i] + e.slice(i), 7.5);
         }
       }
     }
 
-    const sorted = [...scores.entries()]
-      .sort(
-        (a, b) =>
-          a[1] - b[1] ||
-          Math.abs(a[0].length - n) - Math.abs(b[0].length - n) ||
-          Number(b[0][0]?.toLowerCase() === base[0]) - Number(a[0][0]?.toLowerCase() === base[0]) ||
-          this.collator.compare(a[0], b[0]),
-      )
-      .map(([w]) => w);
-    // ru_RU lists many words both with ё and with е: offer one, the ё spelling.
-    const byPlainE = new Map<string, string>();
-    for (const w of sorted) {
-      const key = w.replace(/ё/g, "е").replace(/Ё/g, "Е");
+    const sorted = [...scores.entries()].sort(
+      (a, b) =>
+        a[1] - b[1] ||
+        Math.abs(a[0].length - n) - Math.abs(b[0].length - n) ||
+        Number(b[0][0]?.toLowerCase() === base[0]) - Number(a[0][0]?.toLowerCase() === base[0]) ||
+        this.collator.compare(a[0], b[0]),
+    );
+    // ru_RU lists many words both with ё and with е: offer one, the ё spelling unless the
+    // frequency list says that people mean another word by it (небо, not нёбо).
+    const byPlainE = new Map<string, [word: string, score: number]>();
+    for (const [w, score] of sorted) {
+      const key = frequencyKey(w);
       const prev = byPlainE.get(key);
-      if (prev === undefined || (!/[ёЁ]/.test(prev) && /[ёЁ]/.test(w))) byPlainE.set(key, w);
+      if (prev === undefined) byPlainE.set(key, [this.spelled(w), score]);
+      else if (!this.bands.has(key) && !/[ёЁ]/.test(prev[0]) && /[ёЁ]/.test(w)) prev[0] = w;
     }
-    const ranked = [
-      ...new Set(sorted.map((w) => byPlainE.get(w.replace(/ё/g, "е").replace(/Ё/g, "Е")) ?? w)),
-    ].slice(0, max);
+    const merged = [...byPlainE.values()];
+    const ranked = [...listed, ...merged.map(([w]) => w)];
+    const [first, second] = merged;
+    // A capitalised word may be a name the dictionary does not know (Яндекс is not Индекс).
+    const limit = isCapitalized(typed) ? SURE_LIMIT_NAME : SURE_LIMIT;
+    const sure =
+      listed.length > 0 ||
+      (first !== undefined &&
+        !cutShort &&
+        first[1] <= limit &&
+        (second === undefined || second[1] - first[1] >= SURE_MARGIN));
 
-    if (isCapitalized(typed) || (isUpper(typed) && typed.length === 1)) {
-      return ranked.map((w) => capitalize(w));
+    const recase = (w: string) => {
+      if (isCapitalized(typed) || (isUpper(typed) && typed.length === 1)) return capitalize(w);
+      return isUpper(typed) ? w.toUpperCase() : w;
+    };
+    return { suggestions: [...new Set(ranked.map(recase))].slice(0, max), sure };
+  }
+
+  /** The spelling in use of a Russian word the dictionary has with е and with ё. */
+  private spelled(word: string): string {
+    const key = frequencyKey(word);
+    return this.bands.has(key) ? (this.withYo.get(key) ?? word) : word;
+  }
+
+  /** Corrections written down in a table, for slips no search finds. */
+  private listed(base: string): readonly string[] {
+    const table = this.lang === "ru" ? RU_FIXES : EN_FIXES;
+    if (Object.hasOwn(table, base)) return table[base];
+    const particle = this.lang === "ru" && RU_WITH_PARTICLE.exec(base);
+    return particle ? [`${particle[1]}-${particle[2]}`] : [];
+  }
+
+  /**
+   * What a capitalised word the dictionary does not know was meant to be: a common name one
+   * slip away (Amercia, Маскве), or a long common word. Nothing for a real name.
+   */
+  nameFixes(word: string, max = 3): Proposal {
+    const base = this.hun.normalize(word).toLowerCase();
+    const n = base.length;
+    const listed = this.listed(base);
+    if (listed.length) return { suggestions: listed.map(capitalize), sure: true };
+    if (n < 4 || n > MAX_SUGGEST_LENGTH) return { suggestions: [], sure: false };
+    const letters = letterMask(frequencyKey(base));
+    const found: [string, number][] = [];
+    for (let length = n - 1; length <= n + 1; length++) {
+      for (const common of this.byLength.get(length) ?? []) {
+        if (bitCount(common.mask ^ letters) > 3) continue;
+        common.name ??= this.hun.check(capitalize(common.lower));
+        const limit = common.name ? nameLimit(n) : n >= WORD_NOT_NAME ? COST.swap : -1;
+        if (limit < 0) continue;
+        const cost = this.slips.distance(base, common.lower, limit);
+        if (cost < Number.POSITIVE_INFINITY)
+          found.push([common.word, cost + this.rarity(common.word)]);
+      }
     }
-    if (isUpper(typed)) return ranked.map((w) => w.toUpperCase());
-    return ranked;
+    found.sort((a, b) => a[1] - b[1] || this.collator.compare(a[0], b[0]));
+    return { suggestions: found.slice(0, max).map(([w]) => capitalize(w)), sure: false };
+  }
+
+  /** How much being rare costs a candidate; two words are as rare as their product. */
+  private rarity(word: string): number {
+    if (!this.bands.size) return 0;
+    const parts = word.split(" ");
+    let band = PAIR_BANDS * (parts.length - 1);
+    for (const part of parts) {
+      band += part.length < 2 ? 0 : (this.bands.get(frequencyKey(part)) ?? this.rareBand);
+    }
+    return band * COST.rarity;
   }
 }
 
-/** Builds a speller from the text of a Hunspell .aff and .dic file. */
-export function createSpeller(lang: SpellLang, aff: string, dic: string): Speller {
-  return new HunspellSpeller(lang, new Hunspell(aff, dic));
+/**
+ * Builds a speller from the text of a Hunspell .aff and .dic file. With `frequencies` (see
+ * _word-frequency.ts) suggestions are also ranked by how common the words are.
+ */
+export function createSpeller(
+  lang: SpellLang,
+  aff: string,
+  dic: string,
+  frequencies = "",
+): Speller {
+  return new HunspellSpeller(lang, new Hunspell(aff, dic), frequencies);
 }
 
 interface Token {
@@ -445,10 +616,9 @@ function sameName(a: string, b: string): boolean {
   return (da && db) || (da && b === ".") || (a === "." && db);
 }
 
-/** The text with URLs, e-mail addresses and domain names replaced by spaces. Linear time. */
-function maskUrls(text: string): string {
-  let out = "";
-  let copied = 0;
+/** Where the URLs, e-mail addresses and domain names of a text are. Linear time. */
+function urlRanges(text: string): [number, number][] {
+  const ranges: [number, number][] = [];
   let nameTried = false; // a domain match was already tried in the current dotted name
   let prev = "";
   let i = 0;
@@ -466,13 +636,23 @@ function maskUrls(text: string): string {
       i += ch.length;
       continue;
     }
-    out += text.slice(copied, i) + " ".repeat(end - i);
-    copied = end;
+    ranges.push([i, end]);
     const last = text.codePointAt(end - 1) as number;
     prev = String.fromCodePoint(
       last >= 0xdc00 && last <= 0xdfff ? (text.codePointAt(end - 2) as number) : last,
     );
     i = end;
+  }
+  return ranges;
+}
+
+/** The text with URLs, e-mail addresses and domain names replaced by spaces. */
+function maskUrls(text: string): string {
+  let out = "";
+  let copied = 0;
+  for (const [start, end] of urlRanges(text)) {
+    out += text.slice(copied, start) + " ".repeat(end - start);
+    copied = end;
   }
   return copied ? out + text.slice(copied) : text;
 }
@@ -524,9 +704,11 @@ export function languagesIn(text: string): SpellLang[] {
   return out;
 }
 
+export type SuggestionCache = Map<string, Proposal>;
+
 export interface CheckOptions {
-  /** Suggestions computed so far, keyed by `${lang}:${word}`; reused across checks. */
-  cache?: Map<string, string[]>;
+  /** Corrections worked out so far; pass the same map again to reuse them across checks. */
+  cache?: SuggestionCache;
   /** Most suggestions per word. */
   maxSuggestions?: number;
   /**
@@ -540,6 +722,8 @@ export interface CheckOptions {
    * which takes up to a second.
    */
   suggestTimeoutMs?: number;
+  /** Words never flagged (the user's own list), in lower case. */
+  ignore?: ReadonlySet<string>;
   /** Clock for `deadline` and `suggestTimeoutMs`, in milliseconds; default `performance.now()`. */
   now?: Clock;
 }
@@ -549,7 +733,7 @@ export function checkSpelling(
   spellers: Partial<Record<SpellLang, Speller>>,
   options: CheckOptions = {},
 ): SpellCheckResult {
-  const cache = options.cache ?? new Map<string, string[]>();
+  const cache = options.cache ?? new Map<string, Proposal>();
   const max = options.maxSuggestions ?? 3;
   const now = options.now ?? defaultClock;
   const misspelled: MisspelledWord[] = [];
@@ -570,29 +754,52 @@ export function checkSpelling(
 
   const flag = (speller: Speller, word: string, offset: number) => {
     const key = `${speller.lang}:${word}`;
-    let suggestions = cache.get(key);
-    if (!suggestions) {
+    const found: MisspelledWord = {
+      word,
+      offset,
+      length: word.length,
+      suggestions: [],
+      lang: speller.lang,
+    };
+    let proposal = cache.get(key);
+    if (!proposal) {
       if (options.deadline !== undefined && now() > options.deadline) {
-        misspelled.push({
-          word,
-          offset,
-          length: word.length,
-          suggestions: [],
-          lang: speller.lang,
-          pending: true,
-        });
+        misspelled.push({ ...found, pending: true });
         return;
       }
       const timeout = options.suggestTimeoutMs;
-      suggestions = speller.suggest(
+      proposal = speller.propose(
         word,
         max,
         timeout === undefined ? undefined : now() + timeout,
         now,
       );
-      cache.set(key, suggestions);
+      cache.set(key, proposal);
     }
-    misspelled.push({ word, offset, length: word.length, suggestions, lang: speller.lang });
+    found.suggestions = proposal.suggestions;
+    if (proposal.suggestions.length && !proposal.sure) found.unsure = true;
+    misspelled.push(found);
+  };
+
+  /** A capitalised word inside a sentence: a name, unless it is a slip away from a known one. */
+  const flagName = (speller: Speller, word: string, offset: number) => {
+    const key = `name:${speller.lang}:${word}`;
+    let fixes = cache.get(key);
+    if (!fixes) {
+      fixes = speller.nameFixes(word, max);
+      cache.set(key, fixes);
+    }
+    const { suggestions, sure } = fixes;
+    if (!suggestions.length) return;
+    const found: MisspelledWord = {
+      word,
+      offset,
+      length: word.length,
+      suggestions,
+      lang: speller.lang,
+    };
+    if (!sure) found.unsure = true;
+    misspelled.push(found);
   };
 
   /** One word (or one part of a hyphenated word): decide whether to flag it. */
@@ -601,10 +808,11 @@ export function checkSpelling(
     if (letters.length < 3) return;
     if (isUpper(letters)) return; // NASA, ГОСТ
     if (isKnown(speller, word)) return;
+    if (options.ignore?.has(word.toLowerCase())) return;
     const rest = word.slice(1);
     if (rest !== rest.toLowerCase()) return; // iPhone, McDonald, CamelCase
-    if (isUpper(word.charAt(0)) && !sentenceStart) return; // a name mid-sentence
-    flag(speller, word, offset);
+    if (isUpper(word.charAt(0)) && !sentenceStart) flagName(speller, word, offset);
+    else flag(speller, word, offset);
   };
 
   for (const token of tokenize(text)) {
@@ -620,12 +828,17 @@ export function checkSpelling(
       judge(speller, token.word, token.offset, token.sentenceStart);
       continue;
     }
-    if (isKnown(speller, word)) continue;
+    if (isKnown(speller, word) || options.ignore?.has(word.toLowerCase())) continue;
     // A hyphenated compound the dictionary does not list: check each part on its own.
     let at = 0;
     for (const part of token.word.split(/[-‐]/)) {
       const isParticle = speller.lang === "ru" && at > 0 && RU_PARTICLES.has(part.toLowerCase());
-      if (!isParticle) {
+      // «Киево-Печерская», «Ямало-Ненецкий»: a stem, not a name.
+      const isStem =
+        speller.lang === "ru" &&
+        /^\p{Lu}\p{Ll}+о$/u.test(part) &&
+        /-./.test(token.word.slice(at + part.length));
+      if (!isParticle && !isStem) {
         judge(speller, part, token.offset + at, at === 0 && token.sentenceStart);
       }
       at += part.length + 1;
@@ -639,4 +852,47 @@ export function checkSpelling(
     skippedWords,
     unloaded,
   };
+}
+
+export interface TextCheckResult extends SpellCheckResult {
+  /** Misspelled words and everything the rules found, in text order, without overlaps. */
+  issues: TextIssue[];
+}
+
+/** The rule findings alone; pass them to `checkText` to reuse them between time slices. */
+export function checkRules(
+  text: string,
+  spellers: Partial<Record<SpellLang, Speller>>,
+): TextIssue[] {
+  const lookup = (speller: Speller | undefined) =>
+    speller ? (word: string) => speller.correct(word) : undefined;
+  return findRuleIssues(text, {
+    known: { ru: lookup(spellers.ru), en: lookup(spellers.en) },
+    masked: urlRanges(text),
+  });
+}
+
+/** Spelling and rules together. */
+export function checkText(
+  text: string,
+  spellers: Partial<Record<SpellLang, Speller>>,
+  options: CheckOptions & { rules?: readonly TextIssue[] } = {},
+): TextCheckResult {
+  const result = checkSpelling(text, spellers, options);
+  const rules = options.rules ?? checkRules(text, spellers);
+  const spelling = result.misspelled.map((m): TextIssue => {
+    const issue: TextIssue = {
+      kind: RULE_KIND.spelling,
+      rule: "spelling",
+      offset: m.offset,
+      length: m.length,
+      text: m.word,
+      suggestions: m.suggestions,
+      before: "",
+    };
+    if (m.pending) issue.pending = true;
+    if (m.unsure) issue.unsure = true;
+    return issue;
+  });
+  return { ...result, issues: withoutOverlaps([...spelling, ...rules]) };
 }

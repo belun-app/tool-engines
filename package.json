@@ -1,6 +1,6 @@
 {
   "name": "@belun-app/tool-engines",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Dependency-free TypeScript engines for in-browser tools: PDF merge, split and rotate, ZIP, EXIF removal, calculators, converters, text and developer utilities.",
   "keywords": [
     "typescript",
@@ -60,6 +60,10 @@
     "./zip": {
       "types": "./dist/_zip.d.ts",
       "default": "./dist/_zip.js"
+    },
+    "./convert/ru-numerals": {
+      "types": "./dist/convert/_ru-numerals.d.ts",
+      "default": "./dist/convert/_ru-numerals.js"
     },
     "./convert/base64-to-image": {
       "types": "./dist/convert/base64-to-image.d.ts",
@@ -293,6 +297,26 @@
       "types": "./dist/image/rotate-flip-image.d.ts",
       "default": "./dist/image/rotate-flip-image.js"
     },
+    "./math/triangle-angle": {
+      "types": "./dist/math/_triangle-angle.d.ts",
+      "default": "./dist/math/_triangle-angle.js"
+    },
+    "./math/triangle-exact": {
+      "types": "./dist/math/_triangle-exact.d.ts",
+      "default": "./dist/math/_triangle-exact.js"
+    },
+    "./math/triangle-geometry": {
+      "types": "./dist/math/_triangle-geometry.d.ts",
+      "default": "./dist/math/_triangle-geometry.js"
+    },
+    "./math/triangle-number": {
+      "types": "./dist/math/_triangle-number.d.ts",
+      "default": "./dist/math/_triangle-number.js"
+    },
+    "./math/triangle-steps": {
+      "types": "./dist/math/_triangle-steps.d.ts",
+      "default": "./dist/math/_triangle-steps.js"
+    },
     "./math/age-calculator": {
       "types": "./dist/math/age-calculator.d.ts",
       "default": "./dist/math/age-calculator.js"
@@ -429,9 +453,89 @@
       "types": "./dist/media/youtube-thumbnail-downloader.d.ts",
       "default": "./dist/media/youtube-thumbnail-downloader.js"
     },
+    "./pdf/bidi": {
+      "types": "./dist/pdf/_bidi.d.ts",
+      "default": "./dist/pdf/_bidi.js"
+    },
+    "./pdf/docx-fonts": {
+      "types": "./dist/pdf/_docx-fonts.d.ts",
+      "default": "./dist/pdf/_docx-fonts.js"
+    },
+    "./pdf/docx-layout": {
+      "types": "./dist/pdf/_docx-layout.d.ts",
+      "default": "./dist/pdf/_docx-layout.js"
+    },
+    "./pdf/docx-pdf": {
+      "types": "./dist/pdf/_docx-pdf.d.ts",
+      "default": "./dist/pdf/_docx-pdf.js"
+    },
+    "./pdf/docx-read": {
+      "types": "./dist/pdf/_docx-read.d.ts",
+      "default": "./dist/pdf/_docx-read.js"
+    },
+    "./pdf/docx-text": {
+      "types": "./dist/pdf/_docx-text.d.ts",
+      "default": "./dist/pdf/_docx-text.js"
+    },
+    "./pdf/docx": {
+      "types": "./dist/pdf/_docx.d.ts",
+      "default": "./dist/pdf/_docx.js"
+    },
+    "./pdf/pdf-blocks": {
+      "types": "./dist/pdf/_pdf-blocks.d.ts",
+      "default": "./dist/pdf/_pdf-blocks.js"
+    },
+    "./pdf/pdf-convert": {
+      "types": "./dist/pdf/_pdf-convert.d.ts",
+      "default": "./dist/pdf/_pdf-convert.js"
+    },
+    "./pdf/pdf-filters": {
+      "types": "./dist/pdf/_pdf-filters.d.ts",
+      "default": "./dist/pdf/_pdf-filters.js"
+    },
+    "./pdf/pdf-headings": {
+      "types": "./dist/pdf/_pdf-headings.d.ts",
+      "default": "./dist/pdf/_pdf-headings.js"
+    },
     "./pdf/pdf-lib": {
       "types": "./dist/pdf/_pdf-lib.d.ts",
       "default": "./dist/pdf/_pdf-lib.js"
+    },
+    "./pdf/pdf-notes": {
+      "types": "./dist/pdf/_pdf-notes.d.ts",
+      "default": "./dist/pdf/_pdf-notes.js"
+    },
+    "./pdf/pdf-ocr": {
+      "types": "./dist/pdf/_pdf-ocr.d.ts",
+      "default": "./dist/pdf/_pdf-ocr.js"
+    },
+    "./pdf/pdf-page": {
+      "types": "./dist/pdf/_pdf-page.d.ts",
+      "default": "./dist/pdf/_pdf-page.js"
+    },
+    "./pdf/pdf-sample": {
+      "types": "./dist/pdf/_pdf-sample.d.ts",
+      "default": "./dist/pdf/_pdf-sample.js"
+    },
+    "./pdf/pdf-tables": {
+      "types": "./dist/pdf/_pdf-tables.d.ts",
+      "default": "./dist/pdf/_pdf-tables.js"
+    },
+    "./pdf/pdf-tags": {
+      "types": "./dist/pdf/_pdf-tags.d.ts",
+      "default": "./dist/pdf/_pdf-tags.js"
+    },
+    "./pdf/sfnt": {
+      "types": "./dist/pdf/_sfnt.d.ts",
+      "default": "./dist/pdf/_sfnt.js"
+    },
+    "./pdf/tex-encodings": {
+      "types": "./dist/pdf/_tex-encodings.d.ts",
+      "default": "./dist/pdf/_tex-encodings.js"
+    },
+    "./pdf/xml": {
+      "types": "./dist/pdf/_xml.d.ts",
+      "default": "./dist/pdf/_xml.js"
     },
     "./pdf/add-page-numbers-to-pdf": {
       "types": "./dist/pdf/add-page-numbers-to-pdf.d.ts",
@@ -473,6 +577,46 @@
       "types": "./dist/pdf/word-to-pdf.d.ts",
       "default": "./dist/pdf/word-to-pdf.js"
     },
+    "./seo/robots-match": {
+      "types": "./dist/seo/_robots-match.d.ts",
+      "default": "./dist/seo/_robots-match.js"
+    },
+    "./seo/sitemap-crawler": {
+      "types": "./dist/seo/_sitemap-crawler.d.ts",
+      "default": "./dist/seo/_sitemap-crawler.js"
+    },
+    "./seo/sitemap-import": {
+      "types": "./dist/seo/_sitemap-import.d.ts",
+      "default": "./dist/seo/_sitemap-import.js"
+    },
+    "./seo/sitemap-xml": {
+      "types": "./dist/seo/_sitemap-xml.d.ts",
+      "default": "./dist/seo/_sitemap-xml.js"
+    },
+    "./seo/utm-bulk": {
+      "types": "./dist/seo/_utm-bulk.d.ts",
+      "default": "./dist/seo/_utm-bulk.js"
+    },
+    "./seo/utm-channels": {
+      "types": "./dist/seo/_utm-channels.d.ts",
+      "default": "./dist/seo/_utm-channels.js"
+    },
+    "./seo/utm-core": {
+      "types": "./dist/seo/_utm-core.d.ts",
+      "default": "./dist/seo/_utm-core.js"
+    },
+    "./seo/utm-lint": {
+      "types": "./dist/seo/_utm-lint.d.ts",
+      "default": "./dist/seo/_utm-lint.js"
+    },
+    "./seo/utm-platforms": {
+      "types": "./dist/seo/_utm-platforms.d.ts",
+      "default": "./dist/seo/_utm-platforms.js"
+    },
+    "./seo/utm-sources": {
+      "types": "./dist/seo/_utm-sources.d.ts",
+      "default": "./dist/seo/_utm-sources.js"
+    },
     "./seo/keyword-density-checker": {
       "types": "./dist/seo/keyword-density-checker.d.ts",
       "default": "./dist/seo/keyword-density-checker.js"
@@ -497,6 +641,18 @@
       "types": "./dist/seo/xml-sitemap-generator.d.ts",
       "default": "./dist/seo/xml-sitemap-generator.js"
     },
+    "./system/key-codes": {
+      "types": "./dist/system/_key-codes.d.ts",
+      "default": "./dist/system/_key-codes.js"
+    },
+    "./system/keyboard-session": {
+      "types": "./dist/system/_keyboard-session.d.ts",
+      "default": "./dist/system/_keyboard-session.js"
+    },
+    "./system/mic-check": {
+      "types": "./dist/system/_mic-check.d.ts",
+      "default": "./dist/system/_mic-check.js"
+    },
     "./system/dead-pixel-test": {
       "types": "./dist/system/dead-pixel-test.d.ts",
       "default": "./dist/system/dead-pixel-test.js"
@@ -517,17 +673,101 @@
       "types": "./dist/system/webcam-test.d.ts",
       "default": "./dist/system/webcam-test.js"
     },
+    "./text/abbreviations": {
+      "types": "./dist/text/_abbreviations.d.ts",
+      "default": "./dist/text/_abbreviations.js"
+    },
+    "./text/en-words": {
+      "types": "./dist/text/_en-words.d.ts",
+      "default": "./dist/text/_en-words.js"
+    },
+    "./text/essay-words": {
+      "types": "./dist/text/_essay-words.d.ts",
+      "default": "./dist/text/_essay-words.js"
+    },
+    "./text/exam-words": {
+      "types": "./dist/text/_exam-words.d.ts",
+      "default": "./dist/text/_exam-words.js"
+    },
     "./text/hunspell": {
       "types": "./dist/text/_hunspell.d.ts",
       "default": "./dist/text/_hunspell.js"
+    },
+    "./text/length-goal": {
+      "types": "./dist/text/_length-goal.d.ts",
+      "default": "./dist/text/_length-goal.js"
+    },
+    "./text/page-layout": {
+      "types": "./dist/text/_page-layout.d.ts",
+      "default": "./dist/text/_page-layout.js"
+    },
+    "./text/ru-words": {
+      "types": "./dist/text/_ru-words.d.ts",
+      "default": "./dist/text/_ru-words.js"
+    },
+    "./text/speech-pace": {
+      "types": "./dist/text/_speech-pace.d.ts",
+      "default": "./dist/text/_speech-pace.js"
+    },
+    "./text/speech-script": {
+      "types": "./dist/text/_speech-script.d.ts",
+      "default": "./dist/text/_speech-script.js"
+    },
+    "./text/speech-voices": {
+      "types": "./dist/text/_speech-voices.d.ts",
+      "default": "./dist/text/_speech-voices.js"
+    },
+    "./text/spell-slips": {
+      "types": "./dist/text/_spell-slips.d.ts",
+      "default": "./dist/text/_spell-slips.js"
+    },
+    "./text/spoken-english": {
+      "types": "./dist/text/_spoken-english.d.ts",
+      "default": "./dist/text/_spoken-english.js"
+    },
+    "./text/spoken-russian": {
+      "types": "./dist/text/_spoken-russian.d.ts",
+      "default": "./dist/text/_spoken-russian.js"
     },
     "./text/stop-words": {
       "types": "./dist/text/_stop-words.d.ts",
       "default": "./dist/text/_stop-words.js"
     },
+    "./text/syllables": {
+      "types": "./dist/text/_syllables.d.ts",
+      "default": "./dist/text/_syllables.js"
+    },
+    "./text/text-encoding": {
+      "types": "./dist/text/_text-encoding.d.ts",
+      "default": "./dist/text/_text-encoding.js"
+    },
+    "./text/text-picture": {
+      "types": "./dist/text/_text-picture.d.ts",
+      "default": "./dist/text/_text-picture.js"
+    },
+    "./text/text-rules": {
+      "types": "./dist/text/_text-rules.d.ts",
+      "default": "./dist/text/_text-rules.js"
+    },
     "./text/text-stats": {
       "types": "./dist/text/_text-stats.d.ts",
       "default": "./dist/text/_text-stats.js"
+    },
+    "./text/text-volume": {
+      "types": "./dist/text/_text-volume.d.ts",
+      "default": "./dist/text/_text-volume.js"
+    },
+    "./text/unique-words": {
+      "types": "./dist/text/_unique-words.d.ts",
+      "default": "./dist/text/_unique-words.js"
+    },
+    "./text/whitespace-extras": {
+      "types": "./dist/text/_whitespace-extras.d.ts",
+      "default": "./dist/text/_whitespace-extras.js"
+    },
+    "./text/word-frequency": {
+      "types": "./dist/text/_word-frequency.d.ts",
+      "default": "./dist/text/_word-frequency.js"
     },
     "./text/ai-text-cleaner": {
       "types": "./dist/text/ai-text-cleaner.d.ts",
@@ -612,6 +852,126 @@
     "./text/words-to-minutes-calculator": {
       "types": "./dist/text/words-to-minutes-calculator.d.ts",
       "default": "./dist/text/words-to-minutes-calculator.js"
+    },
+    "./utility/barcode-ai": {
+      "types": "./dist/utility/_barcode-ai.d.ts",
+      "default": "./dist/utility/_barcode-ai.js"
+    },
+    "./utility/barcode-bulk": {
+      "types": "./dist/utility/_barcode-bulk.d.ts",
+      "default": "./dist/utility/_barcode-bulk.js"
+    },
+    "./utility/barcode-csv": {
+      "types": "./dist/utility/_barcode-csv.d.ts",
+      "default": "./dist/utility/_barcode-csv.js"
+    },
+    "./utility/barcode-decode": {
+      "types": "./dist/utility/_barcode-decode.d.ts",
+      "default": "./dist/utility/_barcode-decode.js"
+    },
+    "./utility/barcode-draw": {
+      "types": "./dist/utility/_barcode-draw.d.ts",
+      "default": "./dist/utility/_barcode-draw.js"
+    },
+    "./utility/barcode-gs1": {
+      "types": "./dist/utility/_barcode-gs1.d.ts",
+      "default": "./dist/utility/_barcode-gs1.js"
+    },
+    "./utility/barcode-tables": {
+      "types": "./dist/utility/_barcode-tables.d.ts",
+      "default": "./dist/utility/_barcode-tables.js"
+    },
+    "./utility/pomodoro-core": {
+      "types": "./dist/utility/_pomodoro-core.d.ts",
+      "default": "./dist/utility/_pomodoro-core.js"
+    },
+    "./utility/pomodoro-log": {
+      "types": "./dist/utility/_pomodoro-log.d.ts",
+      "default": "./dist/utility/_pomodoro-log.js"
+    },
+    "./utility/pomodoro-plan": {
+      "types": "./dist/utility/_pomodoro-plan.d.ts",
+      "default": "./dist/utility/_pomodoro-plan.js"
+    },
+    "./utility/screen-data": {
+      "types": "./dist/utility/_screen-data.d.ts",
+      "default": "./dist/utility/_screen-data.js"
+    },
+    "./utility/typing-norms": {
+      "types": "./dist/utility/_typing-norms.d.ts",
+      "default": "./dist/utility/_typing-norms.js"
+    },
+    "./utility/typing-texts": {
+      "types": "./dist/utility/_typing-texts.d.ts",
+      "default": "./dist/utility/_typing-texts.js"
+    },
+    "./utility/ua-bots": {
+      "types": "./dist/utility/_ua-bots.d.ts",
+      "default": "./dist/utility/_ua-bots.js"
+    },
+    "./utility/ua-checks": {
+      "types": "./dist/utility/_ua-checks.d.ts",
+      "default": "./dist/utility/_ua-checks.js"
+    },
+    "./utility/ua-explain": {
+      "types": "./dist/utility/_ua-explain.d.ts",
+      "default": "./dist/utility/_ua-explain.js"
+    },
+    "./utility/ua-list": {
+      "types": "./dist/utility/_ua-list.d.ts",
+      "default": "./dist/utility/_ua-list.js"
+    },
+    "./utility/ua-parse": {
+      "types": "./dist/utility/_ua-parse.d.ts",
+      "default": "./dist/utility/_ua-parse.js"
+    },
+    "./utility/ua-strings": {
+      "types": "./dist/utility/_ua-strings.d.ts",
+      "default": "./dist/utility/_ua-strings.js"
+    },
+    "./utility/wheel-list": {
+      "types": "./dist/utility/_wheel-list.d.ts",
+      "default": "./dist/utility/_wheel-list.js"
+    },
+    "./utility/wheel-odds": {
+      "types": "./dist/utility/_wheel-odds.d.ts",
+      "default": "./dist/utility/_wheel-odds.js"
+    },
+    "./utility/wheel-templates": {
+      "types": "./dist/utility/_wheel-templates.d.ts",
+      "default": "./dist/utility/_wheel-templates.js"
+    },
+    "./utility/word-cloud-color": {
+      "types": "./dist/utility/_word-cloud-color.d.ts",
+      "default": "./dist/utility/_word-cloud-color.js"
+    },
+    "./utility/word-cloud-count": {
+      "types": "./dist/utility/_word-cloud-count.d.ts",
+      "default": "./dist/utility/_word-cloud-count.js"
+    },
+    "./utility/word-cloud-forms": {
+      "types": "./dist/utility/_word-cloud-forms.d.ts",
+      "default": "./dist/utility/_word-cloud-forms.js"
+    },
+    "./utility/word-cloud-layout": {
+      "types": "./dist/utility/_word-cloud-layout.d.ts",
+      "default": "./dist/utility/_word-cloud-layout.js"
+    },
+    "./utility/word-cloud-list": {
+      "types": "./dist/utility/_word-cloud-list.d.ts",
+      "default": "./dist/utility/_word-cloud-list.js"
+    },
+    "./utility/word-cloud-outline": {
+      "types": "./dist/utility/_word-cloud-outline.d.ts",
+      "default": "./dist/utility/_word-cloud-outline.js"
+    },
+    "./utility/word-cloud-shapes": {
+      "types": "./dist/utility/_word-cloud-shapes.d.ts",
+      "default": "./dist/utility/_word-cloud-shapes.js"
+    },
+    "./utility/word-cloud-stop-words": {
+      "types": "./dist/utility/_word-cloud-stop-words.d.ts",
+      "default": "./dist/utility/_word-cloud-stop-words.js"
     },
     "./utility/barcode-generator": {
       "types": "./dist/utility/barcode-generator.d.ts",

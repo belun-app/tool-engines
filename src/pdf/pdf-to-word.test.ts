@@ -1,6 +1,134 @@
 import { deflateSync, inflateSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { extractPdfText, formatFileSize, pdfToWord } from "./pdf-to-word.js";
+import { PASSWORD_REQUIRED, WRONG_PASSWORD } from "./_pdf-lib.js";
+import { extractPdfText, formatFileSize, glyphNameToUnicode, pdfToWord } from "./pdf-to-word.js";
+
+/** Encrypted PDFs made with pypdf 6.12 (owner password "owner-pw"), two pages: */
+/** "Hello from page one" / "Second line" and a Flate-compressed "Compressed page two". */
+const ENCRYPTED: Record<string, string> = {
+  rc4_40_empty:
+    "JVBERi0xLjMKJeLjz9MKMSAwIG9iago8PAovVHlwZSAvQ2F0YWxvZwovUGFnZXMgMiAwIFIKPj4KZW5kb2JqCjIgMC" +
+    "BvYmoKPDwKL1R5cGUgL1BhZ2VzCi9LaWRzIFsgMyAwIFIgNSAwIFIgXQovQ291bnQgMgovUmVzb3VyY2VzIDw8Ci9G" +
+    "b250IDw8Ci9GMSA3IDAgUgo+Pgo+Pgo+PgplbmRvYmoKMyAwIG9iago8PAovVHlwZSAvUGFnZQovUGFyZW50IDIgMC" +
+    "BSCi9NZWRpYUJveCBbIDAgMCA1OTUgODQyIF0KL0NvbnRlbnRzIDQgMCBSCi9SZXNvdXJjZXMgPDwKL0ZvbnQgPDwK" +
+    "L0YxIDcgMCBSCj4+Cj4+Cj4+CmVuZG9iago0IDAgb2JqCjw8Ci9MZW5ndGggNzYKPj4Kc3RyZWFtCmGcnCqNw0KoIg" +
+    "VlYB6crWdHTkfH1ALWNhgUcwLwwjPyQousQWt2pXiz8ChSPsBu+AvDq+vu6+gIhTWgb6daJ5CFJEUDoXRWHdlOLL0K" +
+    "ZW5kc3RyZWFtCmVuZG9iago1IDAgb2JqCjw8Ci9UeXBlIC9QYWdlCi9QYXJlbnQgMiAwIFIKL01lZGlhQm94IFsgMC" +
+    "AwIDU5NSA4NDIgXQovQ29udGVudHMgNiAwIFIKL1Jlc291cmNlcyA8PAovRm9udCA8PAovRjEgNyAwIFIKPj4KPj4K" +
+    "Pj4KZW5kb2JqCjYgMCBvYmoKPDwKL0ZpbHRlciAvRmxhdGVEZWNvZGUKL0xlbmd0aCA1Ngo+PgpzdHJlYW0KkqfuYK" +
+    "oe1bHe5Ha2IBO2E7n1CjmbC8u01iGDv5FaAKvZqCeGxEMvo4sMp7AK1EfaYXcH2ZYwZjYKZW5kc3RyZWFtCmVuZG9i" +
+    "ago3IDAgb2JqCjw8Ci9UeXBlIC9Gb250Ci9TdWJ0eXBlIC9UeXBlMQovQmFzZUZvbnQgL0hlbHZldGljYQo+Pgplbm" +
+    "RvYmoKOCAwIG9iago8PAovViAxCi9SIDIKL0xlbmd0aCA0MAovUCA0Mjk0OTY3MjkyCi9GaWx0ZXIgL1N0YW5kYXJk" +
+    "Ci9PIDw1ZjE1MTRiNmFkNTJlZTI0YmY2OThlNzM2OTczY2IwMWUzMmJiNzNhMDg5MGEzNGIzZjViNWQ4MmYyM2Q2Yj" +
+    "Q5PgovVSA8OGFkYmM2ODVhOTI1ODgxZWVmYzRhZjZhMGJjOWYzNGRjOWI3ZGNkOTg3MmYzNDkxYzRiMDA3ODQ0ZTcy" +
+    "ODgyNj4KPj4KZW5kb2JqCnhyZWYKMCA5CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDAxNSAwMDAwMCBuIAowMD" +
+    "AwMDAwMDY0IDAwMDAwIG4gCjAwMDAwMDAxNjggMDAwMDAgbiAKMDAwMDAwMDI5NiAwMDAwMCBuIAowMDAwMDAwNDIy" +
+    "IDAwMDAwIG4gCjAwMDAwMDA1NTAgMDAwMDAgbiAKMDAwMDAwMDY3NyAwMDAwMCBuIAowMDAwMDAwNzQ3IDAwMDAwIG" +
+    "4gCnRyYWlsZXIKPDwKL1NpemUgOQovUm9vdCAxIDAgUgovSUQgWyA8MzYzMTM5MzMzMjY1NjYzMzMxMzE2MTYyMzkz" +
+    "NjMxNjY2MTY0NjMzMDY1MzAzODMyNjE2NDY2MzE2NDY1NjQ2Mj4gPDM2MzEzOTMzMzI2NTY2MzMzMTMxNjE2MjM5Mz" +
+    "YzMTY2NjE2NDYzMzA2NTMwMzgzMjYxNjQ2NjMxNjQ2NTY0NjI+IF0KL0VuY3J5cHQgOCAwIFIKPj4Kc3RhcnR4cmVm" +
+    "Cjk2MQolJUVPRgo=",
+  rc4_128_secret:
+    "JVBERi0xLjMKJeLjz9MKMSAwIG9iago8PAovVHlwZSAvQ2F0YWxvZwovUGFnZXMgMiAwIFIKPj4KZW5kb2JqCjIgMC" +
+    "BvYmoKPDwKL1R5cGUgL1BhZ2VzCi9LaWRzIFsgMyAwIFIgNSAwIFIgXQovQ291bnQgMgovUmVzb3VyY2VzIDw8Ci9G" +
+    "b250IDw8Ci9GMSA3IDAgUgo+Pgo+Pgo+PgplbmRvYmoKMyAwIG9iago8PAovVHlwZSAvUGFnZQovUGFyZW50IDIgMC" +
+    "BSCi9NZWRpYUJveCBbIDAgMCA1OTUgODQyIF0KL0NvbnRlbnRzIDQgMCBSCi9SZXNvdXJjZXMgPDwKL0ZvbnQgPDwK" +
+    "L0YxIDcgMCBSCj4+Cj4+Cj4+CmVuZG9iago0IDAgb2JqCjw8Ci9MZW5ndGggNzYKPj4Kc3RyZWFtCov37WvyjilCpp" +
+    "Vq182ATCHFSclkEbyhATOo7EZbullXlJeNPJ8GGz+ZUR1wH1oglUcaFBdoETrPf/CNSss/+Pigyo6WzWt2wRcbVV0K" +
+    "ZW5kc3RyZWFtCmVuZG9iago1IDAgb2JqCjw8Ci9UeXBlIC9QYWdlCi9QYXJlbnQgMiAwIFIKL01lZGlhQm94IFsgMC" +
+    "AwIDU5NSA4NDIgXQovQ29udGVudHMgNiAwIFIKL1Jlc291cmNlcyA8PAovRm9udCA8PAovRjEgNyAwIFIKPj4KPj4K" +
+    "Pj4KZW5kb2JqCjYgMCBvYmoKPDwKL0ZpbHRlciAvRmxhdGVEZWNvZGUKL0xlbmd0aCA1Ngo+PgpzdHJlYW0KU8ZX0L" +
+    "AZRlDbshPsu+Ik6bdrySayY2R2FGx7m9mUaWMouOlRRsV7ckhzHVHnREQ/xMhHRlYMiNcKZW5kc3RyZWFtCmVuZG9i" +
+    "ago3IDAgb2JqCjw8Ci9UeXBlIC9Gb250Ci9TdWJ0eXBlIC9UeXBlMQovQmFzZUZvbnQgL0hlbHZldGljYQo+Pgplbm" +
+    "RvYmoKOCAwIG9iago8PAovViAyCi9SIDMKL0xlbmd0aCAxMjgKL1AgNDI5NDk2NzI5MgovRmlsdGVyIC9TdGFuZGFy" +
+    "ZAovTyA8OTU0NzdjYzBlZjc4ZDNlNWNkNTlhZDE0ZWZlZmM1ZmNkMzcxZTk5ZmY1NjA5NzQyOGE1ODQ2ODNlODUwZD" +
+    "U4NT4KL1UgPGUwN2Q5YzVmMjNkYjEzYTE1MDgxYjVlMGNlN2UyNjVhMjhiZjRlNWU0ZTc1OGE0MTY0MDA0ZTU2ZmZm" +
+    "YTAxMDg+Cj4+CmVuZG9iagp4cmVmCjAgOQowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwMTUgMDAwMDAgbiAKMD" +
+    "AwMDAwMDA2NCAwMDAwMCBuIAowMDAwMDAwMTY4IDAwMDAwIG4gCjAwMDAwMDAyOTYgMDAwMDAgbiAKMDAwMDAwMDQy" +
+    "MiAwMDAwMCBuIAowMDAwMDAwNTUwIDAwMDAwIG4gCjAwMDAwMDA2NzcgMDAwMDAgbiAKMDAwMDAwMDc0NyAwMDAwMC" +
+    "BuIAp0cmFpbGVyCjw8Ci9TaXplIDkKL1Jvb3QgMSAwIFIKL0lEIFsgPDM2MzEzOTMzMzI2NTY2MzMzMTMxNjE2MjM5" +
+    "MzYzMTY2NjE2NDYzMzA2NTMwMzgzMjYxNjQ2NjMxNjQ2NTY0NjI+IDwzNjMxMzkzMzMyNjU2NjMzMzEzMTYxNjIzOT" +
+    "M2MzE2NjYxNjQ2MzMwNjUzMDM4MzI2MTY0NjYzMTY0NjU2NDYyPiBdCi9FbmNyeXB0IDggMCBSCj4+CnN0YXJ0eHJl" +
+    "Zgo5NjIKJSVFT0YK",
+  aes128_empty:
+    "JVBERi0xLjMKJeLjz9MKMSAwIG9iago8PAovVHlwZSAvQ2F0YWxvZwovUGFnZXMgMiAwIFIKPj4KZW5kb2JqCjIgMC" +
+    "BvYmoKPDwKL1R5cGUgL1BhZ2VzCi9LaWRzIFsgMyAwIFIgNSAwIFIgXQovQ291bnQgMgovUmVzb3VyY2VzIDw8Ci9G" +
+    "b250IDw8Ci9GMSA3IDAgUgo+Pgo+Pgo+PgplbmRvYmoKMyAwIG9iago8PAovVHlwZSAvUGFnZQovUGFyZW50IDIgMC" +
+    "BSCi9NZWRpYUJveCBbIDAgMCA1OTUgODQyIF0KL0NvbnRlbnRzIDQgMCBSCi9SZXNvdXJjZXMgPDwKL0ZvbnQgPDwK" +
+    "L0YxIDcgMCBSCj4+Cj4+Cj4+CmVuZG9iago0IDAgb2JqCjw8Ci9MZW5ndGggOTYKPj4Kc3RyZWFtCivsd5o1+N3EMx" +
+    "6mgRdFP6wF5Tv63wZ27DpKZpmKcm8u21Fui6b5BkXW/m4SRF/ic5VEjZLrvnrwOI3wq7/mBLqiM8V/oOH/QU4rYUJT" +
+    "d2PK06KleSm0pLzfJZ337gcAzQplbmRzdHJlYW0KZW5kb2JqCjUgMCBvYmoKPDwKL1R5cGUgL1BhZ2UKL1BhcmVudC" +
+    "AyIDAgUgovTWVkaWFCb3ggWyAwIDAgNTk1IDg0MiBdCi9Db250ZW50cyA2IDAgUgovUmVzb3VyY2VzIDw8Ci9Gb250" +
+    "IDw8Ci9GMSA3IDAgUgo+Pgo+Pgo+PgplbmRvYmoKNiAwIG9iago8PAovRmlsdGVyIC9GbGF0ZURlY29kZQovTGVuZ3" +
+    "RoIDgwCj4+CnN0cmVhbQoJHLPn2VaAPo/4RDZJOEyGAlW+iU5xGSyQLmyVBbzi0ctGNaZrJbMos/f4fcCswCTpCZAm" +
+    "kXayBa5gkn9FhzNMVVcNwc3RvIvXiqc+aLhX7wplbmRzdHJlYW0KZW5kb2JqCjcgMCBvYmoKPDwKL1R5cGUgL0Zvbn" +
+    "QKL1N1YnR5cGUgL1R5cGUxCi9CYXNlRm9udCAvSGVsdmV0aWNhCj4+CmVuZG9iago4IDAgb2JqCjw8Ci9WIDQKL1Ig" +
+    "NAovTGVuZ3RoIDEyOAovUCA0Mjk0OTY3MjkyCi9GaWx0ZXIgL1N0YW5kYXJkCi9PIDxjZTlkNTFlY2M0Nzk3MTFiZT" +
+    "cwN2FkMzc5YTU0YTBmNGIzMDkxNmQzMjQwMDg3ZWNhNWUyM2YxNWIyODM5M2YzPgovVSA8YjgzYTZjNDgxNTc1NzRi" +
+    "Mjg0ZDlmZTIxY2MzMGU3YmQyOGJmNGU1ZTRlNzU4YTQxNjQwMDRlNTZmZmZhMDEwOD4KL0NGIDw8Ci9TdGRDRiA8PA" +
+    "ovQXV0aEV2ZW50IC9Eb2NPcGVuCi9DRk0gL0FFU1YyCi9MZW5ndGggMTYKPj4KPj4KL1N0bUYgL1N0ZENGCi9TdHJG" +
+    "IC9TdGRDRgo+PgplbmRvYmoKeHJlZgowIDkKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDE1IDAwMDAwIG4gCj" +
+    "AwMDAwMDAwNjQgMDAwMDAgbiAKMDAwMDAwMDE2OCAwMDAwMCBuIAowMDAwMDAwMjk2IDAwMDAwIG4gCjAwMDAwMDA0" +
+    "NDIgMDAwMDAgbiAKMDAwMDAwMDU3MCAwMDAwMCBuIAowMDAwMDAwNzIxIDAwMDAwIG4gCjAwMDAwMDA3OTEgMDAwMD" +
+    "AgbiAKdHJhaWxlcgo8PAovU2l6ZSA5Ci9Sb290IDEgMCBSCi9JRCBbIDwzNjMxMzkzMzMyNjU2NjMzMzEzMTYxNjIz" +
+    "OTM2MzE2NjYxNjQ2MzMwNjUzMDM4MzI2MTY0NjYzMTY0NjU2NDYyPiA8MzYzMTM5MzMzMjY1NjYzMzMxMzE2MTYyMz" +
+    "kzNjMxNjY2MTY0NjMzMDY1MzAzODMyNjE2NDY2MzE2NDY1NjQ2Mj4gXQovRW5jcnlwdCA4IDAgUgo+PgpzdGFydHhy" +
+    "ZWYKMTA5OAolJUVPRgo=",
+  aes256r5_secret:
+    "JVBERi0xLjMKJeLjz9MKMSAwIG9iago8PAovVHlwZSAvQ2F0YWxvZwovUGFnZXMgMiAwIFIKPj4KZW5kb2JqCjIgMC" +
+    "BvYmoKPDwKL1R5cGUgL1BhZ2VzCi9LaWRzIFsgMyAwIFIgNSAwIFIgXQovQ291bnQgMgovUmVzb3VyY2VzIDw8Ci9G" +
+    "b250IDw8Ci9GMSA3IDAgUgo+Pgo+Pgo+PgplbmRvYmoKMyAwIG9iago8PAovVHlwZSAvUGFnZQovUGFyZW50IDIgMC" +
+    "BSCi9NZWRpYUJveCBbIDAgMCA1OTUgODQyIF0KL0NvbnRlbnRzIDQgMCBSCi9SZXNvdXJjZXMgPDwKL0ZvbnQgPDwK" +
+    "L0YxIDcgMCBSCj4+Cj4+Cj4+CmVuZG9iago0IDAgb2JqCjw8Ci9MZW5ndGggOTYKPj4Kc3RyZWFtCj4taVHg9xguoG" +
+    "xm0KQFG9Atw/Jl4FEZLTT+shwQQAEvkFxPBZZkPerHfMGokTjvNiqTfpzcE2x2aiucsCkyASiGgbvrzsz1Le3YFWX2" +
+    "KETiNUZ0M2bSrO+5/tJu0/w8iQplbmRzdHJlYW0KZW5kb2JqCjUgMCBvYmoKPDwKL1R5cGUgL1BhZ2UKL1BhcmVudC" +
+    "AyIDAgUgovTWVkaWFCb3ggWyAwIDAgNTk1IDg0MiBdCi9Db250ZW50cyA2IDAgUgovUmVzb3VyY2VzIDw8Ci9Gb250" +
+    "IDw8Ci9GMSA3IDAgUgo+Pgo+Pgo+PgplbmRvYmoKNiAwIG9iago8PAovRmlsdGVyIC9GbGF0ZURlY29kZQovTGVuZ3" +
+    "RoIDgwCj4+CnN0cmVhbQon/OzQfBbGkQX0HGrMcTYhkb3raz9fgz2dtf1UVdJSQGw6/yT1V0FXte+eHdl3o0vPg6r0" +
+    "eViFGX1T7UC5z5drfNoY809VlT6PNDIc8YdW8QplbmRzdHJlYW0KZW5kb2JqCjcgMCBvYmoKPDwKL1R5cGUgL0Zvbn" +
+    "QKL1N1YnR5cGUgL1R5cGUxCi9CYXNlRm9udCAvSGVsdmV0aWNhCj4+CmVuZG9iago4IDAgb2JqCjw8Ci9WIDUKL1Ig" +
+    "NQovTGVuZ3RoIDI1NgovUCA0Mjk0OTY3MjkyCi9GaWx0ZXIgL1N0YW5kYXJkCi9PIDw0ZmM1YjYwYjJkOGNlY2RjOT" +
+    "RhNGI1ODY4MzFmNGRhODY3NzBlMmVhYWQ3ZGQwNjk3NDZkZmU4YjE4YTgxZjQzOGJkMWJmM2M3MmEwZDBkODcwYTY0" +
+    "YTMxODZiOTZmMTg+Ci9VIDxhNDExNjQ2NDBjNjdmZGNlYjgwNGEzZTAzOTJjYTE0MGY5NzNiNDExNDZkYmYzNzAxNT" +
+    "AxOGNmZWI4M2MzMDcxZjE2MzU0ZmVlMWVkNjY1NDg4OWRlNTFkN2JiYmZhNDc+Ci9DRiA8PAovU3RkQ0YgPDwKL0F1" +
+    "dGhFdmVudCAvRG9jT3BlbgovQ0ZNIC9BRVNWMwovTGVuZ3RoIDMyCj4+Cj4+Ci9TdG1GIC9TdGRDRgovU3RyRiAvU3" +
+    "RkQ0YKL09FIDw1YjMzMWNlZDVkMjgxYzFjZWM0YTEwODQxZmZmNTcwZGUyNGFlMGE0OTgxM2ZlYThhOWI1ZTNjZTg1" +
+    "NWUxYTE5PgovVUUgPDA3N2JiNjY1MGIyYTQ0NGIwM2FjYjA1YzQzMGY1NWU3ZGFmNmI0OWVhOTU5ODEzYWZhZGM5YW" +
+    "I3ZTZiY2NlZGQ+Ci9QZXJtcyA8YTAxYmIxNzYzNzU1MjVjY2M0OTZiNWJhYmQzY2UyMDc+Cj4+CmVuZG9iagp4cmVm" +
+    "CjAgOQowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwMTUgMDAwMDAgbiAKMDAwMDAwMDA2NCAwMDAwMCBuIAowMD" +
+    "AwMDAwMTY4IDAwMDAwIG4gCjAwMDAwMDAyOTYgMDAwMDAgbiAKMDAwMDAwMDQ0MiAwMDAwMCBuIAowMDAwMDAwNTcw" +
+    "IDAwMDAwIG4gCjAwMDAwMDA3MjEgMDAwMDAgbiAKMDAwMDAwMDc5MSAwMDAwMCBuIAp0cmFpbGVyCjw8Ci9TaXplID" +
+    "kKL1Jvb3QgMSAwIFIKL0lEIFsgPDM2MzEzOTMzMzI2NTY2MzMzMTMxNjE2MjM5MzYzMTY2NjE2NDYzMzA2NTMwMzgz" +
+    "MjYxNjQ2NjMxNjQ2NTY0NjI+IDwzNjMxMzkzMzMyNjU2NjMzMzEzMTYxNjIzOTM2MzE2NjYxNjQ2MzMwNjUzMDM4Mz" +
+    "I2MTY0NjYzMTY0NjU2NDYyPiBdCi9FbmNyeXB0IDggMCBSCj4+CnN0YXJ0eHJlZgoxMzQ2CiUlRU9GCg==",
+  aes256_secret:
+    "JVBERi0xLjMKJeLjz9MKMSAwIG9iago8PAovVHlwZSAvQ2F0YWxvZwovUGFnZXMgMiAwIFIKPj4KZW5kb2JqCjIgMC" +
+    "BvYmoKPDwKL1R5cGUgL1BhZ2VzCi9LaWRzIFsgMyAwIFIgNSAwIFIgXQovQ291bnQgMgovUmVzb3VyY2VzIDw8Ci9G" +
+    "b250IDw8Ci9GMSA3IDAgUgo+Pgo+Pgo+PgplbmRvYmoKMyAwIG9iago8PAovVHlwZSAvUGFnZQovUGFyZW50IDIgMC" +
+    "BSCi9NZWRpYUJveCBbIDAgMCA1OTUgODQyIF0KL0NvbnRlbnRzIDQgMCBSCi9SZXNvdXJjZXMgPDwKL0ZvbnQgPDwK" +
+    "L0YxIDcgMCBSCj4+Cj4+Cj4+CmVuZG9iago0IDAgb2JqCjw8Ci9MZW5ndGggOTYKPj4Kc3RyZWFtCiUbTyFdDkcJZb" +
+    "+RJpu8iKFpckw3b3xiciLg+DAADeWlcm9yKMpAkMBCVcLjhqWoKRwateUX3wKWpBTtbd89YaACqTXJdc/jpQDFgT26" +
+    "4xN36VodjDvfSxdHp3k4y+jXfQplbmRzdHJlYW0KZW5kb2JqCjUgMCBvYmoKPDwKL1R5cGUgL1BhZ2UKL1BhcmVudC" +
+    "AyIDAgUgovTWVkaWFCb3ggWyAwIDAgNTk1IDg0MiBdCi9Db250ZW50cyA2IDAgUgovUmVzb3VyY2VzIDw8Ci9Gb250" +
+    "IDw8Ci9GMSA3IDAgUgo+Pgo+Pgo+PgplbmRvYmoKNiAwIG9iago8PAovRmlsdGVyIC9GbGF0ZURlY29kZQovTGVuZ3" +
+    "RoIDgwCj4+CnN0cmVhbQrwG44go95B/7dSu4dNTgqltU1SvhXHJ84vxpLBLKy6srNVuGktkD8wHdAiqmXYBd6xpPFY" +
+    "htNwe1Nc/kXofUpGiaOiVrP3lOlxgsTYTtZLDwplbmRzdHJlYW0KZW5kb2JqCjcgMCBvYmoKPDwKL1R5cGUgL0Zvbn" +
+    "QKL1N1YnR5cGUgL1R5cGUxCi9CYXNlRm9udCAvSGVsdmV0aWNhCj4+CmVuZG9iago4IDAgb2JqCjw8Ci9WIDUKL1Ig" +
+    "NgovTGVuZ3RoIDI1NgovUCA0Mjk0OTY3MjkyCi9GaWx0ZXIgL1N0YW5kYXJkCi9PIDw5NmI1YzllMjJhMjQxM2UzNW" +
+    "UwZTA0Zjk4YjgyNWMxNjY4ZWMwYjFmOTcwOTY4YWUyODNhMmM3OWY2NzA0ODE1ZTVmNGZmODE2MGMzMzFjYWNiNDE2" +
+    "MmFlZDU4NmMyNmU+Ci9VIDxlZDAwYjJkOWUyYjY1NDBkOGQxY2ZmZGRkYzE2OTNhOWI4NGE5ZmU1YzJhNjE2NzRhMz" +
+    "VlOTY3OTdiNWQ5YjQwNmNjMTllNDllOTRiMzIwMjMyYjkyYWU5YTQ4YTY4OWU+Ci9DRiA8PAovU3RkQ0YgPDwKL0F1" +
+    "dGhFdmVudCAvRG9jT3BlbgovQ0ZNIC9BRVNWMwovTGVuZ3RoIDMyCj4+Cj4+Ci9TdG1GIC9TdGRDRgovU3RyRiAvU3" +
+    "RkQ0YKL09FIDw5YTY5ZTg0YTlmMTY1MWY0MjNkZmYyYzJlNjRlMjc4MGZlMjg2ZDdmOTk2MWYwYzBmYjFiMjIzNGQ4" +
+    "ODU5NTM3PgovVUUgPDk0YTAzOTRmY2VkNTkzMmM5MjBlODFkMjIwNmZmODQ3NmM0YzM0YTc4Y2QyZjUyZmFlMDIwYz" +
+    "E1Njg2YTIyZDA+Ci9QZXJtcyA8ZWIzNzAyYjViNjFkOTk1OGQ2YzkzMTAzOWFhZDc3Mjc+Cj4+CmVuZG9iagp4cmVm" +
+    "CjAgOQowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwMTUgMDAwMDAgbiAKMDAwMDAwMDA2NCAwMDAwMCBuIAowMD" +
+    "AwMDAwMTY4IDAwMDAwIG4gCjAwMDAwMDAyOTYgMDAwMDAgbiAKMDAwMDAwMDQ0MiAwMDAwMCBuIAowMDAwMDAwNTcw" +
+    "IDAwMDAwIG4gCjAwMDAwMDA3MjEgMDAwMDAgbiAKMDAwMDAwMDc5MSAwMDAwMCBuIAp0cmFpbGVyCjw8Ci9TaXplID" +
+    "kKL1Jvb3QgMSAwIFIKL0lEIFsgPDM2MzEzOTMzMzI2NTY2MzMzMTMxNjE2MjM5MzYzMTY2NjE2NDYzMzA2NTMwMzgz" +
+    "MjYxNjQ2NjMxNjQ2NTY0NjI+IDwzNjMxMzkzMzMyNjU2NjMzMzEzMTYxNjIzOTM2MzE2NjYxNjQ2MzMwNjUzMDM4Mz" +
+    "I2MTY0NjYzMTY0NjU2NDYyPiBdCi9FbmNyeXB0IDggMCBSCj4+CnN0YXJ0eHJlZgoxMzQ2CiUlRU9GCg==",
+};
 
 /** CRC-32 (IEEE), written out because node:zlib only has crc32 from Node 20.15 / 22.2. */
 function crc32(bytes: Uint8Array): number {
@@ -239,6 +367,7 @@ describe("extractPdfText — errors", () => {
       ok: false,
       error: "empty file",
       pages: [],
+      unreadable: [],
     });
     expect((await extractPdfText(latin1("PK\x03\x04"), inflate)).error).toBe("not a PDF file");
     expect((await extractPdfText(latin1("%PDF-1.4\n"), inflate)).error).toMatch(/corrupt/);
@@ -256,7 +385,9 @@ describe("extractPdfText — errors", () => {
       { content: "not zlib", filter: "FlateDecode" },
       { content: "BT /F1 12 Tf (ok) Tj ET" },
     ]);
-    expect((await extractPdfText(pdf, inflate)).pages).toEqual(["", "", "ok"]);
+    const r = await extractPdfText(pdf, inflate);
+    expect(r.pages).toEqual(["", "", "ok"]);
+    expect(r.unreadable).toEqual([2]);
   });
 });
 
@@ -358,5 +489,109 @@ describe("formatFileSize", () => {
     expect(formatFileSize(-1)).toBe("0 B");
     expect(formatFileSize(1000)).toBe("1000 B");
     expect(formatFileSize(10 * 1024)).toBe("10.0 KB");
+  });
+});
+
+describe("extractPdfText — /Differences glyph names", () => {
+  it("maps codes renamed by /Encoding /Differences, LaTeX style", async () => {
+    const text = await textOf(
+      "BT /F2 12 Tf (\\014nd \\047t\\020) Tj ET",
+      "<< /Font << /F2 6 0 R >> >>",
+      {
+        6: "<< /Type /Font /Subtype /Type1 /BaseFont /CMR10 /Encoding << /Differences [12 /fi 39 /quoteright 16 /afii10017] >> >>",
+      },
+    );
+    expect(text).toBe("find ’tА");
+  });
+
+  it("falls back to WinAnsi for codes the array does not rename", async () => {
+    const text = await textOf("BT /F2 12 Tf (abc) Tj ET", "<< /Font << /F2 6 0 R >> >>", {
+      6: "<< /Type /Font /Subtype /Type1 /Encoding << /Differences [98 /g123] >> >>",
+    });
+    expect(text).toBe("abc");
+  });
+
+  it("names glyphs the way the Adobe Glyph List does", () => {
+    const cases: Array<[string, string | null]> = [
+      ["A", "A"],
+      ["eacute", "é"],
+      ["Udieresis", "Ü"],
+      ["Scaron", "Š"],
+      ["germandbls", "ß"],
+      ["afii10017", "А"],
+      ["afii10023", "Ё"],
+      ["afii10049", "Я"],
+      ["afii10065", "а"],
+      ["afii10071", "ё"],
+      ["afii10097", "я"],
+      ["afii10103", "і"],
+      ["afii61352", "№"],
+      ["f_f_i", "ffi"],
+      ["fi", "fi"],
+      ["uni0410", "А"],
+      ["uni00410042", "AB"],
+      ["u1F600", "😀"],
+      ["a.sc", "a"],
+      ["one.oldstyle", "1"],
+      ["quotedblleft", "“"],
+      ["g123", null],
+      ["", null],
+      ["constructor", null],
+    ];
+    for (const [name, expected] of cases) expect(glyphNameToUnicode(name), name).toBe(expected);
+  });
+});
+
+const fromBase64 = (b64: string) => new Uint8Array(Buffer.from(b64, "base64"));
+const TWO_PAGES = ["Hello from page one\nSecond line", "Compressed page two"];
+
+describe("extractPdfText — encrypted files (opt-in)", () => {
+  it("keeps refusing encrypted files when decryption is not asked for", async () => {
+    const r = await extractPdfText(fromBase64(ENCRYPTED.rc4_40_empty), inflate);
+    expect(r.ok).toBe(false);
+    expect(r.error).toMatch(/password/);
+  });
+
+  it("opens copy-protected files (empty user password) with RC4-40 and AES-128", async () => {
+    for (const key of ["rc4_40_empty", "aes128_empty"]) {
+      const r = await extractPdfText(fromBase64(ENCRYPTED[key]), inflate, undefined, {});
+      expect(r.ok, key).toBe(true);
+      expect(r.pages, key).toEqual(TWO_PAGES);
+    }
+  });
+
+  it("opens RC4-128, AES-256 R5 and AES-256 R6 files with the user or the owner password", async () => {
+    for (const key of ["rc4_128_secret", "aes256r5_secret", "aes256_secret"]) {
+      const data = fromBase64(ENCRYPTED[key]);
+      const user = await extractPdfText(data, inflate, undefined, { password: "secret" });
+      expect(user.pages, `${key} user`).toEqual(TWO_PAGES);
+      const owner = await extractPdfText(data, inflate, undefined, { password: "owner-pw" });
+      expect(owner.pages, `${key} owner`).toEqual(TWO_PAGES);
+    }
+  });
+
+  it("tells a missing password from a wrong one", async () => {
+    const data = fromBase64(ENCRYPTED.aes256_secret);
+    const none = await extractPdfText(data, inflate, undefined, {});
+    expect(none.error).toBe(PASSWORD_REQUIRED);
+    const wrong = await extractPdfText(data, inflate, undefined, { password: "nope" });
+    expect(wrong.error).toBe(WRONG_PASSWORD);
+  });
+});
+
+describe("extractPdfText — progress callback", () => {
+  it("reports every page with the total", async () => {
+    const calls: Array<[number, number]> = [];
+    const pdf = makePdf([
+      { content: "BT /F1 12 Tf (a) Tj ET" },
+      { content: "BT /F1 12 Tf (b) Tj ET" },
+    ]);
+    await extractPdfText(pdf, inflate, (done, total) => {
+      calls.push([done, total]);
+    });
+    expect(calls).toEqual([
+      [1, 2],
+      [2, 2],
+    ]);
   });
 });

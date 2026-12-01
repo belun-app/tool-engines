@@ -130,6 +130,30 @@ export class Hunspell {
     }
   }
 
+  /** The word is a stem of the dictionary (not merely one of its forms). */
+  hasStem(word: string): boolean {
+    return this.words.has(word);
+  }
+
+  /**
+   * Gives `word` the flags of the stem `like`, so it gets every form that stem has (on top
+   * of its own). Does nothing when `like` is not a stem.
+   */
+  addLike(word: string, like: string): void {
+    const flags = this.words.get(like);
+    if (flags !== undefined) this.words.set(word, (this.words.get(word) ?? "") + flags);
+  }
+
+  /** Forgets a stem and every form of it. */
+  removeStem(word: string): void {
+    this.words.delete(word);
+  }
+
+  /** Adds an invariable word. */
+  addWord(word: string): void {
+    if (!this.words.has(word)) this.words.set(word, "");
+  }
+
   /** Applies the dictionary's input conversions (en_US: typographic apostrophe → '). */
   normalize(word: string): string {
     let w = word;
@@ -186,6 +210,31 @@ export class Hunspell {
       }
     }
     return this.maxPfxAdd > 0 && this.checkPrefix(word);
+  }
+
+  /**
+   * Dictionary words `word` (exact case) can be a form of: itself when it is a stem, and every
+   * stem a suffix rule leads back to. Prefix rules are not followed. With `skipFlags`, rules
+   * of those flags are ignored.
+   */
+  stems(word: string, skipFlags = ""): string[] {
+    const out: string[] = [];
+    if (!word) return out;
+    if (this.root(word)) out.push(word);
+    const len = word.length;
+    const max = Math.min(this.maxSfxAdd, len);
+    for (let k = 0; k <= max; k++) {
+      const rules = this.sfx.get(word.slice(len - k));
+      if (!rules) continue;
+      const head = word.slice(0, len - k);
+      for (const r of rules) {
+        if (skipFlags.includes(r.flag)) continue;
+        const base = head + r.strip;
+        if (!base || (r.cond && !r.cond.test(base))) continue;
+        if (this.root(base, r.flag) && !out.includes(base)) out.push(base);
+      }
+    }
+    return out;
   }
 
   /** Words marked NOSUGGEST (slurs, in en_US) are accepted but never offered. */

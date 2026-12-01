@@ -6,8 +6,11 @@ import {
   SILENT_READING_WPM,
   SILENT_READING_WPM_RU,
   SPEECH_PACE_WPM,
+  SPEECH_PACE_WPM_RU,
+  WORDS_PER_PAGE_RU,
   clampWpm,
   countSpeechWords,
+  parseCount,
   parseLocaleNumber,
   targetSecondsFrom,
   wordsFromCharacters,
@@ -153,10 +156,10 @@ describe("rounding, custom pace, targets and number parsing", () => {
     expect(wordsToMinutes({ direction: "wordsToTime", words: 0 }).average.totalSeconds).toBe(0);
   });
 
-  it("times silent reading at a custom pace (Russian norm 184 wpm)", () => {
-    expect(SILENT_READING_WPM_RU).toBe(184);
-    const r = wordsToMinutes({ direction: "wordsToTime", words: 1000, readingWpm: 184 });
-    expect(r.silentReading.clock).toBe("5:26");
+  it("times silent reading at a custom pace (Russian norm 252 wpm)", () => {
+    expect(SILENT_READING_WPM_RU).toBe(252);
+    const r = wordsToMinutes({ direction: "wordsToTime", words: 1000, readingWpm: 252 });
+    expect(r.silentReading.clock).toBe("3:58");
     expect(wordsToMinutes({ direction: "wordsToTime", words: 1000 }).silentReading.clock).toBe(
       "4:12",
     );
@@ -181,6 +184,36 @@ describe("rounding, custom pace, targets and number parsing", () => {
     expect(parseLocaleNumber("-30", "en")).toBe(-30);
     expect(parseLocaleNumber("", "ru")).toBeNaN();
     expect(parseLocaleNumber("abc", "en")).toBeNaN();
+  });
+
+  it("uses the paces and the page of the language it is given", () => {
+    expect(SPEECH_PACE_WPM_RU).toEqual({ slow: 100, average: 120, fast: 150 });
+    const norms = { paces: SPEECH_PACE_WPM_RU, wordsPerPage: WORDS_PER_PAGE_RU };
+    const r = wordsToMinutes({ direction: "wordsToTime", words: 1000, ...norms });
+    expect([r.headline.clock, r.slow.clock, r.average.clock, r.fast.clock]).toEqual([
+      "8:20",
+      "10:00",
+      "8:20",
+      "6:40",
+    ]);
+    // 1800 characters at 6.5 to a word are 277 words
+    expect(r.scriptPages).toBe(3.6);
+    const w = wordsToMinutes({ direction: "timeToWords", targetSeconds: 300, ...norms });
+    expect([w.words, w.wordsAtSlow, w.wordsAtAverage, w.wordsAtFast]).toEqual([600, 500, 600, 750]);
+  });
+
+  it("reads a count with any thousands separator, since a count has no fraction", () => {
+    for (const lang of ["en", "ru"] as const) {
+      for (const raw of ["1500", "1,500", "1.500", "1 500", "1'500"]) {
+        expect(parseCount(raw, lang), `${lang} ${raw}`).toBe(1500);
+      }
+      expect(parseCount("1.250.000", lang)).toBe(1250000);
+      expect(parseCount("2,5", lang)).toBe(2.5);
+      expect(parseCount("-3", lang)).toBe(-3);
+      expect(parseCount("0.500", lang)).toBe(0.5);
+      expect(parseCount("1,500.250", "en")).toBe(1500.25);
+      for (const bad of ["", "abc", "1.500,", "12a"]) expect(parseCount(bad, lang)).toBeNaN();
+    }
   });
 
   it("turns a Russian character count into words", () => {

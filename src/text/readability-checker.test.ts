@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { checkReadability } from "./readability-checker.js";
+import { countWords } from "./word-counter.js";
 
 describe("checkReadability", () => {
   it("returns the zero result with a dash label for empty input", () => {
@@ -58,6 +59,22 @@ describe("checkReadability", () => {
 
   it("counts syllables in Cyrillic words", () => {
     expect(checkReadability("Молоко полезно.").syllables).toBeGreaterThan(0);
+  });
+
+  // The grade level of the word counter comes from here: it has to see the same sentences.
+  it("does not end a sentence at an abbreviation or inside a number", () => {
+    for (const [text, n] of [
+      ["Mr. Brown went to the U.S. in 1999. He came back.", 2],
+      ["It costs $5.99 at approx. 3 p.m. today.", 1],
+      ["Version 3.5 kg. Dr. Smith, e.g. Tom.", 2],
+    ] as const) {
+      expect(checkReadability(text).sentences, text).toBe(n);
+      expect(countWords(text).sentences, text).toBe(n);
+      expect(checkReadability(text).syllables, text).toBe(countWords(text).syllables);
+    }
+    // 8 words, 1 sentence, 8 syllables: 0.39 * 8 + 11.8 - 15.59 < 0 -> 0
+    expect(checkReadability("It costs $5.99 at approx. 3 p.m. today.").avgWordsPerSentence).toBe(8);
+    expect(checkReadability("naïve café résumé").syllables).toBe(7);
   });
 
   it("scores Russian with Oborneva's coefficients", () => {

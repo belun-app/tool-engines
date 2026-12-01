@@ -1,13 +1,22 @@
 import { describe, expect, it } from "vitest";
 import {
+  CSS_NAMED_COLORS,
+  MIXED_SPREAD,
+  averagePixels,
   contrastTextColor,
   extractPalette,
   fitCanvas,
+  formatPalette,
   moveCursor,
+  namedColorGroups,
+  nearestNamedColor,
+  oklchText,
   pickColor,
   rgbToCmyk,
   rgbToHsl,
   rgbToHsv,
+  rgbToOklch,
+  sampleRect,
 } from "./image-color-picker.js";
 
 // Reading pixels off the canvas happens in the mount (getImageData); the engine only
@@ -48,6 +57,7 @@ describe("pickColor", () => {
       hsl: "hsl(210, 50%, 40%)",
       hsv: "hsv(210, 67%, 60%)",
       cmyk: "cmyk(67%, 33%, 0%, 40%)",
+      oklch: "oklch(49.9% 0.099 250.4)",
     });
     expect(pickColor(0, 10, 255).hex).toBe("#000AFF");
   });
@@ -187,5 +197,157 @@ describe("contrastTextColor", () => {
   it("clamps channels before weighting", () => {
     expect(contrastTextColor(999, 999, 999)).toBe("black");
     expect(contrastTextColor(Number.NaN, -10, 0)).toBe("white");
+  });
+});
+
+/** size x size RGBA square filled by pixel(x, y). */
+function square(size: number, pixel: (x: number, y: number) => number[]): number[] {
+  const out: number[] = [];
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) out.push(...pixel(x, y));
+  return out;
+}
+
+describe("sampleRect", () => {
+  it("centres an odd square on the pixel", () => {
+    expect(sampleRect(40, 10, 5, 80, 20)).toEqual({ x: 38, y: 8, width: 5, height: 5 });
+    expect(sampleRect(40, 10, 1, 80, 20)).toEqual({ x: 40, y: 10, width: 1, height: 1 });
+  });
+
+  it("clips at the image edges instead of reading outside pixels", () => {
+    expect(sampleRect(0, 0, 5, 80, 20)).toEqual({ x: 0, y: 0, width: 3, height: 3 });
+    expect(sampleRect(79, 19, 11, 80, 20)).toEqual({ x: 74, y: 14, width: 6, height: 6 });
+    expect(sampleRect(0, 0, 11, 1, 1)).toEqual({ x: 0, y: 0, width: 1, height: 1 });
+  });
+
+  it("rounds an even size up to the next odd one", () => {
+    expect(sampleRect(10, 10, 4, 80, 20).width).toBe(5);
+  });
+});
+
+describe("averagePixels", () => {
+  it("a single pixel reads exactly as pickColor", () => {
+    expect(averagePixels([63, 162, 196, 255]).color).toEqual(pickColor(63, 162, 196));
+    expect(averagePixels([255, 0, 0, 128]).color).toEqual(pickColor(255, 0, 0, 128));
+  });
+
+  it("keeps the RGB of a fully transparent pixel (not opaque black)", () => {
+    const c = averagePixels([0, 255, 0, 0]).color;
+    expect(c.hex).toBe("#00FF0000");
+    expect(c.a).toBe(0);
+  });
+
+  it("averages JPEG-like noise back to the fill colour", () => {
+    const noise = [-3, 2, 0, -1, 3, 1, -2, 0, 0];
+    const data = square(3, (x, y) => {
+      const n = noise[y * 3 + x];
+      return [42 + n, 111 - n, 209, 255];
+    });
+    const s = averagePixels(data);
+    expect(s.color.hex).toBe("#2A6FD1");
+    expect(s.spread).toBe(6);
+    expect(s.mixed).toBe(false);
+    expect(s.count).toBe(9);
+  });
+
+  it("flags a square that crosses an edge", () => {
+    const data = square(5, (x) => (x < 3 ? [42, 111, 209, 255] : [255, 255, 255, 255]));
+    const s = averagePixels(data);
+    expect(s.spread).toBe(213);
+    expect(s.spread).toBeGreaterThan(MIXED_SPREAD);
+    expect(s.mixed).toBe(true);
+    expect(s.color.r).toBe(Math.round((42 * 15 + 255 * 10) / 25));
+  });
+
+  it("does not let transparent neighbours darken the colour", () => {
+    const s = averagePixels([255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0]);
+    expect(s.color.r).toBe(255);
+    expect(s.color.a).toBe(0.502);
+    expect(s.spread).toBe(0);
+  });
+
+  it("returns transparent for no pixels", () => {
+    expect(averagePixels([]).count).toBe(0);
+    expect(averagePixels([]).color.a).toBe(0);
+  });
+});
+
+describe("OKLCH", () => {
+  it("matches the CSS Color 4 reference values", () => {
+    expect(rgbToOklch(255, 0, 0)).toEqual({ l: 62.8, c: 0.258, h: 29.2 });
+    expect(rgbToOklch(0, 0, 255)).toEqual({ l: 45.2, c: 0.313, h: 264.1 });
+    expect(rgbToOklch(0, 255, 0)).toEqual({ l: 86.6, c: 0.295, h: 142.5 });
+  });
+
+  it("prints greys with zero chroma and hue, not rounding noise", () => {
+    expect(oklchText(255, 255, 255)).toBe("oklch(100% 0 0)");
+    expect(oklchText(0, 0, 0)).toBe("oklch(0% 0 0)");
+    expect(oklchText(128, 128, 128)).toBe("oklch(60% 0 0)");
+  });
+
+  it("is part of every pick, with alpha when not opaque", () => {
+    expect(pickColor(63, 162, 196).oklch).toBe("oklch(66.9% 0.103 224.5)");
+    expect(pickColor(255, 0, 0, 128).oklch).toBe("oklch(62.8% 0.258 29.2 / 0.502)");
+  });
+});
+
+describe("CSS named colours", () => {
+  it("has the 148 keywords of CSS Color 4 and 139 distinct values", () => {
+    expect(CSS_NAMED_COLORS).toHaveLength(148);
+    expect(new Set(CSS_NAMED_COLORS.map(([n]) => n)).size).toBe(148);
+    expect(namedColorGroups()).toHaveLength(139);
+    for (const [, hex] of CSS_NAMED_COLORS) expect(hex).toMatch(/^#[0-9A-F]{6}$/);
+  });
+
+  it("folds synonyms into one entry", () => {
+    const groups = namedColorGroups();
+    expect(groups.find((g) => g.hex === "#00FFFF")?.names).toEqual(["aqua", "cyan"]);
+    expect(groups.find((g) => g.hex === "#808080")?.names).toEqual(["gray", "grey"]);
+    expect(groups.find((g) => g.hex === "#663399")?.names).toEqual(["rebeccapurple"]);
+  });
+
+  it("finds exact names with deltaE 0", () => {
+    for (const [name, hex] of CSS_NAMED_COLORS) {
+      const n = Number.parseInt(hex.slice(1), 16);
+      const near = nearestNamedColor(n >> 16, (n >> 8) & 255, n & 255);
+      expect(near.deltaE, name).toBe(0);
+      expect(near.names, name).toContain(name);
+    }
+  });
+
+  it("finds the nearest family for an unnamed colour", () => {
+    const near = nearestNamedColor(63, 162, 196);
+    expect(near.names).toEqual(["cadetblue"]);
+    expect(near.deltaE).toBe(5.4);
+    expect(nearestNamedColor(254, 1, 1).names).toEqual(["red"]);
+    expect(nearestNamedColor(254, 1, 1).deltaE).toBeLessThan(1);
+  });
+});
+
+describe("formatPalette", () => {
+  const hexes = ["#aabbcc", "#112233"];
+  it("writes every export format", () => {
+    expect(formatPalette(hexes, "hex")).toBe("#AABBCC, #112233");
+    expect(formatPalette(hexes, "css").split("\n")).toEqual([
+      ":root {",
+      "  --color-1: #AABBCC;",
+      "  --color-2: #112233;",
+      "}",
+    ]);
+    expect(formatPalette(hexes, "scss").split("\n")).toEqual([
+      "$color-1: #AABBCC;",
+      "$color-2: #112233;",
+    ]);
+    expect(formatPalette(hexes, "tailwind").split("\n")).toEqual([
+      "@theme {",
+      "  --color-image-1: #AABBCC;",
+      "  --color-image-2: #112233;",
+      "}",
+    ]);
+    expect(JSON.parse(formatPalette(hexes, "json"))).toEqual(["#AABBCC", "#112233"]);
+  });
+
+  it("handles an empty palette", () => {
+    expect(formatPalette([], "hex")).toBe("");
+    expect(formatPalette([], "json")).toBe("[]");
   });
 });

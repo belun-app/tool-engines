@@ -8,11 +8,12 @@
  * with their original filters, so nothing is re-encoded and page quality is untouched.
  *
  * Inflation is injected rather than implemented: the caller passes a function backed by the
- * browser's DecompressionStream. It is only needed to read object streams (PDF 1.5+).
+ * browser's DecompressionStream. The other stream filters are in _pdf-filters.ts.
  *
- * This module is internal to the PDF engines (pdf-splitter, pdf-page-rotator, image-to-pdf)
- * and is not part of the package's public exports.
+ * This module is internal to the PDF engines and is not part of the package's public exports.
  */
+
+import { type DecodedStream, type FilterStep, decodeFilters } from "./_pdf-filters.js";
 
 export type PdfInflate = (data: Uint8Array) => Promise<Uint8Array>;
 
@@ -22,21 +23,21 @@ export type PdfInflate = (data: Uint8Array) => Promise<Uint8Array>;
 
 type PNum = { k: "num"; v: number };
 type PBool = { k: "bool"; v: boolean };
-type PNull = { k: "null" };
+export type PNull = { k: "null" };
 type PName = { k: "name"; v: string };
 type PStr = { k: "str"; v: Uint8Array };
-type PRef = { k: "ref"; n: number };
-type PArr = { k: "arr"; v: PVal[] };
-type PDict = { k: "dict"; v: Map<string, PVal> };
-type PStream = { k: "stream"; d: PDict; raw: Uint8Array };
+export type PRef = { k: "ref"; n: number };
+export type PArr = { k: "arr"; v: PVal[] };
+export type PDict = { k: "dict"; v: Map<string, PVal> };
+export type PStream = { k: "stream"; d: PDict; raw: Uint8Array };
 export type PVal = PNum | PBool | PNull | PName | PStr | PRef | PArr | PDict | PStream;
 
-const NULL_VAL: PNull = { k: "null" };
+export const NULL_VAL: PNull = { k: "null" };
 
 /** Attributes a page inherits from its ancestors in the page tree. */
-const INHERITABLE = ["Resources", "MediaBox", "CropBox", "Rotate"];
+export const INHERITABLE = ["Resources", "MediaBox", "CropBox", "Rotate"];
 
-const LETTER_MEDIABOX: PArr = {
+export const LETTER_MEDIABOX: PArr = {
   k: "arr",
   v: [
     { k: "num", v: 0 },
@@ -53,31 +54,31 @@ const LETTER_MEDIABOX: PArr = {
 const WS = new Set([0x00, 0x09, 0x0a, 0x0c, 0x0d, 0x20]);
 const DELIM = new Set([0x28, 0x29, 0x3c, 0x3e, 0x5b, 0x5d, 0x7b, 0x7d, 0x2f, 0x25]);
 
-function isWs(c: number): boolean {
+export function isWs(c: number): boolean {
   return WS.has(c);
 }
 
-function isDelim(c: number): boolean {
+export function isDelim(c: number): boolean {
   return DELIM.has(c);
 }
 
-function isDigit(c: number): boolean {
+export function isDigit(c: number): boolean {
   return c >= 0x30 && c <= 0x39;
 }
 
-function latin1(bytes: Uint8Array, start: number, end: number): string {
+export function latin1(bytes: Uint8Array, start: number, end: number): string {
   let s = "";
   for (let i = start; i < end; i++) s += String.fromCharCode(bytes[i]);
   return s;
 }
 
-function encodeLatin1(s: string): Uint8Array {
+export function encodeLatin1(s: string): Uint8Array {
   const out = new Uint8Array(s.length);
   for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i) & 0xff;
   return out;
 }
 
-function indexOfSeq(buf: Uint8Array, needle: string, from: number): number {
+export function indexOfSeq(buf: Uint8Array, needle: string, from: number): number {
   const pat = encodeLatin1(needle);
   const last = buf.length - pat.length;
   for (let i = Math.max(0, from); i <= last; i++) {
@@ -105,9 +106,11 @@ function matchesAt(buf: Uint8Array, pos: number, s: string): boolean {
  * Parser
  * ------------------------------------------------------------------ */
 
-class PdfParser {
+export class PdfParser {
   buf: Uint8Array;
   pos: number;
+  /** Set by parseIndirectBody when /Length is a reference: what to check once it is known. */
+  openLength: { stream: PStream; start: number; ref: number } | null = null;
 
   constructor(buf: Uint8Array, pos = 0) {
     this.buf = buf;
@@ -320,6 +323,13 @@ class PdfParser {
     return NULL_VAL;
   }
 
+  /** True when only white space stands between `end` and the "endstream" keyword. */
+  endsStream(end: number): boolean {
+    let probe = end;
+    while (probe < this.buf.length && isWs(this.buf[probe])) probe++;
+    return matchesAt(this.buf, probe, "endstream");
+  }
+
   /** Parses the body of an indirect object, i.e. everything after the "obj" keyword. */
   parseIndirectBody(): PVal {
     const value = this.parseValue();
@@ -337,9 +347,7 @@ class PdfParser {
 
     const len = value.v.get("Length");
     if (len && len.k === "num" && len.v >= 0 && start + len.v <= this.buf.length) {
-      let probe = start + len.v;
-      while (probe < this.buf.length && isWs(this.buf[probe])) probe++;
-      if (matchesAt(this.buf, probe, "endstream")) end = start + len.v;
+      if (this.endsStream(start + len.v)) end = start + len.v;
     }
 
     if (end < 0) {
@@ -354,10 +362,11 @@ class PdfParser {
       if (end > start && this.buf[end - 1] === 0x0d) end--;
     }
 
-    const raw = this.buf.slice(start, end);
+    const stream: PStream = { k: "stream", d: value, raw: this.buf.slice(start, end) };
+    if (len?.k === "ref") this.openLength = { stream, start, ref: len.n };
     const after = indexOfSeq(this.buf, "endstream", end);
     this.pos = after < 0 ? this.buf.length : after + 9;
-    return { k: "stream", d: value, raw };
+    return stream;
   }
 }
 
@@ -383,105 +392,80 @@ export function intOf(d: PDict | null, key: string): number | null {
 }
 
 /* ------------------------------------------------------------------ *
- * Stream decoding (object streams only)
+ * Stream decoding
  * ------------------------------------------------------------------ */
 
-/**
- * Row length in bytes for a PNG or TIFF predictor, or null when the /DecodeParms values are
- * unusable: /Colors and /Columns must be positive integers and /BitsPerComponent one of 1, 2,
- * 4, 8 or 16. A file can put any number in /Columns; nothing is allocated from these values
- * until they pass this check and fit the decoded data.
- */
-function predictorRowLength(colors: number, bpc: number, columns: number): number | null {
-  if (!Number.isInteger(colors) || colors < 1 || colors > 32) return null;
-  if (bpc !== 1 && bpc !== 2 && bpc !== 4 && bpc !== 8 && bpc !== 16) return null;
-  if (!Number.isInteger(columns) || columns < 1) return null;
-  return Math.ceil((colors * bpc * columns) / 8);
-}
-
-function applyPngPredictor(
-  data: Uint8Array,
-  colors: number,
-  bpc: number,
-  columns: number,
-): Uint8Array | null {
-  const rowLen = predictorRowLength(colors, bpc, columns);
-  if (rowLen === null) return null;
-  const rows = Math.floor(data.length / (rowLen + 1));
-  if (rows === 0) return new Uint8Array(0);
-  const bpp = Math.max(1, Math.ceil((colors * bpc) / 8));
-  const out = new Uint8Array(rows * rowLen);
-
-  let prev = new Uint8Array(rowLen);
-  for (let r = 0; r < rows; r++) {
-    const tag = data[r * (rowLen + 1)];
-    const src = data.subarray(r * (rowLen + 1) + 1, r * (rowLen + 1) + 1 + rowLen);
-    const row = new Uint8Array(rowLen);
-
-    for (let i = 0; i < rowLen; i++) {
-      const raw = src[i];
-      const left = i >= bpp ? row[i - bpp] : 0;
-      const up = prev[i];
-      const upLeft = i >= bpp ? prev[i - bpp] : 0;
-
-      let value: number;
-      if (tag === 0) value = raw;
-      else if (tag === 1) value = raw + left;
-      else if (tag === 2) value = raw + up;
-      else if (tag === 3) value = raw + ((left + up) >> 1);
-      else if (tag === 4) {
-        const p = left + up - upLeft;
-        const pa = Math.abs(p - left);
-        const pb = Math.abs(p - up);
-        const pc = Math.abs(p - upLeft);
-        const pred = pa <= pb && pa <= pc ? left : pb <= pc ? up : upLeft;
-        value = raw + pred;
-      } else value = raw;
-
-      row[i] = value & 0xff;
-    }
-
-    out.set(row, r * rowLen);
-    prev = row;
+/** A stream's /Filter entries in order, each with its /DecodeParms. */
+function filterSteps(d: PDict, resolve: (v: PVal | undefined) => PVal | undefined): FilterStep[] {
+  const filterVal = resolve(d.v.get("Filter"));
+  const names: string[] = [];
+  for (const f of filterVal?.k === "arr" ? filterVal.v : [filterVal]) {
+    const name = resolve(f);
+    if (name?.k === "name") names.push(name.v);
   }
-
-  return out;
+  const parmsVal = resolve(d.v.get("DecodeParms") ?? d.v.get("DP"));
+  return names.map((name, i) => {
+    const parms = dictOf(parmsVal?.k === "arr" ? resolve(parmsVal.v[i]) : parmsVal);
+    if (!parms) return { name, parms: null };
+    const int = (key: string, fallback: number) => {
+      const v = resolve(parms.v.get(key));
+      return v?.k === "num" ? v.v : fallback;
+    };
+    return {
+      name,
+      parms: {
+        predictor: int("Predictor", 1),
+        colors: int("Colors", 1),
+        bpc: int("BitsPerComponent", 8),
+        columns: int("Columns", 1),
+        earlyChange: int("EarlyChange", 1),
+      },
+    };
+  });
 }
 
+/**
+ * Undoes a stream's filters up to the first one that is not a plain byte filter (a JPEG image,
+ * for one). Null when the data cannot be decoded. `objects` resolves the references /Filter and
+ * /DecodeParms may hold.
+ */
+export async function decodeStreamData(
+  stream: PStream,
+  inflate: PdfInflate,
+  objects?: Map<number, PVal>,
+): Promise<DecodedStream | null> {
+  const resolve = (v: PVal | undefined) => (v?.k === "ref" ? objects?.get(v.n) : v);
+  return decodeFilters(stream.raw, filterSteps(stream.d, resolve), inflate);
+}
+
+/** The stream's data with every filter undone, or null when that is not possible. */
 export async function decodeStream(
   stream: PStream,
   inflate: PdfInflate,
+  objects?: Map<number, PVal>,
 ): Promise<Uint8Array | null> {
-  const filterVal = stream.d.v.get("Filter");
-  const filters: string[] = [];
-  if (filterVal?.k === "name") filters.push(filterVal.v);
-  else if (filterVal?.k === "arr") {
-    for (const f of filterVal.v) if (f.k === "name") filters.push(f.v);
+  const decoded = await decodeStreamData(stream, inflate, objects);
+  return decoded && decoded.rest.length === 0 ? decoded.data : null;
+}
+
+/** The page's content streams joined, and how many of them could not be decoded. */
+export async function pageContent(
+  page: PageEntry,
+  objects: Map<number, PVal>,
+  inflate: PdfInflate,
+): Promise<{ bytes: Uint8Array; lost: number }> {
+  const resolve = (v: PVal | undefined) => (v?.k === "ref" ? objects.get(v.n) : v);
+  const contents = resolve(page.dict.v.get("Contents"));
+  const parts: Uint8Array[] = [];
+  let lost = 0;
+  for (const item of contents?.k === "arr" ? contents.v : [contents]) {
+    const stream = resolve(item);
+    if (stream?.k !== "stream") continue;
+    const data = await decodeStream(stream, inflate, objects);
+    if (data) parts.push(data, Uint8Array.of(0x0a));
+    else lost++;
   }
-
-  if (filters.length === 0) return stream.raw;
-  if (filters.length !== 1) return null;
-  const filter = filters[0];
-  if (filter !== "FlateDecode" && filter !== "Fl") return null;
-
-  let data: Uint8Array;
-  try {
-    data = await inflate(stream.raw);
-  } catch {
-    return null;
-  }
-
-  const parmsVal = stream.d.v.get("DecodeParms") ?? stream.d.v.get("DP");
-  const parms = dictOf(parmsVal?.k === "arr" ? parmsVal.v[0] : parmsVal);
-  const predictor = intOf(parms, "Predictor") ?? 1;
-  if (predictor >= 10) {
-    const colors = intOf(parms, "Colors") ?? 1;
-    const bpc = intOf(parms, "BitsPerComponent") ?? 8;
-    const columns = intOf(parms, "Columns") ?? 1;
-    return applyPngPredictor(data, colors, bpc, columns);
-  }
-
-  return data;
+  return { bytes: concatBytes(...parts), lost };
 }
 
 /* ------------------------------------------------------------------ *
@@ -497,6 +481,11 @@ export interface PageEntry {
 export interface PdfDocument {
   objects: Map<number, PVal>;
   pages: PageEntry[];
+  /**
+   * True when an object stream could not be decoded: a reference to an object that is not
+   * there then means lost content, not the null object of the specification.
+   */
+  lostObjects?: boolean;
 }
 
 /**
@@ -507,6 +496,7 @@ export interface PdfDocument {
  */
 function scanObjects(buf: Uint8Array): Map<number, PVal> {
   const objects = new Map<number, PVal>();
+  const openLengths: Array<NonNullable<PdfParser["openLength"]>> = [];
   let i = 0;
 
   while (i < buf.length - 3) {
@@ -561,29 +551,49 @@ function scanObjects(buf: Uint8Array): Map<number, PVal> {
     // A later definition of the same object number wins, which is exactly how incremental
     // updates are supposed to resolve.
     objects.set(num, value);
+    if (parser.openLength) openLengths.push(parser.openLength);
 
     // Jumping past the parsed object (stream bytes included) keeps byte sequences that merely
     // look like "12 0 obj" inside compressed data from being picked up as objects.
     i = parser.pos > i + 3 ? parser.pos : i + 3;
   }
 
+  // A stream whose /Length is a reference was cut at "endstream" and lost up to two bytes that
+  // look like a line end. They may be data (the last bytes of a checksum): trust the length.
+  for (const { stream, start, ref } of openLengths) {
+    const len = objects.get(ref);
+    if (len?.k !== "num" || len.v < 0 || start + len.v > buf.length) continue;
+    if (new PdfParser(buf).endsStream(start + len.v)) stream.raw = buf.slice(start, start + len.v);
+  }
+
   return objects;
 }
 
-async function expandObjectStreams(objects: Map<number, PVal>, inflate: PdfInflate): Promise<void> {
+/** Unpacks the object streams. Returns false when one of them could not be decoded. */
+async function expandObjectStreams(
+  objects: Map<number, PVal>,
+  inflate: PdfInflate,
+): Promise<boolean> {
   const direct = new Set(objects.keys());
   const snapshot = [...objects.values()];
+  let complete = true;
 
   for (const value of snapshot) {
     if (value.k !== "stream") continue;
     if (nameOf(value.d, "Type") !== "ObjStm") continue;
 
-    const data = await decodeStream(value, inflate);
-    if (!data) continue;
+    const data = await decodeStream(value, inflate, objects);
+    if (!data) {
+      complete = false;
+      continue;
+    }
 
     const count = intOf(value.d, "N") ?? 0;
     const first = intOf(value.d, "First") ?? 0;
-    if (count <= 0 || first <= 0 || first > data.length) continue;
+    if (count <= 0 || first <= 0 || first > data.length) {
+      if (count > 0) complete = false;
+      continue;
+    }
 
     const header = new PdfParser(data);
     const pairs: Array<[number, number]> = [];
@@ -593,6 +603,7 @@ async function expandObjectStreams(objects: Map<number, PVal>, inflate: PdfInfla
       if (objNum === null || offset === null) break;
       pairs.push([objNum, offset]);
     }
+    if (pairs.length < count) complete = false;
 
     for (const [objNum, offset] of pairs) {
       if (direct.has(objNum)) continue; // a directly-defined object outranks the compressed one
@@ -605,6 +616,7 @@ async function expandObjectStreams(objects: Map<number, PVal>, inflate: PdfInfla
       }
     }
   }
+  return complete;
 }
 
 /** Pulls /Root and /Encrypt out of trailer dictionaries and cross-reference streams. */
@@ -648,7 +660,12 @@ function findTrailerKeys(
   return { root, encrypted };
 }
 
-function collectPages(objects: Map<number, PVal>, root: number | null): PageEntry[] {
+/** The pages in order, and whether the page tree names a node that is not in the file. */
+function collectPages(
+  objects: Map<number, PVal>,
+  root: number | null,
+): { pages: PageEntry[]; broken: boolean } {
+  let broken = false;
   const resolve = (v: PVal | undefined): PVal | undefined =>
     v?.k === "ref" ? objects.get(v.n) : v;
 
@@ -659,7 +676,10 @@ function collectPages(objects: Map<number, PVal>, root: number | null): PageEntr
   const walk = (ref: number, inherited: Map<string, PVal>, depth: number): void => {
     if (depth > 64 || seenNodes.has(ref)) return;
     const node = dictOf(objects.get(ref));
-    if (!node) return;
+    if (!node) {
+      broken = true;
+      return;
+    }
 
     const inh = new Map(inherited);
     for (const key of INHERITABLE) {
@@ -669,6 +689,7 @@ function collectPages(objects: Map<number, PVal>, root: number | null): PageEntr
 
     const type = nameOf(node, "Type");
     const kids = resolve(node.v.get("Kids"));
+    if (!kids && node.v.has("Kids")) broken = true;
 
     if (type !== "Page" && kids?.k === "arr") {
       seenNodes.add(ref);
@@ -687,7 +708,7 @@ function collectPages(objects: Map<number, PVal>, root: number | null): PageEntr
   const pagesRef = catalog?.v.get("Pages");
   if (pagesRef?.k === "ref") walk(pagesRef.n, new Map(), 0);
 
-  if (pages.length > 0) return pages;
+  if (pages.length > 0) return { pages, broken };
 
   // No usable page tree — fall back to every /Type /Page object in object-number order.
   const loose = [...objects.entries()]
@@ -699,12 +720,501 @@ function collectPages(objects: Map<number, PVal>, root: number | null): PageEntr
     if (dict) pages.push({ num, dict, inherited: new Map() });
   }
 
-  return pages;
+  return { pages, broken: true };
+}
+
+/* ------------------------------------------------------------------ *
+ * Standard security handler (decryption only, opt-in)
+ * ------------------------------------------------------------------ */
+
+/*
+ * Many PDFs are "encrypted" only to carry permission flags: they open in any viewer
+ * because the user password is empty, and the owner password just marks copying or
+ * printing as restricted. Reading those, or a file whose password the user types,
+ * needs the PDF Standard security handler: RC4 + MD5 for revisions 2–4, AES-128 for
+ * crypt filter AESV2, AES-256 + SHA-2 for revisions 5 and 6. MD5 and RC4 are written
+ * out here; AES and SHA come from WebCrypto. Callers opt in through `parseDocument`'s
+ * `decrypt` option, so tools that write PDFs back out keep refusing encrypted input.
+ */
+
+const PASSWORD_PAD = Uint8Array.from([
+  0x28, 0xbf, 0x4e, 0x5e, 0x4e, 0x75, 0x8a, 0x41, 0x64, 0x00, 0x4e, 0x56, 0xff, 0xfa, 0x01, 0x08,
+  0x2e, 0x2e, 0x00, 0xb6, 0xd0, 0x68, 0x3e, 0x80, 0x2f, 0x0c, 0xa9, 0xfe, 0x64, 0x53, 0x69, 0x7a,
+]);
+
+const MD5_S = [
+  7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14,
+  20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6,
+  10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+const MD5_K = Array.from(
+  { length: 64 },
+  (_, i) => Math.floor(Math.abs(Math.sin(i + 1)) * 2 ** 32) >>> 0,
+);
+
+/** MD5 digest (RFC 1321). */
+export function md5(input: Uint8Array): Uint8Array {
+  const bitLen = input.length * 8;
+  const padded = new Uint8Array((((input.length + 8) >> 6) + 1) * 64);
+  padded.set(input);
+  padded[input.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(padded.length - 8, bitLen >>> 0, true);
+  view.setUint32(padded.length - 4, Math.floor(bitLen / 2 ** 32) >>> 0, true);
+
+  let a0 = 0x67452301;
+  let b0 = 0xefcdab89;
+  let c0 = 0x98badcfe;
+  let d0 = 0x10325476;
+  const m = new Array<number>(16);
+  for (let off = 0; off < padded.length; off += 64) {
+    for (let i = 0; i < 16; i++) m[i] = view.getUint32(off + i * 4, true);
+    let a = a0;
+    let b = b0;
+    let c = c0;
+    let d = d0;
+    for (let i = 0; i < 64; i++) {
+      let f: number;
+      let g: number;
+      if (i < 16) {
+        f = (b & c) | (~b & d);
+        g = i;
+      } else if (i < 32) {
+        f = (d & b) | (~d & c);
+        g = (5 * i + 1) % 16;
+      } else if (i < 48) {
+        f = b ^ c ^ d;
+        g = (3 * i + 5) % 16;
+      } else {
+        f = c ^ (b | ~d);
+        g = (7 * i) % 16;
+      }
+      const next = d;
+      d = c;
+      c = b;
+      const sum = (a + f + MD5_K[i] + m[g]) >>> 0;
+      b = (b + ((sum << MD5_S[i]) | (sum >>> (32 - MD5_S[i])))) >>> 0;
+      a = next;
+    }
+    a0 = (a0 + a) >>> 0;
+    b0 = (b0 + b) >>> 0;
+    c0 = (c0 + c) >>> 0;
+    d0 = (d0 + d) >>> 0;
+  }
+  const out = new Uint8Array(16);
+  const ov = new DataView(out.buffer);
+  ov.setUint32(0, a0, true);
+  ov.setUint32(4, b0, true);
+  ov.setUint32(8, c0, true);
+  ov.setUint32(12, d0, true);
+  return out;
+}
+
+/** RC4 keystream applied to the data (the same call encrypts and decrypts). */
+export function rc4(key: Uint8Array, data: Uint8Array): Uint8Array {
+  const s = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) s[i] = i;
+  for (let i = 0, j = 0; i < 256; i++) {
+    j = (j + s[i] + key[i % key.length]) & 0xff;
+    [s[i], s[j]] = [s[j], s[i]];
+  }
+  const out = new Uint8Array(data.length);
+  for (let n = 0, i = 0, j = 0; n < data.length; n++) {
+    i = (i + 1) & 0xff;
+    j = (j + s[i]) & 0xff;
+    [s[i], s[j]] = [s[j], s[i]];
+    out[n] = data[n] ^ s[(s[i] + s[j]) & 0xff];
+  }
+  return out;
+}
+
+function concatBytes(...parts: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array, length: number): boolean {
+  if (a.length < length || b.length < length) return false;
+  for (let i = 0; i < length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function subtle(): SubtleCrypto {
+  const c = (globalThis as { crypto?: Crypto }).crypto;
+  if (!c?.subtle) throw new Error("WebCrypto is not available");
+  return c.subtle;
+}
+
+const asBuffer = (b: Uint8Array): ArrayBuffer =>
+  b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
+
+async function sha(bits: 256 | 384 | 512, data: Uint8Array): Promise<Uint8Array> {
+  return new Uint8Array(await subtle().digest(`SHA-${bits}`, asBuffer(data)));
+}
+
+async function aesKey(key: Uint8Array, usage: "encrypt" | "decrypt"): Promise<CryptoKey> {
+  return subtle().importKey("raw", asBuffer(key), { name: "AES-CBC" }, false, [usage]);
+}
+
+/** AES-CBC encryption without padding; `data` must be a multiple of 16 bytes. */
+async function aesCbcEncryptRaw(
+  key: Uint8Array,
+  iv: Uint8Array,
+  data: Uint8Array,
+): Promise<Uint8Array> {
+  const k = await aesKey(key, "encrypt");
+  const out = await subtle().encrypt({ name: "AES-CBC", iv: asBuffer(iv) }, k, asBuffer(data));
+  // WebCrypto always appends a PKCS#7 block; CBC output before it does not depend on it.
+  return new Uint8Array(out, 0, data.length);
+}
+
+/**
+ * AES-CBC decryption without assuming valid padding. WebCrypto insists on PKCS#7, so a
+ * forged final block that decrypts to sixteen 0x10 bytes is appended, then removed again
+ * with the rest of the padding. Returns the raw plaintext (padding still on).
+ */
+async function aesCbcDecryptRaw(
+  key: Uint8Array,
+  iv: Uint8Array,
+  data: Uint8Array,
+): Promise<Uint8Array> {
+  const usable = data.length - (data.length % 16);
+  if (usable === 0) return new Uint8Array(0);
+  const body = data.subarray(0, usable);
+  const last = body.subarray(usable - 16);
+  const block = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) block[i] = last[i] ^ 0x10;
+  const forged = await aesCbcEncryptRaw(key, new Uint8Array(16), block);
+  const k = await aesKey(key, "decrypt");
+  const plain = await subtle().decrypt(
+    { name: "AES-CBC", iv: asBuffer(iv) },
+    k,
+    asBuffer(concatBytes(body, forged)),
+  );
+  return new Uint8Array(plain);
+}
+
+/** Strips PKCS#7 padding when it is well-formed; leaves the data alone otherwise. */
+function stripPkcs7(data: Uint8Array): Uint8Array {
+  const n = data[data.length - 1];
+  if (!n || n > 16 || n > data.length) return data;
+  for (let i = data.length - n; i < data.length; i++) if (data[i] !== n) return data;
+  return data.subarray(0, data.length - n);
+}
+
+/** Algorithm 2.B (ISO 32000-2): the iterated SHA-2 hash of revision 6. */
+async function hashR6(password: Uint8Array, salt: Uint8Array, udata: Uint8Array) {
+  let k = await sha(256, concatBytes(password, salt, udata));
+  for (let round = 0; ; round++) {
+    const k1 = concatBytes(password, k, udata);
+    const repeated = new Uint8Array(k1.length * 64);
+    for (let i = 0; i < 64; i++) repeated.set(k1, i * k1.length);
+    const e = await aesCbcEncryptRaw(k.subarray(0, 16), k.subarray(16, 32), repeated);
+    let mod = 0;
+    for (let i = 0; i < 16; i++) mod += e[i];
+    const bits = ([256, 384, 512] as const)[mod % 3];
+    k = await sha(bits, e);
+    if (round >= 63 && e[e.length - 1] <= round + 1 - 32) break;
+  }
+  return k.subarray(0, 32);
+}
+
+type CryptMethod = "none" | "rc4" | "aes128" | "aes256";
+
+/** Decrypts streams and strings object by object, as the security handler set up. */
+export interface PdfDecryptor {
+  stream(data: Uint8Array, objNum: number, gen: number): Promise<Uint8Array>;
+  string(data: Uint8Array, objNum: number, gen: number): Promise<Uint8Array>;
+}
+
+export type DecryptSetup =
+  | { ok: true; decryptor: PdfDecryptor }
+  | { ok: false; reason: "password" | "unsupported" };
+
+function strBytes(d: PDict, key: string): Uint8Array {
+  const v = d.v.get(key);
+  return v?.k === "str" ? v.v : new Uint8Array(0);
+}
+
+function cryptMethod(encrypt: PDict, which: "StmF" | "StrF", v: number): CryptMethod | null {
+  if (v === 1 || v === 2) return "rc4";
+  if (v !== 4 && v !== 5) return null;
+  const filterName = nameOf(encrypt, which) ?? "Identity";
+  if (filterName === "Identity") return "none";
+  const cf = dictOf(dictOf(encrypt.v.get("CF"))?.v.get(filterName));
+  const cfm = nameOf(cf, "CFM") ?? "None";
+  if (cfm === "V2") return "rc4";
+  if (cfm === "AESV2") return "aes128";
+  if (cfm === "AESV3") return "aes256";
+  if (cfm === "None") return "none";
+  return null;
+}
+
+/** Password bytes for revisions 2–4: Latin-1, truncated or padded to 32 bytes. */
+function padPassword(password: string): Uint8Array {
+  const bytes = Uint8Array.from([...password].slice(0, 32), (c) => c.charCodeAt(0) & 0xff);
+  return concatBytes(bytes, PASSWORD_PAD.subarray(0, 32 - bytes.length));
+}
+
+function fileKeyR4(
+  padded: Uint8Array,
+  encrypt: PDict,
+  id: Uint8Array,
+  revision: number,
+  length: number,
+): Uint8Array {
+  const p = intOf(encrypt, "P") ?? 0;
+  const pBytes = Uint8Array.from([p & 0xff, (p >> 8) & 0xff, (p >> 16) & 0xff, (p >>> 24) & 0xff]);
+  const meta = encrypt.v.get("EncryptMetadata");
+  const noMeta =
+    revision >= 4 && meta?.k === "bool" && !meta.v
+      ? Uint8Array.from([0xff, 0xff, 0xff, 0xff])
+      : null;
+  let hash = md5(
+    concatBytes(
+      padded,
+      strBytes(encrypt, "O").subarray(0, 32),
+      pBytes,
+      id,
+      ...(noMeta ? [noMeta] : []),
+    ),
+  );
+  if (revision >= 3) for (let i = 0; i < 50; i++) hash = md5(hash.subarray(0, length));
+  return hash.slice(0, length);
+}
+
+function userKeyMatches(key: Uint8Array, encrypt: PDict, id: Uint8Array, revision: number) {
+  const u = strBytes(encrypt, "U");
+  if (revision === 2) return sameBytes(rc4(key, PASSWORD_PAD), u, 32);
+  let x = rc4(key, md5(concatBytes(PASSWORD_PAD, id)));
+  for (let i = 1; i <= 19; i++)
+    x = rc4(
+      key.map((b) => b ^ i),
+      x,
+    );
+  return sameBytes(x, u, 16);
+}
+
+/** Algorithm 7: recover the user password from the owner password, then try it. */
+function ownerToUserPassword(password: string, encrypt: PDict, revision: number, length: number) {
+  let hash = md5(padPassword(password));
+  if (revision >= 3) for (let i = 0; i < 50; i++) hash = md5(hash);
+  const key = hash.subarray(0, length);
+  let user = strBytes(encrypt, "O").subarray(0, 32);
+  if (revision === 2) user = rc4(key, user);
+  else
+    for (let i = 19; i >= 0; i--)
+      user = rc4(
+        key.map((b) => b ^ i),
+        user,
+      );
+  return user;
+}
+
+async function fileKeyR6(password: string, encrypt: PDict, revision: number) {
+  const pw = new TextEncoder().encode(password.normalize("NFKC")).subarray(0, 127);
+  const o = strBytes(encrypt, "O");
+  const u = strBytes(encrypt, "U");
+  if (o.length < 48 || u.length < 48) return null;
+  const hash = (salt: Uint8Array, udata: Uint8Array) =>
+    revision === 5 ? sha(256, concatBytes(pw, salt, udata)) : hashR6(pw, salt, udata);
+  const zeroIv = new Uint8Array(16);
+
+  if (sameBytes(await hash(u.subarray(32, 40), new Uint8Array(0)), u, 32)) {
+    const k = await hash(u.subarray(40, 48), new Uint8Array(0));
+    return aesCbcDecryptRaw(k, zeroIv, strBytes(encrypt, "UE").subarray(0, 32));
+  }
+  const u48 = u.subarray(0, 48);
+  if (sameBytes(await hash(o.subarray(32, 40), u48), o, 32)) {
+    const k = await hash(o.subarray(40, 48), u48);
+    return aesCbcDecryptRaw(k, zeroIv, strBytes(encrypt, "OE").subarray(0, 32));
+  }
+  return null;
+}
+
+/**
+ * Sets up decryption for an /Encrypt dictionary. An empty password opens the common
+ * copy-protected files; otherwise the password is tried as the user, then the owner one.
+ */
+export async function setupDecryption(
+  encrypt: PDict,
+  fileId: Uint8Array,
+  password = "",
+): Promise<DecryptSetup> {
+  if (nameOf(encrypt, "Filter") !== "Standard") return { ok: false, reason: "unsupported" };
+  const v = intOf(encrypt, "V") ?? 0;
+  const revision = intOf(encrypt, "R") ?? 0;
+  const stm = cryptMethod(encrypt, "StmF", v);
+  const str = cryptMethod(encrypt, "StrF", v);
+  if (!stm || !str || revision < 2 || revision > 6) return { ok: false, reason: "unsupported" };
+
+  let fileKey: Uint8Array | null = null;
+  try {
+    if (revision >= 5) {
+      fileKey = await fileKeyR6(password, encrypt, revision);
+    } else {
+      const bits = intOf(encrypt, "Length") ?? (v === 4 ? 128 : 40);
+      const length = revision === 2 ? 5 : Math.max(5, Math.min(16, Math.floor(bits / 8)));
+      const userKey = fileKeyR4(padPassword(password), encrypt, fileId, revision, length);
+      if (userKeyMatches(userKey, encrypt, fileId, revision)) fileKey = userKey;
+      else if (password !== "") {
+        const recovered = ownerToUserPassword(password, encrypt, revision, length);
+        const ownerKey = fileKeyR4(recovered, encrypt, fileId, revision, length);
+        if (userKeyMatches(ownerKey, encrypt, fileId, revision)) fileKey = ownerKey;
+      }
+    }
+  } catch {
+    return { ok: false, reason: "unsupported" };
+  }
+  if (!fileKey) return { ok: false, reason: "password" };
+  const key = fileKey;
+
+  const objectKey = (objNum: number, gen: number, aes: boolean) => {
+    const salt = aes ? [0x73, 0x41, 0x6c, 0x54] : [];
+    const input = Uint8Array.from([
+      ...key,
+      objNum & 0xff,
+      (objNum >> 8) & 0xff,
+      (objNum >> 16) & 0xff,
+      gen & 0xff,
+      (gen >> 8) & 0xff,
+      ...salt,
+    ]);
+    return md5(input).subarray(0, Math.min(key.length + 5, 16));
+  };
+
+  const run = async (method: CryptMethod, data: Uint8Array, objNum: number, gen: number) => {
+    if (method === "none" || data.length === 0) return data;
+    if (method === "rc4") return rc4(objectKey(objNum, gen, false), data);
+    if (data.length < 32) return new Uint8Array(0);
+    const k = method === "aes256" ? key : objectKey(objNum, gen, true);
+    return stripPkcs7(await aesCbcDecryptRaw(k, data.subarray(0, 16), data.subarray(16)));
+  };
+
+  return {
+    ok: true,
+    decryptor: {
+      stream: (data, objNum, gen) => run(stm, data, objNum, gen),
+      string: (data, objNum, gen) => run(str, data, objNum, gen),
+    },
+  };
+}
+
+/** The /Encrypt dictionary, its object number and the first /ID string, from any trailer. */
+export function findEncryption(
+  buf: Uint8Array,
+  objects: Map<number, PVal>,
+): { encrypt: PDict | null; encryptNum: number | null; id: Uint8Array } {
+  let encryptVal: PVal | undefined;
+  let idVal: PVal | undefined;
+  const take = (dict: PDict) => {
+    if (dict.v.has("Encrypt")) encryptVal = dict.v.get("Encrypt");
+    if (dict.v.has("ID")) idVal = dict.v.get("ID");
+  };
+  let at = indexOfSeq(buf, "trailer", 0);
+  while (at >= 0) {
+    const parser = new PdfParser(buf, at + 7);
+    parser.skipWs();
+    if (matchesAt(buf, parser.pos, "<<")) {
+      try {
+        take(parser.parseDict(0));
+      } catch {
+        /* a truncated trailer is not fatal */
+      }
+    }
+    at = indexOfSeq(buf, "trailer", at + 7);
+  }
+  for (const value of objects.values()) {
+    if (value.k === "stream" && nameOf(value.d, "Type") === "XRef") take(value.d);
+  }
+  const encryptNum = encryptVal?.k === "ref" ? encryptVal.n : null;
+  const encrypt = dictOf(encryptNum !== null ? objects.get(encryptNum) : encryptVal);
+  const first = idVal?.k === "arr" ? idVal.v[0] : undefined;
+  return { encrypt, encryptNum, id: first?.k === "str" ? first.v : new Uint8Array(0) };
+}
+
+/**
+ * Decrypts every stream and string in place. Cross-reference streams, the /Encrypt
+ * dictionary and (when /EncryptMetadata is false) the XML metadata are not encrypted.
+ * Generation numbers are taken as 0, which holds for almost every real file.
+ */
+export async function decryptObjects(
+  objects: Map<number, PVal>,
+  decryptor: PdfDecryptor,
+  encryptNum: number | null,
+  encrypt: PDict,
+): Promise<void> {
+  const meta = encrypt.v.get("EncryptMetadata");
+  const skipMetadata = meta?.k === "bool" && !meta.v;
+  const walk = async (value: PVal, n: number): Promise<PVal> => {
+    if (value.k === "str") return { k: "str", v: await decryptor.string(value.v, n, 0) };
+    if (value.k === "arr") {
+      for (let i = 0; i < value.v.length; i++) value.v[i] = await walk(value.v[i], n);
+      return value;
+    }
+    if (value.k === "dict") {
+      for (const [key, item] of value.v) value.v.set(key, await walk(item, n));
+      return value;
+    }
+    return value;
+  };
+  for (const [n, value] of objects) {
+    if (n === encryptNum) continue;
+    if (value.k === "stream") {
+      const type = nameOf(value.d, "Type");
+      if (type === "XRef") continue;
+      await walk(value.d, n);
+      if (type === "Metadata" && skipMetadata) continue;
+      objects.set(n, { k: "stream", d: value.d, raw: await decryptor.stream(value.raw, n, 0) });
+    } else {
+      objects.set(n, await walk(value, n));
+    }
+  }
+}
+
+/** Opt-in decryption for `parseDocument`. Without it encrypted files are refused. */
+export interface DecryptOptions {
+  /** Password to try; "" (the default) opens files that only restrict permissions. */
+  password?: string;
+}
+
+export const PASSWORD_REQUIRED = "this PDF needs a password to open";
+export const WRONG_PASSWORD = "the password is not correct";
+export const UNREADABLE_PARTS = "parts of this PDF are damaged and could not be read";
+export const UNSUPPORTED_ENCRYPTION = "this PDF uses an encryption method that is not supported";
+
+/**
+ * Decrypts an encrypted document in place when `decrypt` is given; returns an error
+ * message (one of the constants above) or null when the objects are ready to read.
+ */
+export async function unlockObjects(
+  data: Uint8Array,
+  objects: Map<number, PVal>,
+  decrypt: DecryptOptions,
+): Promise<string | null> {
+  const { encrypt, encryptNum, id } = findEncryption(data, objects);
+  if (!encrypt) return UNSUPPORTED_ENCRYPTION;
+  const password = decrypt.password ?? "";
+  const setup = await setupDecryption(encrypt, id, password);
+  if (!setup.ok) {
+    if (setup.reason === "unsupported") return UNSUPPORTED_ENCRYPTION;
+    return password === "" ? PASSWORD_REQUIRED : WRONG_PASSWORD;
+  }
+  await decryptObjects(objects, setup.decryptor, encryptNum, encrypt);
+  return null;
 }
 
 export async function parseDocument(
   data: Uint8Array,
   inflate: PdfInflate,
+  decrypt?: DecryptOptions,
 ): Promise<{ doc: PdfDocument | null; error?: string }> {
   const headerAt = indexOfSeq(data.subarray(0, 2048), "%PDF-", 0);
   if (headerAt < 0) return { doc: null, error: "not a PDF file" };
@@ -715,18 +1225,24 @@ export async function parseDocument(
 
   const { root, encrypted } = findTrailerKeys(data, objects);
   if (encrypted) {
-    return {
-      doc: null,
-      error: "password-protected PDFs are not supported — remove the password first",
-    };
+    if (!decrypt) {
+      return {
+        doc: null,
+        error: "password-protected PDFs are not supported — remove the password first",
+      };
+    }
+    const failure = await unlockObjects(data, objects, decrypt);
+    if (failure) return { doc: null, error: failure };
   }
 
-  await expandObjectStreams(objects, inflate);
+  const lostObjects = !(await expandObjectStreams(objects, inflate));
 
-  const pages = collectPages(objects, root);
+  const { pages, broken } = collectPages(objects, root);
+  // Pages that cannot be found must not turn into a shorter document.
+  if (lostObjects && broken) return { doc: null, error: UNREADABLE_PARTS };
   if (pages.length === 0) return { doc: null, error: "no pages found" };
 
-  return { doc: { objects, pages } };
+  return { doc: { objects, pages, ...(lostObjects ? { lostObjects } : {}) } };
 }
 
 /* ------------------------------------------------------------------ *
@@ -1147,6 +1663,43 @@ export interface PageOverlay {
   /** Raw content-stream operators, Latin-1 text. */
   content: string;
   fonts?: OverlayFont[];
+  /** Images the content paints with `/Name Do`. */
+  images?: OverlayXObject[];
+  /** Graphics states the content selects with `/Name gs`, e.g. for transparency. */
+  gstates?: OverlayGState[];
+  /**
+   * Operators drawn before the page's own content, so the page paints over them. Must leave
+   * the graphics stack balanced. Uses the same resources as `content`.
+   */
+  underlay?: string;
+}
+
+/**
+ * An image to embed once and reuse on any number of pages. Pass the same object to every
+ * overlay that shows it: the writer stores one copy per distinct object.
+ */
+export interface OverlayImage {
+  width: number;
+  height: number;
+  /** Stream bytes, already encoded with `filter` (none means raw 8-bit samples). */
+  data: Uint8Array;
+  filter?: "DCTDecode" | "FlateDecode";
+  colorSpace?: "DeviceRGB" | "DeviceGray";
+  /** Optional 8-bit alpha channel, same size, encoded with its own `filter`. */
+  alpha?: { data: Uint8Array; filter?: "FlateDecode" };
+}
+
+export interface OverlayXObject {
+  /** Resource name used inside the content stream, without the leading slash. */
+  name: string;
+  image: OverlayImage;
+}
+
+/** An /ExtGState carrying constant fill (`ca`) and stroke (`CA`) opacity, 0–1. */
+export interface OverlayGState {
+  name: string;
+  fillAlpha?: number;
+  strokeAlpha?: number;
 }
 
 /** Replaces the name token `/from` (not `/fromX`) with `/to` in content-stream text. */
@@ -1184,7 +1737,10 @@ export function buildPdf(doc: PdfDocument, selections: PageSelection[]): Uint8Ar
     if (known !== undefined) return known;
 
     const src = doc.objects.get(oldNum);
-    if (src === undefined) return null;
+    if (src === undefined) {
+      if (doc.lostObjects) throw new Error(UNREADABLE_PARTS);
+      return null;
+    }
 
     const type = nameOf(dictOf(src), "Type");
     // Never drag the source page tree, catalog, or an unselected page across.
@@ -1221,6 +1777,65 @@ export function buildPdf(doc: PdfDocument, selections: PageSelection[]): Uint8Ar
   }
 
   const fontObjs = new Map<string, number>();
+  const imageObjs = new Map<OverlayImage, number>();
+  const gstateObjs = new Map<string, number>();
+
+  function imageDict(
+    width: number,
+    height: number,
+    colorSpace: string,
+    filter: string | undefined,
+  ): Map<string, PVal> {
+    const d = new Map<string, PVal>();
+    d.set("Type", { k: "name", v: "XObject" });
+    d.set("Subtype", { k: "name", v: "Image" });
+    d.set("Width", { k: "num", v: width });
+    d.set("Height", { k: "num", v: height });
+    d.set("ColorSpace", { k: "name", v: colorSpace });
+    d.set("BitsPerComponent", { k: "num", v: 8 });
+    if (filter) d.set("Filter", { k: "name", v: filter });
+    return d;
+  }
+
+  /** One image XObject (plus its soft mask) per distinct image, however many pages show it. */
+  function overlayImage(image: OverlayImage): number {
+    const known = imageObjs.get(image);
+    if (known !== undefined) return known;
+
+    const width = Math.max(1, Math.round(image.width));
+    const height = Math.max(1, Math.round(image.height));
+    const dict = imageDict(width, height, image.colorSpace ?? "DeviceRGB", image.filter);
+    if (image.alpha) {
+      const maskNum = alloc();
+      const mask = imageDict(width, height, "DeviceGray", image.alpha.filter);
+      objects[maskNum - 1] = { k: "stream", d: { k: "dict", v: mask }, raw: image.alpha.data };
+      dict.set("SMask", { k: "ref", n: maskNum });
+    }
+    const num = alloc();
+    objects[num - 1] = { k: "stream", d: { k: "dict", v: dict }, raw: image.data };
+    imageObjs.set(image, num);
+    return num;
+  }
+
+  /** One /ExtGState per distinct pair of opacities. */
+  function overlayGState(gs: OverlayGState): number {
+    const unit = (v: number | undefined) =>
+      v === undefined || !Number.isFinite(v) ? undefined : Math.max(0, Math.min(1, v));
+    const fill = unit(gs.fillAlpha);
+    const stroke = unit(gs.strokeAlpha);
+    const key = `${fill ?? "-"}|${stroke ?? "-"}`;
+    const known = gstateObjs.get(key);
+    if (known !== undefined) return known;
+
+    const d = new Map<string, PVal>();
+    d.set("Type", { k: "name", v: "ExtGState" });
+    if (fill !== undefined) d.set("ca", { k: "num", v: fill });
+    if (stroke !== undefined) d.set("CA", { k: "num", v: stroke });
+    const num = alloc();
+    objects[num - 1] = { k: "dict", v: d };
+    gstateObjs.set(key, num);
+    return num;
+  }
 
   /** One shared font object per base font, however many pages ask for it. */
   function standardFont(baseFont: string): number {
@@ -1246,30 +1861,63 @@ export function buildPdf(doc: PdfDocument, selections: PageSelection[]): Uint8Ar
     return { k: "dict", v: new Map(source ? source.v : []) };
   }
 
+  // Overlay streams are never edited after they are written, so pages whose stamp is the same
+  // text (a watermark on a 300-page file of one paper size) share one stream object.
+  const streamObjs = new Map<string, number>();
+
   function newStream(text: string): PRef {
+    const known = streamObjs.get(text);
+    if (known !== undefined) return { k: "ref", n: known };
     const num = alloc();
     objects[num - 1] = { k: "stream", d: { k: "dict", v: new Map() }, raw: encodeLatin1(text) };
+    streamObjs.set(text, num);
     return { k: "ref", n: num };
   }
 
   function applyOverlay(dict: Map<string, PVal>, overlay: PageOverlay): void {
     const resources = inlineDict(dict.get("Resources"));
-    const fonts = inlineDict(resources.v.get("Font"));
     let content = overlay.content;
-    for (const font of overlay.fonts ?? []) {
-      // The page's own content may already use this resource name for another font; then
-      // the overlay's font gets the first free name with a numeric suffix instead.
-      let name = font.name;
-      for (let n = 2; fonts.v.has(name); n++) name = `${font.name}${n}`;
-      if (name !== font.name) content = renameResource(content, font.name, name);
-      fonts.v.set(name, { k: "ref", n: standardFont(font.baseFont) });
+    let underlay = overlay.underlay ?? "";
+
+    // The page's own content may already use a resource name for something else; then the
+    // overlay's resource gets the first free name with a numeric suffix, and the overlay's
+    // operators are rewritten to match.
+    function register(category: string, items: Array<{ name: string; num: number }>): void {
+      const table = inlineDict(resources.v.get(category));
+      for (const item of items) {
+        let name = item.name;
+        for (let n = 2; table.v.has(name); n++) name = `${item.name}${n}`;
+        if (name !== item.name) {
+          content = renameResource(content, item.name, name);
+          underlay = renameResource(underlay, item.name, name);
+        }
+        table.v.set(name, { k: "ref", n: item.num });
+      }
+      resources.v.set(category, table);
     }
-    resources.v.set("Font", fonts);
+
+    register(
+      "Font",
+      (overlay.fonts ?? []).map((f) => ({ name: f.name, num: standardFont(f.baseFont) })),
+    );
+    if (overlay.images?.length) {
+      register(
+        "XObject",
+        overlay.images.map((x) => ({ name: x.name, num: overlayImage(x.image) })),
+      );
+    }
+    if (overlay.gstates?.length) {
+      register(
+        "ExtGState",
+        overlay.gstates.map((g) => ({ name: g.name, num: overlayGState(g) })),
+      );
+    }
     dict.set("Resources", resources);
 
-    // Contents becomes [ q ] + original + [ Q + stamp ], which is how the stamp gets a clean
-    // CTM no matter what the page left on the graphics stack.
-    const parts: PVal[] = [newStream("q\n")];
+    // Contents becomes [ underlay + q ] + original + [ Q + stamp ], which is how the stamp gets
+    // a clean CTM no matter what the page left on the graphics stack.
+    const lead = underlay && !underlay.endsWith("\n") ? `${underlay}\n` : underlay;
+    const parts: PVal[] = [newStream(`${lead}q\n`)];
     const existing = dict.get("Contents");
     if (existing?.k === "arr") {
       parts.push(...existing.v);
@@ -1360,6 +2008,9 @@ export function parsePageRanges(spec: string, pageCount: number): PageRangeParse
       if (!Number.isFinite(start) || !Number.isFinite(end)) {
         return { ok: false, error: `"${part}" is not a valid range`, pages: [] };
       }
+      // "5-" on a 3-page file is empty. Without this the open end (3) would sit below the
+      // start and the reversed-range swap below would turn it into "page 3".
+      if (range[2] === "" && start > pageCount) continue;
       // clamp before iterating, so "1-99999999999" costs pageCount steps, not 10^11
       const lo = Math.max(1, Math.min(start, end));
       const hi = Math.min(pageCount, Math.max(start, end));

@@ -158,9 +158,14 @@ export async function splitPdf(
   const files: SplitOutputFile[] = [];
   let totalPages = 0;
 
-  plan.groups.forEach((group, index) => {
+  for (const [index, group] of plan.groups.entries()) {
     const selections = group.map((p) => ({ index: p - 1 }));
-    const bytes = buildPdf(doc, selections);
+    let bytes: Uint8Array;
+    try {
+      bytes = buildPdf(doc, selections);
+    } catch {
+      return { ...empty, error: "splitting failed — the file may be malformed" };
+    }
     files.push({
       name: nameForGroup(base, options.mode, group, index, plan.groups.length),
       bytes,
@@ -168,7 +173,7 @@ export async function splitPdf(
       sizeBytes: bytes.length,
     });
     totalPages += group.length;
-  });
+  }
 
   return { ok: true, files, totalPages };
 }

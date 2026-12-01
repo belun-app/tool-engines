@@ -6,7 +6,7 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 The logic behind [belun.app](https://belun.app/) — free browser tools that work on your files
-without uploading them. 165 TypeScript modules: a PDF reader and writer, a ZIP
+without uploading them. 255 TypeScript modules: a PDF reader and writer, a ZIP
 writer, EXIF removal, calculators, converters, text and developer utilities.
 
 - **No runtime dependencies.** Every module is plain TypeScript compiled to ES2022 modules,
@@ -16,8 +16,12 @@ writer, EXIF removal, calculators, converters, text and developer utilities.
   audio, reading files from an `<input>`) live in belun.app's UI layer and are not in this
   package; comments in the code call that layer "the mount".
 - **Tree-shakeable.** One subpath export per module, `"sideEffects": false`.
-- **Tested.** 166 test files, run on Node 20, 22, 24, 26 in CI, plus a
+- **Tested.** 190 test files, run on Node 20, 22, 24, 26 in CI, plus a
   check of the PDF outputs with `qpdf --check` and by re-opening them with pdf-lib.
+
+Two engines also ship as standalone packages with a smaller API of their own:
+[`pdf-to-docx-browser`](https://www.npmjs.com/package/pdf-to-docx-browser) (PDF to Word) and
+[`amount-in-words-ru`](https://www.npmjs.com/package/amount-in-words-ru) (amounts in Russian words).
 
 ## Install
 
@@ -38,8 +42,8 @@ Every file in `dist/` is a standalone ES module with relative imports, so a CDN 
 
 ```html
 <script type="module">
-  import { arabicToRoman } from "https://cdn.jsdelivr.net/npm/@belun-app/tool-engines@0.1.1/dist/convert/roman-numeral-converter.js";
-  // or: import { arabicToRoman } from "https://esm.sh/@belun-app/tool-engines@0.1.1/convert/roman-numeral-converter";
+  import { arabicToRoman } from "https://cdn.jsdelivr.net/npm/@belun-app/tool-engines@0.2.0/dist/convert/roman-numeral-converter.js";
+  // or: import { arabicToRoman } from "https://esm.sh/@belun-app/tool-engines@0.2.0/convert/roman-numeral-converter";
   console.log(arabicToRoman(1999).roman); // "MCMXCIX"
 </script>
 ```
@@ -145,8 +149,8 @@ Every module runs in current browsers and in Node 20 or newer; none of them touc
 
 A few modules rely on standard globals:
 
-- **Web Crypto** (`crypto.getRandomValues`, `crypto.subtle`; browsers and Node 20+): `random`, `dev/hash-generator`, `dev/text-encryption`, `dev/uuid-generator`
-- **Intl.Segmenter** (browsers, Node 20+): `graphemes`
+- **Web Crypto** (`crypto.getRandomValues`, `crypto.subtle`; browsers and Node 20+): `random`, `dev/hash-generator`, `dev/text-encryption`, `dev/uuid-generator`, `pdf/pdf-lib`
+- **Intl.Segmenter** (browsers, Node 20+): `graphemes`, `pdf/docx-layout`, `utility/word-cloud-count`
 
 Modules that generate random values use `crypto.getRandomValues` with rejection sampling (no modulo bias). Each takes an optional `rng` (see `random`) for seeded or reproducible output. Without an `rng` and without Web Crypto they report the code `no-secure-random`: in the result object where the module returns one, otherwise by throwing `SecureRandomUnavailableError`.
 
@@ -168,7 +172,27 @@ comment.
 
 ### PDF
 
-- [`pdf/pdf-lib`](src/pdf/_pdf-lib.ts) — Shared client-side PDF read/write core.
+- [`pdf/bidi`](src/pdf/_bidi.ts) — The Unicode Bidirectional Algorithm (UAX #9): which way each character of a paragraph runs, and the order the characters of a line are drawn in.
+- [`pdf/docx-fonts`](src/pdf/_docx-fonts.ts) — Which font a Word document's font becomes in the PDF.
+- [`pdf/docx-layout`](src/pdf/_docx-layout.ts) — Lays out a document read by _docx-read.ts: line breaking by real advance widths, tab stops, justification, lists, tables with rows that split across pages, columns, footnotes,… *Uses Intl.Segmenter.*
+- [`pdf/docx-pdf`](src/pdf/_docx-pdf.ts) — Writes laid-out pages as a PDF: real text with embedded font subsets and a Unicode map (so it can be selected, copied and searched), pictures, links, bookmarks and document…
+- [`pdf/docx-read`](src/pdf/_docx-read.ts) — Reads a .docx into a document model with every property resolved: styles (based-on chains, toggles, table styles), numbering, theme fonts, sections, headers and footers,…
+- [`pdf/docx-text`](src/pdf/_docx-text.ts) — The plain text of a Word document: a line per paragraph, table cells separated by tabs.
+- [`pdf/docx`](src/pdf/_docx.ts) — Writes document blocks (see _pdf-blocks.ts) as a WordprocessingML package.
+- [`pdf/pdf-blocks`](src/pdf/_pdf-blocks.ts) — Turns the words, grids and pictures of PDF pages (see _pdf-page.ts) into document blocks: paragraphs that flow again, headings, lists, tables, columns, page headers and footers.
+- [`pdf/pdf-convert`](src/pdf/_pdf-convert.ts) — Layout-aware PDF → .docx conversion: reads pages, encodes pictures, lays out, writes.
+- [`pdf/pdf-filters`](src/pdf/_pdf-filters.ts) — Stream filters of PDF (ISO 32000-1, 7.4): the one place that undoes them.
+- [`pdf/pdf-headings`](src/pdf/_pdf-headings.ts) — Decides which paragraphs are headings and of which level.
+- [`pdf/pdf-lib`](src/pdf/_pdf-lib.ts) — Shared client-side PDF read/write core. *Uses Web Crypto.*
+- [`pdf/pdf-notes`](src/pdf/_pdf-notes.ts) — Finds footnotes: small text at the foot of a page that starts with a mark, and the same mark, raised, in the text above.
+- [`pdf/pdf-ocr`](src/pdf/_pdf-ocr.ts) — Puts recognised text where it stands on a scanned page, so that the layout code can tell headings, lists and columns as it does on any other page, and finds the pictures of a scan.
+- [`pdf/pdf-page`](src/pdf/_pdf-page.ts) — Reads the display list of a PDF page (see pdf-to-jpg.ts) as content rather than drawing: words on baselines, ruled table grids, pictures, vector drawings and underlines.
+- [`pdf/pdf-sample`](src/pdf/_pdf-sample.ts) — A two-page sample PDF for trying the converter without a file of one's own: a title, running header and footer, hyphenated prose that continues on page 2, a bullet list, a…
+- [`pdf/pdf-tables`](src/pdf/_pdf-tables.ts) — Joins the parts of a table that runs over a page break.
+- [`pdf/pdf-tags`](src/pdf/_pdf-tags.ts) — What a PDF says about its own structure: the tag tree of a tagged PDF (which text is a heading, a footnote, a cell of which table) and the bookmarks.
+- [`pdf/sfnt`](src/pdf/_sfnt.ts) — TrueType / OpenType font reading and subsetting, enough to measure text the way Word does (plain advance widths, no kerning) and to embed a font in a PDF.
+- [`pdf/tex-encodings`](src/pdf/_tex-encodings.ts) — Built-in encodings of the Computer Modern fonts, for LaTeX PDFs whose Type 1 fonts carry neither a /ToUnicode map nor /Differences.
+- [`pdf/xml`](src/pdf/_xml.ts) — A small XML reader for Office Open XML parts.
 - [`pdf/add-page-numbers-to-pdf`](src/pdf/add-page-numbers-to-pdf.ts) — Client-side PDF page numberer.
 - [`pdf/compress-pdf`](src/pdf/compress-pdf.ts) — Client-side PDF compressor.
 - [`pdf/delete-pages-from-pdf`](src/pdf/delete-pages-from-pdf.ts) — Client-side PDF page remover.
@@ -178,7 +202,7 @@ comment.
 - [`pdf/pdf-to-word`](src/pdf/pdf-to-word.ts) — Client-side PDF → Word (.docx) converter.
 - [`pdf/reorder-pdf-pages`](src/pdf/reorder-pdf-pages.ts) — Client-side PDF page reordering.
 - [`pdf/sign-pdf`](src/pdf/sign-pdf.ts) — Client-side PDF signer.
-- [`pdf/word-to-pdf`](src/pdf/word-to-pdf.ts) — Client-side Word (.docx) → PDF converter.
+- [`pdf/word-to-pdf`](src/pdf/word-to-pdf.ts) — Word (.docx) to PDF, entirely on the device.
 
 ### Files
 
@@ -199,9 +223,30 @@ comment.
 
 ### Text
 
+- [`text/abbreviations`](src/text/_abbreviations.ts) — Shortened words for the sentence splitter (`_text-stats.ts`): whether the dot after one of them can be the end of a sentence.
+- [`text/en-words`](src/text/_en-words.ts) — English additions to the en_US Hunspell dictionary: words it leaves out (the list it is made from dates from 2020 and has few words of computing and of the network), and the…
+- [`text/essay-words`](src/text/_essay-words.ts) — The word count an essay is marked by: what most limits leave out (citations in the text, the reference list, appendices) is found in plain text, and every piece that was left…
+- [`text/exam-words`](src/text/_exam-words.ts) — Word count by the rules of the Russian school exams, ЕГЭ and ОГЭ, which differ from what a word processor counts.
 - [`text/hunspell`](src/text/_hunspell.ts) — Reads Hunspell .aff/.dic dictionaries and checks words against them, with affix stripping instead of expanding every word form.
+- [`text/length-goal`](src/text/_length-goal.ts) — A length goal as people write it: "650" (no more than), "250-650", "250+" (at least), "2000 ±10%".
+- [`text/page-layout`](src/text/_page-layout.ts) — How many printed pages a text takes: the text is broken into lines with the real letter widths of the font, the way a word processor does it, instead of dividing the word count…
+- [`text/ru-words`](src/text/_ru-words.ts) — Russian additions to the ru_RU Hunspell dictionary: words that appeared after it was last updated, and the intended spelling of misspellings the edit search gets wrong.
+- [`text/speech-pace`](src/text/_speech-pace.ts) — Paces the words-to-minutes calculator and the word counter share.
+- [`text/speech-script`](src/text/_speech-script.ts) — A speech script with everything that is not simply words: stage directions, cues with a length of their own, speaker labels, subtitle time codes, headings and figures.
+- [`text/speech-voices`](src/text/_speech-voices.ts) — How long a synthetic voice takes over a text.
+- [`text/spell-slips`](src/text/_spell-slips.ts) — What a spelling slip costs: the likelier the slip, the cheaper.
+- [`text/spoken-english`](src/text/_spoken-english.ts) — English text the way it is said: "$48.6 million" is one word and a half on paper and six out loud.
+- [`text/spoken-russian`](src/text/_spoken-russian.ts) — Russian text the way it is said: «48,6 млн ₽» is three pieces on paper and seven words out loud.
 - [`text/stop-words`](src/text/_stop-words.ts) — English + Russian function words, shared by the keyword-density checker, the word-frequency counter and the word-cloud generator.
+- [`text/syllables`](src/text/_syllables.ts) — Syllables of a word, shared by the word counter and the readability checker.
+- [`text/text-encoding`](src/text/_text-encoding.ts) — Decoding of a plain-text file that says nothing about its encoding.
+- [`text/text-picture`](src/text/_text-picture.ts) — Text as a picture reflected in a mirror, top to bottom or turned 180°, at a physical size: layout in millimetres, SVG markup, the transform matrix and a PNG density patch.
+- [`text/text-rules`](src/text/_text-rules.ts) — Mistakes a dictionary cannot see, found by rules: -тся/-ться, joined, hyphenated and separate spelling, set phrases, the surest commas (Russian), and spacing, doubled words,…
 - [`text/text-stats`](src/text/_text-stats.ts) — Counting rules shared by the word counter and the character counter, so the two tools print the same totals for the same text.
+- [`text/text-volume`](src/text/_text-volume.ts) — Converts the volume of a text between characters, words, pages and sentences with averages measured on a corpus ("1500 characters is about 228 words").
+- [`text/unique-words`](src/text/_unique-words.ts) — The list of different words in a text, with optional merging of word forms, and a measure of lexical diversity that does not depend on the length of the text.
+- [`text/whitespace-extras`](src/text/_whitespace-extras.ts) — The parts of the whitespace remover that are not on/off rules: invisible characters that are not spaces, indentation, a substitute for the spaces, and the guess at what was pasted.
+- [`text/word-frequency`](src/text/_word-frequency.ts) — Word-frequency lists for ranking spelling suggestions: how common a dictionary word is, as a band from 0 (the commonest) up, each band half as frequent as the one before.
 - [`text/ai-text-cleaner`](src/text/ai-text-cleaner.ts) — Cleans text pasted from AI chat tools: rewrites dashes and quotes, removes zero-width characters, odd spaces, Markdown bold markers and emoji, and tidies whitespace.
 - [`text/character-counter`](src/text/character-counter.ts) — Character statistics of a text: with and without spaces, user-perceived characters, letters by script, digits, spaces, lines, and SMS encoding and segments.
 - [`text/fancy-text-generator`](src/text/fancy-text-generator.ts) — Plain text -> Unicode "fancy" text.
@@ -217,7 +262,7 @@ comment.
 - [`text/text-diff`](src/text/text-diff.ts) — Line-by-line diff of two texts by longest common subsequence, with counts of added, removed and unchanged lines.
 - [`text/text-line-sorter`](src/text/text-line-sorter.ts) — Sorts the lines of a text alphabetically, by length or numerically, or reverses them, with options for case, trimming, empty lines and duplicates.
 - [`text/text-repeater`](src/text/text-repeater.ts) — Repeats a text a given number of times with a separator, optional numbering and escape sequences, within a maximum count and output size.
-- [`text/text-reverser`](src/text/text-reverser.ts) — Reverses text letter by letter, by word order or within each word, mirrors it or turns it upside down (Latin and Cyrillic), and checks for palindromes.
+- [`text/text-reverser`](src/text/text-reverser.ts) — Reverses text letter by letter, by word order, by line or within each word, mirrors it or turns it upside down (Latin and Cyrillic), reads such text back, and checks for…
 - [`text/text-to-ascii-art-generator`](src/text/text-to-ascii-art-generator.ts) — Text → ASCII art banners.
 - [`text/whitespace-remover`](src/text/whitespace-remover.ts) — Whitespace cleanup: collapses spaces, trims lines, removes or collapses empty lines, converts tabs, normalises Unicode spaces and fixes spacing around punctuation.
 - [`text/word-counter`](src/text/word-counter.ts) — Word, character, sentence and paragraph counts of a text, with reading and speaking time and progress towards a word target.
@@ -235,7 +280,7 @@ comment.
 - [`dev/cron-expression-generator`](src/dev/cron-expression-generator.ts) — Parse a 5-field cron expression (or a @macro), returning a localized plain-language description and the next upcoming run times in local time.
 - [`dev/css-border-radius-generator`](src/dev/css-border-radius-generator.ts) — Build a CSS border-radius value from four corner radii, collapsing to the shortest shorthand (the same top-left-first rules as margin/padding).
 - [`dev/css-box-shadow-generator`](src/dev/css-box-shadow-generator.ts) — Build a CSS box-shadow value from one or more shadow layers.
-- [`dev/css-flexbox-generator`](src/dev/css-flexbox-generator.ts) — Build a CSS flex container declaration block from a set of flexbox properties.
+- [`dev/css-flexbox-generator`](src/dev/css-flexbox-generator.ts) — CSS flexbox code generation: container and per-item rules, matching HTML, notes about declarations that cannot do anything, starting layouts, and the share-link format.
 - [`dev/css-gradient-generator`](src/dev/css-gradient-generator.ts) — Build a CSS gradient string from a set of color stops and options.
 - [`dev/css-grid-generator`](src/dev/css-grid-generator.ts) — CSS Grid container and item code generation.
 - [`dev/css-minifier`](src/dev/css-minifier.ts) — Minifies CSS: drops comments and redundant whitespace and the last semicolon of each block, copies string literals verbatim, and reports the size saving.
@@ -263,8 +308,13 @@ comment.
 
 ### Math and calculators
 
+- [`math/triangle-angle`](src/math/_triangle-angle.ts) — Angles for the triangle calculator: reading what people type (decimal degrees, degrees and minutes, radians, fractions of π, a cosine or a tangent) and printing degrees back in…
+- [`math/triangle-exact`](src/math/_triangle-exact.ts) — Exact square-root answers for the triangle calculator: 12√5 instead of 26.83.
+- [`math/triangle-geometry`](src/math/_triangle-geometry.ts) — Points and lines of a solved triangle: what the drawing needs.
+- [`math/triangle-number`](src/math/_triangle-number.ts) — Lengths as they are written in a problem: 3.5, 3/4, 1 1/2, √2, 5√3, √3/2, 3 cm.
+- [`math/triangle-steps`](src/math/_triangle-steps.ts) — A written solution for a triangle: given / steps / answer, with the user's own numbers substituted into every formula.
 - [`math/age-calculator`](src/math/age-calculator.ts) — Age from a birth date (YYYY-MM-DD) to a reference date (YYYY-MM-DD, default: today in the host's local time zone).
-- [`math/aspect-ratio-calculator`](src/math/aspect-ratio-calculator.ts) — Aspect ratio arithmetic: reduces a width and height to a ratio, solves a missing dimension, and names the closest standard format.
+- [`math/aspect-ratio-calculator`](src/math/aspect-ratio-calculator.ts) — Aspect ratio arithmetic: reduces a width and height to a ratio, solves a missing dimension, names the closest standard format, reads a format typed as text ("16 на 9",…
 - [`math/bmi-calculator`](src/math/bmi-calculator.ts) — Body mass index from weight and height, its adult weight category, and the healthy weight range for the height.
 - [`math/body-fat-calculator`](src/math/body-fat-calculator.ts) — Body fat percentage by the US Navy tape method, with the Deurenberg BMI-based estimate for comparison and a category for the person's sex.
 - [`math/burn-rate-calculator`](src/math/burn-rate-calculator.ts) — Project cash runway from a balance, monthly revenue and monthly spend.
@@ -295,6 +345,7 @@ comment.
 
 ### Converters
 
+- [`convert/ru-numerals`](src/convert/_ru-numerals.ts) — Russian numerals in all six cases: cardinals with gender and unit agreement, decimals as «целых / десятых», masculine ordinals, and the way back from words to digits.
 - [`convert/base64-to-image`](src/convert/base64-to-image.ts) — Turn a pasted Base64 string or data URI into an image-ready result.
 - [`convert/csv-to-json-converter`](src/convert/csv-to-json-converter.ts) — Converts CSV to JSON: quoted fields, delimiter auto-detection (comma, semicolon, tab, pipe), a header row as object keys, and optional number and boolean typing.
 - [`convert/currency-converter`](src/convert/currency-converter.ts) — Converts an amount between two currencies with a table of exchange rates against any common base currency, and reports invalid amounts and unknown currency codes.
@@ -302,44 +353,84 @@ comment.
 - [`convert/image-to-pdf`](src/convert/image-to-pdf.ts) — Client-side Image → PDF builder.
 - [`convert/json-to-csv-converter`](src/convert/json-to-csv-converter.ts) — Converts a JSON array of objects (or one object) to CSV: a header row from the union of keys, quoting where needed, and nested values written as JSON.
 - [`convert/json-to-yaml-converter`](src/convert/json-to-yaml-converter.ts) — Converts JSON to YAML, and a YAML subset back to JSON (block and flow collections, quoted and block scalars, comments; no anchors, aliases, tags or multiple documents).
-- [`convert/morse-code-translator`](src/convert/morse-code-translator.ts) — Translates text to and from Morse code, with the International (Latin) and Russian alphabets, digits and punctuation, and detects whether an input is Morse.
+- [`convert/morse-code-translator`](src/convert/morse-code-translator.ts) — Translates text to and from Morse code, with the International (Latin), Russian and Ukrainian alphabets, digits, both punctuation systems and service signals; detects whether…
 - [`convert/number-to-words-converter`](src/convert/number-to-words-converter.ts) — Number → words converter for cheques, contracts, and invoices.
-- [`convert/roman-numeral-converter`](src/convert/roman-numeral-converter.ts) — Roman numeral converter — standard additive/subtractive notation, 1 to 3999.
+- [`convert/roman-numeral-converter`](src/convert/roman-numeral-converter.ts) — Roman numeral converter — standard additive/subtractive notation, 1 to 3999, and with the `vinculum` option (a bar over a letter multiplies it by 1000) up to 3,999,999.
 - [`convert/svg-to-png-converter`](src/convert/svg-to-png-converter.ts) — Prepares an SVG for rendering to PNG: checks the markup, reads its size from width, height or viewBox, and computes the output size; the caller draws it on a canvas.
 - [`convert/unit-converter`](src/convert/unit-converter.ts) — Converts a value between units of length, weight, temperature and volume, returning the amount in every unit of the category.
 - [`convert/url-slug-generator`](src/convert/url-slug-generator.ts) — Turns any text into a URL slug: Russian or Ukrainian Cyrillic is transliterated, diacritics are dropped, and every run of other characters becomes one separator.
 
 ### Utilities
 
-- [`utility/barcode-generator`](src/utility/barcode-generator.ts) — Encodes Code 128, EAN-13 and UPC-A barcodes as bar patterns, checking lengths and check digits.
+- [`utility/barcode-ai`](src/utility/_barcode-ai.ts) — GS1 application identifiers, one per line: "AI format TITLE".
+- [`utility/barcode-bulk`](src/utility/_barcode-bulk.ts) — Many barcodes at once: lists, sequences, random numbers, label sheets and a vector PDF.
+- [`utility/barcode-csv`](src/utility/_barcode-csv.ts) — Tables of values for many barcodes: quoted CSV cells, column names, files made by this tool.
+- [`utility/barcode-decode`](src/utility/_barcode-decode.ts) — Reads linear barcodes back from pixels: one scan line at a time, both directions, then rows and columns of a whole picture.
+- [`utility/barcode-draw`](src/utility/_barcode-draw.ts) — Draws an encoded barcode: bars and text on a grid of whole dots (screen pixels or printer dots), as SVG, with the print sizes GS1 asks for and an estimate of how a red-light…
+- [`utility/barcode-gs1`](src/utility/_barcode-gs1.ts) — GS1 numbers: check digits, the GTIN family (EAN, UPC, ISBN), prefixes, random-weight labels and GS1-128 element strings.
+- [`utility/barcode-tables`](src/utility/_barcode-tables.ts) — Bar patterns of the symbologies, as data.
+- [`utility/pomodoro-core`](src/utility/_pomodoro-core.ts) — Pomodoro timer state machine: phase lengths, the move from work to a short or long break after a set number of sessions, and a run that is settled from the system clock, so a…
+- [`utility/pomodoro-log`](src/utility/_pomodoro-log.ts) — What the Pomodoro timer keeps between visits: settings, the task list and a log with one record per day.
+- [`utility/pomodoro-plan`](src/utility/_pomodoro-plan.ts) — Pomodoro timetables: which session and which break falls at what time, for a number of sessions or up to a deadline, plus the calendar file of such a timetable.
+- [`utility/screen-data`](src/utility/_screen-data.ts) — Reference data of the screen-resolution tool: named resolutions, panel sizes a rounded reading may belong to, and Apple screens by their size in points.
+- [`utility/typing-norms`](src/utility/_typing-norms.ts) — Typing speed norms computed from the open data of Dhakal, Feit, Kristensson and Oulasvirta, "Observations on Typing from 136 Million Keystrokes" (CHI 2018,…
+- [`utility/typing-texts`](src/utility/_typing-texts.ts) — Passages for the connected-text mode of the typing test.
+- [`utility/ua-bots`](src/utility/_ua-bots.ts) — Crawlers and fetchers the tool can name, with what their owners publish about them.
+- [`utility/ua-checks`](src/utility/_ua-checks.ts) — Compares the string with everything else the browser says about itself.
+- [`utility/ua-explain`](src/utility/_ua-explain.ts) — Every part of a user agent, in order, with its meaning.
+- [`utility/ua-list`](src/utility/_ua-list.ts) — Parses every line, folds equal strings together, most frequent first.
+- [`utility/ua-parse`](src/utility/_ua-parse.ts) — Parses a User-Agent string into browser, engine, operating system and device type, and refines it with User-Agent Client Hints where the string is frozen.
+- [`utility/ua-strings`](src/utility/_ua-strings.ts) — The strings current browsers send, built from each vendor's documented format and the stable version of the day.
+- [`utility/wheel-list`](src/utility/_wheel-list.ts) — The text side of the wheel: one entry per line, an optional chance at the end of the line, and the edits a spin makes to that text (drop a line, use up one prize, bring lines…
+- [`utility/wheel-odds`](src/utility/_wheel-odds.ts) — Odds behind the wheel: weighted draws, knockout rounds and the numbers quoted around them.
+- [`utility/wheel-templates`](src/utility/_wheel-templates.ts) — Ready-made wheels, EN and RU.
+- [`utility/word-cloud-color`](src/utility/_word-cloud-color.ts) — Colours of a word cloud: the palettes, and the correction that keeps every word readable on the chosen background.
+- [`utility/word-cloud-count`](src/utility/_word-cloud-count.ts) — What goes into a word cloud and how often: the words of a text, its repeated phrases, whole lines (survey answers), or a ready list of words with numbers. *Uses Intl.Segmenter.*
+- [`utility/word-cloud-forms`](src/utility/_word-cloud-forms.ts) — Joining the forms of one word: English plurals by rule, any form with a dictionary.
+- [`utility/word-cloud-layout`](src/utility/_word-cloud-layout.ts) — Placing the words: biggest first, on a spiral from the centre of the frame or of a shape, without overlaps.
+- [`utility/word-cloud-list`](src/utility/_word-cloud-list.ts) — Reading a list of words with numbers, as it comes out of a spreadsheet or is typed by hand: `coffee, 12`, `coffee<TAB>12`, `coffee: 12`, `coffee (12)`, `12 x coffee` (also with…
+- [`utility/word-cloud-outline`](src/utility/_word-cloud-outline.ts) — Letters as outlines: the edge of drawn text (marching squares on its opacity), so that an SVG looks the same on a computer without the font.
+- [`utility/word-cloud-shapes`](src/utility/_word-cloud-shapes.ts) — Shapes a word cloud can fill: outlines as polygons in a unit box, and a mask that tells in constant time whether a rectangle lies inside the shape (a summed-area table).
+- [`utility/word-cloud-stop-words`](src/utility/_word-cloud-stop-words.ts) — Function words the word cloud leaves out, by language, and a guess at the language of a text.
+- [`utility/barcode-generator`](src/utility/barcode-generator.ts) — Encodes 14 barcode formats as bar patterns (Code 128, GS1-128, EAN, UPC, ISBN, ITF, Code 39, Code 93, Codabar, MSI, Pharmacode), checking lengths, characters and check digits.
 - [`utility/chess-clock`](src/utility/chess-clock.ts) — Chess clock engine — a pure, deterministic state machine.
 - [`utility/click-speed-test`](src/utility/click-speed-test.ts) — Click speed test scoring: clicks per second over a run and the speed tier it falls into.
 - [`utility/coin-flip`](src/utility/coin-flip.ts) — Fair coin flips and statistics (percentages, current streak) over a flip history.
 - [`utility/dice-roller`](src/utility/dice-roller.ts) — Fair dice rolls (d4 to d20 or any number of sides) and statistics over a roll history.
 - [`utility/emoji-picker`](src/utility/emoji-picker.ts) — Searchable emoji catalogue with English and Russian names and keywords, grouped like the Unicode emoji list, with skin-tone variants.
 - [`utility/password-strength-checker`](src/utility/password-strength-checker.ts) — Estimates password strength: character pool and entropy, penalties for common passwords, sequences and repeats, a 0-4 score, crack time and hints.
-- [`utility/pomodoro-timer`](src/utility/pomodoro-timer.ts) — Pomodoro timer state machine: phase lengths and the move from work to a short or long break after a set number of sessions.
+- [`utility/pomodoro-timer`](src/utility/pomodoro-timer.ts) — Pomodoro timer engine: the state machine of a run (`_pomodoro-core.ts`), timetables and calendar files (`_pomodoro-plan.ts`), settings, tasks and the daily log…
 - [`utility/qr-code-generator`](src/utility/qr-code-generator.ts) — QR code encoder (ISO/IEC 18004): chooses the version, adds Reed-Solomon error correction, places and masks the modules, and returns the module matrix.
-- [`utility/random-name-picker`](src/utility/random-name-picker.ts) — Fair random draw of one or more winners from a list of names (no repeats).
+- [`utility/random-name-picker`](src/utility/random-name-picker.ts) — Fair random draws from a list of names: winners (no repeats), giveaway clean-up (one entry per person) and a Secret Santa draw with private per-person links.
 - [`utility/random-number-generator`](src/utility/random-number-generator.ts) — Random integers in an inclusive range, optionally unique and sorted, drawn without modulo bias over ranges up to 2^53 wide.
 - [`utility/random-password-generator`](src/utility/random-password-generator.ts) — Random passwords from selected character classes, drawn without modulo bias, with at least one character of every selected class, and an exact entropy estimate.
 - [`utility/speech-to-text`](src/utility/speech-to-text.ts) — Transcript assembly and formatting for the Speech to Text tool.
 - [`utility/spin-the-wheel`](src/utility/spin-the-wheel.ts) — Geometry, fair winner selection and share-link encoding for a spinning prize wheel.
-- [`utility/stopwatch-timer`](src/utility/stopwatch-timer.ts) — Stopwatch and timer arithmetic: time formatting, lap splits and statistics, and countdown alarm timing.
+- [`utility/stopwatch-timer`](src/utility/stopwatch-timer.ts) — Stopwatch and timer arithmetic: time formatting, lap splits, pace and export, the repeating signal, saved state, links to a countdown, hand-timing rules, and countdown alarm…
 - [`utility/text-to-speech`](src/utility/text-to-speech.ts) — Text-to-speech helpers: splits text into chunks the Web Speech API can speak, estimates the spoken duration, and sorts and picks voices.
 - [`utility/timezone-converter`](src/utility/timezone-converter.ts) — Converts a time between time zones with Intl, daylight saving time included, and formats one instant across many zones.
 - [`utility/typing-speed-test`](src/utility/typing-speed-test.ts) — Typing speed test logic: random English or Russian word lists, per-character comparison of typed words, and net and raw words per minute with accuracy.
 - [`utility/what-is-my-screen-resolution`](src/utility/what-is-my-screen-resolution.ts) — Describes a screen from its size and device pixel ratio: physical resolution, aspect ratio, marketing name and estimated browser zoom.
-- [`utility/what-is-my-user-agent`](src/utility/what-is-my-user-agent.ts) — Parses a User-Agent string into browser, engine, operating system and device type, and refines it with User-Agent Client Hints where the string is frozen.
-- [`utility/word-cloud-generator`](src/utility/word-cloud-generator.ts) — Word cloud from a text: word weights without stop words, and a layout that places the words on an Archimedean spiral, biggest first, without overlaps.
+- [`utility/what-is-my-user-agent`](src/utility/what-is-my-user-agent.ts) — User-agent tool: parsing, Client Hints, explanation, crawlers, lists and reference strings.
+- [`utility/word-cloud-generator`](src/utility/word-cloud-generator.ts) — Word cloud from a text: what to count (words, phrases, whole answers, a ready list), and a layout that places the words on a spiral, biggest first, without overlaps.
 
 ### SEO
 
+- [`seo/robots-match`](src/seo/_robots-match.ts) — Answers "may this crawler fetch this URL?" from the text of a robots.txt file, the way Google, Bing and Yandex document it (RFC 9309): the most specific User-agent group wins,…
+- [`seo/sitemap-crawler`](src/seo/_sitemap-crawler.ts) — The crawler the page offers for download: one Node.js file with no dependencies that walks a live site and writes sitemap.xml next to itself.
+- [`seo/sitemap-import`](src/seo/_sitemap-import.ts) — Turns whatever the site owner already has into list lines for the generator: an existing sitemap, a crawler's CSV export, the HTML of a page with links, or the files of a…
+- [`seo/sitemap-xml`](src/seo/_sitemap-xml.ts) — Reads a sitemap file the way a strict parser would and reports every problem with its line number, but keeps going after an error so that the addresses can still be recovered.
+- [`seo/utm-bulk`](src/seo/_utm-bulk.ts) — Tags many links at once from a pasted list or spreadsheet, and compares the values across the list: spellings that an analytics report would show as separate rows.
+- [`seo/utm-channels`](src/seo/_utm-channels.ts) — Predicts the GA4 default channel group of a campaign link.
+- [`seo/utm-core`](src/seo/_utm-core.ts) — UTM parameters of a campaign URL: the nine names GA4 reads, encoding that leaves ad-platform placeholders intact, and the URL assembly itself.
+- [`seo/utm-lint`](src/seo/_utm-lint.ts) — Finds mistakes in UTM values (before a link is published) and in a finished tagged link, and repairs what can be repaired without guessing the author's intent.
+- [`seo/utm-platforms`](src/seo/_utm-platforms.ts) — Ready-made UTM sets: one per ad platform with that platform's own click-time placeholders, and one per place where a link is published by hand.
+- [`seo/utm-sources`](src/seo/_utm-sources.ts) — Google's list of sources and source categories, copied entry by entry: the sites GA4 counts as search, social, video and shopping when it picks a default channel group.
 - [`seo/keyword-density-checker`](src/seo/keyword-density-checker.ts) — Keyword density of a text: the most frequent one-, two- and three-word phrases with their share of the text, and how often given target keywords occur.
 - [`seo/meta-tag-generator`](src/seo/meta-tag-generator.ts) — Builds the HTML meta tags of a page (title, description, Open Graph and Twitter Card) and checks the title and description lengths.
 - [`seo/robots-txt-generator`](src/seo/robots-txt-generator.ts) — Builds a robots.txt file from allow and disallow rules, a crawl delay, sitemap URLs and bots to block (AI crawlers among them), and reports problems with the rules.
 - [`seo/serp-snippet-preview`](src/seo/serp-snippet-preview.ts) — SERP snippet preview.
-- [`seo/utm-campaign-url-builder`](src/seo/utm-campaign-url-builder.ts) — Adds UTM campaign parameters to a URL and predicts the GA4 default channel group that the source and medium will be reported under.
+- [`seo/utm-campaign-url-builder`](src/seo/utm-campaign-url-builder.ts) — Adds UTM campaign parameters to a URL without breaking ad-platform placeholders, predicts the GA4 default channel group of the result, checks finished links and tags lists of…
 - [`seo/xml-sitemap-generator`](src/seo/xml-sitemap-generator.ts) — Builds an XML sitemap (sitemaps.org protocol) from a list of URLs with optional lastmod, changefreq and priority, escaping and checking every URL.
 
 ### Audio and video
@@ -352,9 +443,12 @@ comment.
 
 ### Device tests
 
+- [`system/key-codes`](src/system/_key-codes.ts) — Key codes of a PC keyboard: the DOM `code`, the US-layout `key`, the legacy `keyCode`, the USB HID usage and the PS/2 Set 1 scan code ("Scan 1 Make") of every key on a…
+- [`system/keyboard-session`](src/system/_keyboard-session.ts) — State of one keyboard test: presses, hold times, double presses (chatter), keys down at once, auto-repeat, key combinations, and the verdict / CSV made from them.
+- [`system/mic-check`](src/system/_mic-check.ts) — The 10-second microphone check: a quiet part, then a spoken part.
 - [`system/dead-pixel-test`](src/system/dead-pixel-test.ts) — Dead Pixel Test — the logic behind a full-screen colour cycler.
 - [`system/gamepad-tester`](src/system/gamepad-tester.ts) — Gamepad test logic: the W3C Standard Gamepad layout, stick dead zones and drift, controller style detection and test progress.
-- [`system/keyboard-tester`](src/system/keyboard-tester.ts) — Keyboard test logic: a full-size layout keyed by KeyboardEvent.code, key names, key-event descriptions, test progress, key chatter detection and AltGr handling.
+- [`system/keyboard-tester`](src/system/keyboard-tester.ts) — Keyboard test logic: layouts from full size to 60 % keyed by KeyboardEvent.code, key names, key-event descriptions, test progress and AltGr handling.
 - [`system/microphone-test`](src/system/microphone-test.ts) — Audio level of microphone samples (RMS, peak, dBFS, clipping, activity) and a summary of a microphone test session.
 - [`system/webcam-test`](src/system/webcam-test.ts) — Describes a camera stream from its settings: resolution name, aspect ratio, megapixels, and the frame rate measured from frame timestamps.
 
@@ -385,8 +479,9 @@ API or a third-party library to the page. They stay in the site:
   dictionary is included (the tests use the `dictionary-en` and `dictionary-ru` packages).
 - `pdf/pdf-to-jpg` parses PDF pages into a display list that your code draws on a canvas
   and encodes as JPEG; it draws text with standard fonts rather than the embedded font
-  programs, and skips JPEG 2000, JBIG2 and CCITT images. Encrypted PDFs are rejected with
-  an error.
+  programs, and skips JPEG 2000, JBIG2 and CCITT images. Encrypted PDFs open with their
+  password (`openPdf(data, inflate, { password })`); without it they are rejected with an
+  error.
 - `dev/regex-tester` runs the pattern it is given. A user-supplied pattern can backtrack
   catastrophically, so run it in a Web Worker (or worker thread) that you terminate after
   a timeout.

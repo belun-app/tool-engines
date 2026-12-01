@@ -76,6 +76,7 @@ describe("pageViewport", () => {
     rotate,
     ops: [],
     blank: true,
+    lostParts: 0,
   });
 
   it("flips y so the page's top-left lands on the canvas origin", () => {

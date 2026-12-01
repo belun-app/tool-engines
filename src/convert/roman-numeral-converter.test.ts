@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   MAX_ROMAN,
+  MAX_VINCULUM,
   arabicToRoman,
+  barRoman,
   convertRomanDate,
+  convertRomanList,
   normalizeRomanInput,
   romanToArabic,
+  romanToTyped,
 } from "./roman-numeral-converter.js";
 
 // Reference values from the standard subtractive notation.
@@ -242,5 +246,166 @@ describe("non-string input", () => {
     expect(normalizeRomanInput(undefined as unknown as string)).toBe("");
     expect(convertRomanDate(undefined as unknown as string)).toMatchObject({ ok: false });
     expect(arabicToRoman(null as unknown as number).code).toBe("not-integer");
+  });
+});
+
+const V = { vinculum: true } as const;
+
+describe("vinculum (bar = ×1000), opt-in", () => {
+  it("is off by default: 3999 is still the ceiling and bars are not letters", () => {
+    expect(arabicToRoman(4000).code).toBe("above-max");
+    expect(romanToArabic("_V").code).toBe("bad-letters");
+    expect(romanToArabic("V̅").code).toBe("bad-letters");
+    expect(arabicToRoman("1,000").code).toBe("not-integer");
+  });
+
+  it.each([
+    [4000, "I̅V̅"],
+    [5000, "V̅"],
+    [6000, "V̅I̅"],
+    [10_000, "X̅"],
+    [13_247, "X̅I̅I̅I̅CCXLVII"],
+    [100_000, "C̅"],
+    [1_000_000, "M̅"],
+    [3_999_999, "M̅M̅M̅C̅M̅X̅C̅I̅X̅CMXCIX"],
+  ])("%i -> %s", (n, roman) => {
+    const r = arabicToRoman(n, V);
+    expect(r.ok).toBe(true);
+    expect(r.roman).toBe(roman);
+    expect(romanToArabic(roman, V).arabic).toBe(n);
+  });
+
+  it("keeps plain M's below 4000", () => {
+    expect(arabicToRoman(3999, V).roman).toBe("MMMCMXCIX");
+    expect(arabicToRoman(2026, V).roman).toBe("MMXXVI");
+  });
+
+  it("stops at 3,999,999", () => {
+    const r = arabicToRoman(4_000_000, V);
+    expect(r.code).toBe("above-max");
+    expect(r.error).toContain("3,999,999");
+  });
+
+  it("accepts comma and space grouping", () => {
+    expect(arabicToRoman("1,000,000", V).roman).toBe("M̅");
+    expect(arabicToRoman("12 500", V).arabic).toBe(12_500);
+    expect(arabicToRoman("1,00", V).code).toBe("not-integer");
+  });
+
+  it("splits the breakdown into barred thousands and plain units", () => {
+    expect(arabicToRoman(13_247, V).breakdown).toEqual([
+      { roman: "X̅", arabic: 10_000 },
+      { roman: "I̅I̅I̅", arabic: 3000 },
+      { roman: "CC", arabic: 200 },
+      { roman: "XL", arabic: 40 },
+      { roman: "VII", arabic: 7 },
+    ]);
+  });
+
+  it("round-trips every thousand step and a sample across the range", () => {
+    for (let n = 1; n <= MAX_VINCULUM; n += n < 10_000 ? 1 : 997) {
+      const r = arabicToRoman(n, V);
+      expect(romanToArabic(r.roman, V).arabic, String(n)).toBe(n);
+      expect(romanToArabic(romanToTyped(r.roman), V).arabic, romanToTyped(r.roman)).toBe(n);
+    }
+  });
+
+  it("reads the bar typed as an underscore, an overline, a macron or Ī", () => {
+    expect(romanToArabic("_v", V).arabic).toBe(5000);
+    expect(romanToArabic("_I_V", V).roman).toBe("I̅V̅");
+    expect(romanToArabic("_X_I_Iccxlvii", V).arabic).toBe(12_247);
+    expect(romanToArabic("V̄", V).arabic).toBe(5000);
+    expect(romanToArabic("Ī̄V̄".normalize("NFD"), V).arabic).toBe(4000);
+    expect(romanToArabic("ĪV̅", V).arabic).toBe(4000);
+    expect(romanToArabic("V‾", V).arabic).toBe(5000);
+  });
+
+  it("also reads plain M's for the thousands digit after a bar ending in V or X", () => {
+    expect(romanToArabic("V̅MM", V).arabic).toBe(7000);
+    expect(romanToArabic("_VCM", V).arabic).toBe(5900);
+    expect(romanToArabic("_XMMMCC", V).arabic).toBe(13_200);
+    expect(romanToArabic("_XMMMCC", V).breakdown[1]).toEqual({
+      roman: "I̅I̅I̅",
+      arabic: 3000,
+    });
+  });
+
+  it.each([
+    ["_I", 1000, "M"],
+    ["_I_I", 2000, "MM"],
+    ["MMMM", 4000, "I̅V̅"],
+    ["_I_VM", 5000, "V̅"],
+    ["C_V", 4900, "I̅V̅CM"],
+    ["_V_V", 10_000, "X̅"],
+    ["_XMMMM", 14_000, "X̅I̅V̅"],
+  ])("rejects %s and suggests the canonical form", (input, value, roman) => {
+    const r = romanToArabic(input, V);
+    expect(r.ok, input).toBe(false);
+    expect(r.code).toBe("bad-form");
+    expect(r.suggestion).toEqual({ roman, arabic: value });
+  });
+
+  it("rejects a stray bar or a barred non-letter", () => {
+    expect(romanToArabic("_", V).code).toBe("bad-letters");
+    expect(romanToArabic("V_", V).code).toBe("bad-letters");
+    expect(romanToArabic("__V", V).code).toBe("bad-letters");
+    expect(romanToArabic("̅V", V).code).toBe("bad-letters");
+    expect(romanToArabic("_A", V).code).toBe("bad-letters");
+    expect(romanToArabic("_M_M_M_M", V).suggestion).toBeUndefined();
+  });
+
+  it("leaves plain numerals exactly as before", () => {
+    expect(romanToArabic("MCMXCIX", V).arabic).toBe(1999);
+    expect(romanToArabic("IIII", V).suggestion).toEqual({ roman: "IV", arabic: 4 });
+  });
+
+  it("barRoman and romanToTyped convert between the two spellings", () => {
+    expect(barRoman("XII")).toBe("X̅I̅I̅");
+    expect(romanToTyped("X̅I̅I̅CC")).toBe("_X_I_ICC");
+  });
+});
+
+describe("convertRomanList", () => {
+  it("converts a mixed list in both directions", () => {
+    const { rows, truncated } = convertRomanList("5 20 2025\nxxiv, iv, xi");
+    expect(truncated).toBe(false);
+    expect(rows.map((r) => r.input)).toEqual(["5", "20", "2025", "xxiv", "iv", "xi"]);
+    expect(rows.map((r) => r.direction)).toEqual([
+      "toRoman",
+      "toRoman",
+      "toRoman",
+      "toArabic",
+      "toArabic",
+      "toArabic",
+    ]);
+    expect(rows.map((r) => r.result.roman)).toEqual(["V", "XX", "MMXXV", "XXIV", "IV", "XI"]);
+    expect(rows.map((r) => r.result.arabic)).toEqual([5, 20, 2025, 24, 4, 11]);
+  });
+
+  it("reads the puzzle phrasing, keeping bad items as errors", () => {
+    const { rows } = convertRomanList("decode the roman numerals: (xxiv, iv, xi).");
+    const ok = rows.filter((r) => r.result.ok).map((r) => r.result.arabic);
+    expect(ok).toEqual([24, 4, 11]);
+    expect(rows.find((r) => r.input === "decode")?.result.code).toBe("bad-letters");
+  });
+
+  it("passes the vinculum option through", () => {
+    const { rows } = convertRomanList("5000 _X", V);
+    expect(rows[0].result.roman).toBe("V̅");
+    expect(rows[1].result.arabic).toBe(10_000);
+    expect(convertRomanList("5000").rows[0].result.code).toBe("above-max");
+  });
+
+  it("stops at the limit and says so", () => {
+    const text = Array.from({ length: 12 }, (_, i) => i + 1).join(" ");
+    const r = convertRomanList(text, { limit: 10 });
+    expect(r.rows).toHaveLength(10);
+    expect(r.truncated).toBe(true);
+    expect(convertRomanList(text, { limit: Number.NaN }).rows).toHaveLength(12);
+  });
+
+  it("returns nothing for blank or non-string input", () => {
+    expect(convertRomanList("  \n ,, ").rows).toEqual([]);
+    expect(convertRomanList(undefined as unknown as string).rows).toEqual([]);
   });
 });

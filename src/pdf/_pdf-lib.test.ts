@@ -8,12 +8,14 @@ import {
   dictOf,
   formatFileSize,
   intOf,
+  md5,
   nameOf,
   normalizeAngle,
   pageBox,
   pageRotation,
   parseDocument,
   parsePageRanges,
+  rc4,
   sanitizeWinAnsi,
   serialize,
   standardCharWidth,
@@ -303,7 +305,7 @@ describe("decodeStream", () => {
     ).toBe("hello");
   });
 
-  it("returns null for unsupported or chained filters and inflate failures", async () => {
+  it("returns null for image filters, empty chains and inflate failures", async () => {
     expect(
       await decodeStream(mk([["Filter", name("DCTDecode")]], latin1("x")), inflate),
     ).toBeNull();
@@ -361,9 +363,12 @@ describe("decodeStream", () => {
     ]) {
       expect(await withParms(bad)).toBeNull();
     }
-    // A row longer than the data (here ~2^40 bytes) decodes to nothing, without allocating it.
-    expect(await withParms({ Columns: 2 ** 40 })).toEqual(new Uint8Array(0));
+    expect(await withParms({ Columns: 2 ** 40 })).toBeNull();
     expect([...((await withParms({ Columns: 3 })) ?? [])]).toEqual([1, 2, 3]);
+    // A row longer than the data is a row cut short: its bytes count, none are allocated for it.
+    expect([...((await withParms({ Columns: 2 ** 30 })) ?? [])]).toEqual([1, 2, 3]);
+    // Columns 2: a full row [1, 2] and the tag byte of a second one with nothing after it.
+    expect([...((await withParms({ Columns: 2 })) ?? [])]).toEqual([1, 2]);
   });
 });
 
@@ -779,5 +784,49 @@ describe("formatFileSize", () => {
     expect(formatFileSize(1536)).toBe("1.5 KB");
     expect(formatFileSize(1024 * 1024)).toBe("1.0 MB");
     expect(formatFileSize(5.25 * 1024 * 1024)).toBe("5.3 MB");
+  });
+});
+
+describe("security handler primitives", () => {
+  const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
+  const ascii = (str: string) => Uint8Array.from(Buffer.from(str, "latin1"));
+
+  it("md5 matches the RFC 1321 test suite", () => {
+    expect(hex(md5(ascii("")))).toBe("d41d8cd98f00b204e9800998ecf8427e");
+    expect(hex(md5(ascii("abc")))).toBe("900150983cd24fb0d6963f7d28e17f72");
+    expect(hex(md5(ascii("message digest")))).toBe("f96b697d7cb7938d525a2f31aaf161d0");
+    expect(
+      hex(
+        md5(
+          ascii("12345678901234567890123456789012345678901234567890123456789012345678901234567890"),
+        ),
+      ),
+    ).toBe("57edf4a22be3c955ac49da2e2107b67a");
+  });
+
+  it("rc4 matches the classic test vectors and is its own inverse", () => {
+    expect(hex(rc4(ascii("Key"), ascii("Plaintext")))).toBe("bbf316e8d940af0ad3");
+    expect(hex(rc4(ascii("Wiki"), ascii("pedia")))).toBe("1021bf0420");
+    const data = ascii("round trip");
+    expect(rc4(ascii("k"), rc4(ascii("k"), data))).toEqual(data);
+  });
+
+  it("parseDocument refuses an encrypted file unless decryption is requested", async () => {
+    const pdf = latin1(
+      [
+        "%PDF-1.4",
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+        "2 0 obj << /Type /Pages /Kids [] /Count 0 >> endobj",
+        "trailer << /Root 1 0 R /Encrypt << /Filter /Standard /V 1 /R 2 >> >>",
+        "%%EOF",
+      ].join("\n"),
+    );
+    const refused = await parseDocument(pdf, async (d) => d);
+    expect(refused.doc).toBeNull();
+    expect(refused.error).toMatch(/not supported/);
+    // Asked to decrypt, the broken /Encrypt (no /O or /U) fails the password check instead.
+    const tried = await parseDocument(pdf, async (d) => d, {});
+    expect(tried.doc).toBeNull();
+    expect(tried.error).toMatch(/password/);
   });
 });

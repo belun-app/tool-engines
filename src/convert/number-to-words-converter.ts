@@ -3,13 +3,57 @@
  *
  * English (US reading by default, British "and" on request; international or Indian
  * lakh/crore grouping) and Russian (the amount-in-words line of Russian invoices and
- * contracts, with gender and plural agreement) share one result shape. All arithmetic runs on the digit string rather than through
- * Number(), so a 21-digit input keeps every digit intact. `wordsToNumber` goes the other
- * way, so a written amount can be checked against its figure.
+ * contracts, with gender, plural agreement and all six cases) share one result shape. All
+ * arithmetic runs on the digit string rather than through Number(), so a 21-digit input keeps
+ * every digit intact. `wordsToNumber` and `ruWordsToNumber` go the other way, so a written
+ * amount can be checked against its figure.
  */
 
+import {
+  type Gender,
+  RU_CASES,
+  type RuCase,
+  type RuUnit,
+  type RuWordsResult,
+  parseRuWords,
+  ruDecimal,
+  ruInteger,
+  ruOrdinal,
+  ruThree,
+  ruUnitForm,
+} from "./_ru-numerals.js";
+
+export { RU_CASES };
+export type { RuCase, RuWordsResult };
+
 export type WordsLang = "en" | "ru";
-export type CurrencyCode = "none" | "usd" | "eur" | "gbp" | "inr" | "aed" | "zar" | "rub" | "uah";
+export type CurrencyCode =
+  | "none"
+  | "usd"
+  | "eur"
+  | "gbp"
+  | "inr"
+  | "pkr"
+  | "bdt"
+  | "aed"
+  | "sar"
+  | "qar"
+  | "kwd"
+  | "bhd"
+  | "omr"
+  | "zar"
+  | "ngn"
+  | "kes"
+  | "php"
+  | "jpy"
+  | "chf"
+  | "rub"
+  | "uah"
+  | "byn"
+  | "kzt"
+  | "kgs"
+  | "uzs"
+  | "cny";
 export type TextCaseStyle = "lower" | "sentence" | "title" | "upper";
 /** "international": thousand, million, billion. "indian": thousand, lakh, crore (EN only). */
 export type NumberSystem = "international" | "indian";
@@ -23,7 +67,19 @@ export interface NumberToWordsOptions {
   andStyle?: AndStyle;
   /** Close the cheque and currency lines with "only", as Indian and Gulf cheques do (EN only). */
   only?: boolean;
+  /**
+   * Where the cheque line names the currency (EN only): "before" the fraction ("… dollars and
+   * 56/100", the default), "after" it ("… and 56/100 dollars"), or "omit" it, for US cheques
+   * that print DOLLARS at the end of the line.
+   */
+  chequeUnit?: ChequeUnit;
+  /** Grammatical case of the whole phrase, "nom" by default (RU only). */
+  ruCase?: RuCase;
+  /** Leave «00 копеек» out of the cheque and contract lines of a whole amount (RU only). */
+  omitZeroMinor?: boolean;
 }
+
+export type ChequeUnit = "before" | "after" | "omit";
 
 export interface NumberToWordsResult {
   ok: boolean;
@@ -35,6 +91,11 @@ export interface NumberToWordsResult {
   normalized: string;
   /** Same value with separators: "1,234.56" (en), "12,34,567" (indian), "1 234,56" (ru). */
   grouped: string;
+  /**
+   * The other reading of a figure like "1.000", where the only separator was taken for the
+   * decimal mark: "1,000". "" when the input has one reading only.
+   */
+  asThousands: string;
   /** The rounded money amount with separators and two decimals: "7 800,50" (ru). */
   groupedMoney: string;
   /** The amount the cheque and currency lines spell out, rounded to cents: "-1234.56". */
@@ -45,28 +106,45 @@ export interface NumberToWordsResult {
   cheque: string;
   /** Full words including the minor unit; "" when no currency is selected. */
   currencyWords: string;
-  /** Ordinal form of a whole number (English only; "" otherwise). */
+  /** Ordinal form of a whole non-negative number; masculine nominative in Russian. */
   ordinal: string;
+  /** «1 234 (одна тысяча …) рубля 56 копеек» in parts (RU with a currency; null otherwise). */
+  contract: ContractParts | null;
+  /** Field 7 of a paper payment order: "1234-56", "45000=" (RU rubles only; "" otherwise). */
+  bankFigure: string;
   negative: boolean;
+}
+
+export interface ContractParts {
+  /** "1 234" */
+  figure: string;
+  /** "одна тысяча двести тридцать четыре" */
+  words: string;
+  /** "рубля 56 копеек" */
+  unit: string;
 }
 
 /** Longest integer part the scale names cover (up to 999 quintillion). */
 export const MAX_INTEGER_DIGITS = 21;
 
-type Gender = "m" | "f";
-
-interface RuUnit {
-  forms: readonly [string, string, string];
-  gender: Gender;
-}
-
 interface CurrencyDef {
+  /** Decimal places of the minor unit (ISO 4217): 2 for cents, 3 for fils, 0 for yen. */
+  digits: MinorDigits;
   en: { major: readonly [string, string]; minor: readonly [string, string] };
   ru: { major: RuUnit; minor: RuUnit };
 }
 
+type MinorDigits = 0 | 2 | 3;
+
+/** Indeclinable Russian nouns: евро, песо, кобо. */
+const ruSame = (word: string, gender: Gender): RuUnit => ({
+  forms: [word, word, word],
+  gender,
+});
+
 const CURRENCIES: Record<Exclude<CurrencyCode, "none">, CurrencyDef> = {
   usd: {
+    digits: 2,
     en: { major: ["dollar", "dollars"], minor: ["cent", "cents"] },
     ru: {
       major: { forms: ["доллар", "доллара", "долларов"], gender: "m" },
@@ -74,6 +152,7 @@ const CURRENCIES: Record<Exclude<CurrencyCode, "none">, CurrencyDef> = {
     },
   },
   eur: {
+    digits: 2,
     en: { major: ["euro", "euros"], minor: ["cent", "cents"] },
     ru: {
       major: { forms: ["евро", "евро", "евро"], gender: "m" },
@@ -81,6 +160,7 @@ const CURRENCIES: Record<Exclude<CurrencyCode, "none">, CurrencyDef> = {
     },
   },
   gbp: {
+    digits: 2,
     en: { major: ["pound", "pounds"], minor: ["penny", "pence"] },
     ru: {
       major: { forms: ["фунт", "фунта", "фунтов"], gender: "m" },
@@ -88,6 +168,7 @@ const CURRENCIES: Record<Exclude<CurrencyCode, "none">, CurrencyDef> = {
     },
   },
   inr: {
+    digits: 2,
     en: { major: ["rupee", "rupees"], minor: ["paisa", "paise"] },
     ru: {
       major: { forms: ["рупия", "рупии", "рупий"], gender: "f" },
@@ -95,13 +176,100 @@ const CURRENCIES: Record<Exclude<CurrencyCode, "none">, CurrencyDef> = {
     },
   },
   aed: {
+    digits: 2,
     en: { major: ["dirham", "dirhams"], minor: ["fils", "fils"] },
     ru: {
       major: { forms: ["дирхам", "дирхама", "дирхамов"], gender: "m" },
       minor: { forms: ["филс", "филса", "филсов"], gender: "m" },
     },
   },
+  pkr: {
+    digits: 2,
+    en: { major: ["rupee", "rupees"], minor: ["paisa", "paisa"] },
+    ru: {
+      major: { forms: ["рупия", "рупии", "рупий"], gender: "f" },
+      minor: { forms: ["пайса", "пайсы", "пайс"], gender: "f" },
+    },
+  },
+  bdt: {
+    digits: 2,
+    en: { major: ["taka", "taka"], minor: ["poisha", "poisha"] },
+    ru: { major: ruSame("така", "f"), minor: { forms: ["пойша", "пойши", "пойш"], gender: "f" } },
+  },
+  sar: {
+    digits: 2,
+    en: { major: ["riyal", "riyals"], minor: ["halala", "halalas"] },
+    ru: {
+      major: { forms: ["риял", "рияла", "риялов"], gender: "m" },
+      minor: { forms: ["халала", "халалы", "халал"], gender: "f" },
+    },
+  },
+  qar: {
+    digits: 2,
+    en: { major: ["riyal", "riyals"], minor: ["dirham", "dirhams"] },
+    ru: {
+      major: { forms: ["риал", "риала", "риалов"], gender: "m" },
+      minor: { forms: ["дирхам", "дирхама", "дирхамов"], gender: "m" },
+    },
+  },
+  kwd: {
+    digits: 3,
+    en: { major: ["dinar", "dinars"], minor: ["fils", "fils"] },
+    ru: {
+      major: { forms: ["динар", "динара", "динаров"], gender: "m" },
+      minor: { forms: ["филс", "филса", "филсов"], gender: "m" },
+    },
+  },
+  bhd: {
+    digits: 3,
+    en: { major: ["dinar", "dinars"], minor: ["fils", "fils"] },
+    ru: {
+      major: { forms: ["динар", "динара", "динаров"], gender: "m" },
+      minor: { forms: ["филс", "филса", "филсов"], gender: "m" },
+    },
+  },
+  omr: {
+    digits: 3,
+    en: { major: ["rial", "rials"], minor: ["baisa", "baisa"] },
+    ru: {
+      major: { forms: ["риал", "риала", "риалов"], gender: "m" },
+      minor: { forms: ["байза", "байзы", "байз"], gender: "f" },
+    },
+  },
+  ngn: {
+    digits: 2,
+    en: { major: ["naira", "naira"], minor: ["kobo", "kobo"] },
+    ru: { major: { forms: ["найра", "найры", "найр"], gender: "f" }, minor: ruSame("кобо", "m") },
+  },
+  kes: {
+    digits: 2,
+    en: { major: ["shilling", "shillings"], minor: ["cent", "cents"] },
+    ru: {
+      major: { forms: ["шиллинг", "шиллинга", "шиллингов"], gender: "m" },
+      minor: { forms: ["цент", "цента", "центов"], gender: "m" },
+    },
+  },
+  php: {
+    digits: 2,
+    en: { major: ["peso", "pesos"], minor: ["centavo", "centavos"] },
+    ru: { major: ruSame("песо", "m"), minor: ruSame("сентаво", "m") },
+  },
+  jpy: {
+    // No coin below the yen: amounts are whole.
+    digits: 0,
+    en: { major: ["yen", "yen"], minor: ["", ""] },
+    ru: { major: { forms: ["иена", "иены", "иен"], gender: "f" }, minor: ruSame("", "m") },
+  },
+  chf: {
+    digits: 2,
+    en: { major: ["franc", "francs"], minor: ["centime", "centimes"] },
+    ru: {
+      major: { forms: ["франк", "франка", "франков"], gender: "m" },
+      minor: { forms: ["сантим", "сантима", "сантимов"], gender: "m" },
+    },
+  },
   zar: {
+    digits: 2,
     // South African usage keeps "rand" unchanged in the plural: "fifty rand".
     en: { major: ["rand", "rand"], minor: ["cent", "cents"] },
     ru: {
@@ -110,6 +278,7 @@ const CURRENCIES: Record<Exclude<CurrencyCode, "none">, CurrencyDef> = {
     },
   },
   rub: {
+    digits: 2,
     en: { major: ["ruble", "rubles"], minor: ["kopeck", "kopecks"] },
     ru: {
       major: { forms: ["рубль", "рубля", "рублей"], gender: "m" },
@@ -117,10 +286,52 @@ const CURRENCIES: Record<Exclude<CurrencyCode, "none">, CurrencyDef> = {
     },
   },
   uah: {
+    digits: 2,
     en: { major: ["hryvnia", "hryvnias"], minor: ["kopiyka", "kopiykas"] },
     ru: {
       major: { forms: ["гривна", "гривны", "гривен"], gender: "f" },
       minor: { forms: ["копейка", "копейки", "копеек"], gender: "f" },
+    },
+  },
+  byn: {
+    digits: 2,
+    en: { major: ["Belarusian ruble", "Belarusian rubles"], minor: ["kopeck", "kopecks"] },
+    ru: {
+      major: {
+        forms: ["белорусский рубль", "белорусских рубля", "белорусских рублей"],
+        gender: "m",
+      },
+      minor: { forms: ["копейка", "копейки", "копеек"], gender: "f" },
+    },
+  },
+  kzt: {
+    digits: 2,
+    en: { major: ["tenge", "tenge"], minor: ["tiyn", "tiyn"] },
+    // Kazakh documents keep «тиын» unchanged after a number: «50 тиын».
+    ru: { major: ruSame("тенге", "m"), minor: ruSame("тиын", "m") },
+  },
+  kgs: {
+    digits: 2,
+    en: { major: ["som", "som"], minor: ["tyiyn", "tyiyn"] },
+    ru: {
+      major: { forms: ["сом", "сома", "сомов"], gender: "m" },
+      minor: { forms: ["тыйын", "тыйына", "тыйынов"], gender: "m" },
+    },
+  },
+  uzs: {
+    digits: 2,
+    en: { major: ["som", "som"], minor: ["tiyin", "tiyin"] },
+    ru: {
+      major: { forms: ["сум", "сума", "сумов"], gender: "m" },
+      minor: { forms: ["тийин", "тийина", "тийинов"], gender: "m" },
+    },
+  },
+  cny: {
+    digits: 2,
+    en: { major: ["yuan", "yuan"], minor: ["fen", "fen"] },
+    ru: {
+      major: { forms: ["юань", "юаня", "юаней"], gender: "m" },
+      minor: { forms: ["фэнь", "фэня", "фэней"], gender: "m" },
     },
   },
 };
@@ -199,71 +410,11 @@ const EN_ORDINALS: Record<string, string> = {
   quintillion: "quintillionth",
 };
 
-const RU_ONES_M = ["", "один", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять"];
-const RU_ONES_F = ["", "одна", "две", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять"];
-const RU_DIGITS = [
-  "ноль",
-  "один",
-  "два",
-  "три",
-  "четыре",
-  "пять",
-  "шесть",
-  "семь",
-  "восемь",
-  "девять",
-];
-const RU_TEENS = [
-  "десять",
-  "одиннадцать",
-  "двенадцать",
-  "тринадцать",
-  "четырнадцать",
-  "пятнадцать",
-  "шестнадцать",
-  "семнадцать",
-  "восемнадцать",
-  "девятнадцать",
-];
-const RU_TENS = [
-  "",
-  "",
-  "двадцать",
-  "тридцать",
-  "сорок",
-  "пятьдесят",
-  "шестьдесят",
-  "семьдесят",
-  "восемьдесят",
-  "девяносто",
-];
-const RU_HUNDREDS = [
-  "",
-  "сто",
-  "двести",
-  "триста",
-  "четыреста",
-  "пятьсот",
-  "шестьсот",
-  "семьсот",
-  "восемьсот",
-  "девятьсот",
-];
-
-const RU_SCALES: RuUnit[] = [
-  { forms: ["", "", ""], gender: "m" },
-  { forms: ["тысяча", "тысячи", "тысяч"], gender: "f" },
-  { forms: ["миллион", "миллиона", "миллионов"], gender: "m" },
-  { forms: ["миллиард", "миллиарда", "миллиардов"], gender: "m" },
-  { forms: ["триллион", "триллиона", "триллионов"], gender: "m" },
-  { forms: ["квадриллион", "квадриллиона", "квадриллионов"], gender: "m" },
-  { forms: ["квинтиллион", "квинтиллиона", "квинтиллионов"], gender: "m" },
-];
-
 const EMPTY: NumberToWordsResult = {
   ok: false,
   error: "",
   errorCode: "",
+  asThousands: "",
   groupedMoney: "",
   normalized: "",
   grouped: "",
@@ -272,6 +423,8 @@ const EMPTY: NumberToWordsResult = {
   currencyWords: "",
   rounded: "",
   ordinal: "",
+  contract: null,
+  bankFigure: "",
   negative: false,
 };
 
@@ -363,83 +516,11 @@ function enInteger(digits: string, system: NumberSystem = "international", uk = 
   return joinEnParts(parts, uk);
 }
 
-function ruThree(n: number, gender: Gender): string {
-  const parts: string[] = [];
-  const hundreds = Math.floor(n / 100);
-  const rest = n % 100;
-  if (hundreds) parts.push(RU_HUNDREDS[hundreds]);
-  if (rest >= 10 && rest < 20) {
-    parts.push(RU_TEENS[rest - 10]);
-  } else {
-    const tens = Math.floor(rest / 10);
-    const ones = rest % 10;
-    if (tens) parts.push(RU_TENS[tens]);
-    if (ones) parts.push(gender === "f" ? RU_ONES_F[ones] : RU_ONES_M[ones]);
-  }
-  return parts.join(" ");
-}
-
-/** Picks the right one of three Russian plural forms for a count. */
-function pluralRu(n: number, forms: readonly [string, string, string]): string {
-  const mod10 = n % 10;
-  const mod100 = n % 100;
-  if (mod10 === 1 && mod100 !== 11) return forms[0];
-  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return forms[1];
-  return forms[2];
-}
-
-function ruInteger(digits: string, unit?: RuUnit): string {
-  const groups = splitGroups(digits);
-  const out: string[] = [];
-  if (groups.every((g) => g === 0)) {
-    out.push("ноль");
-  } else {
-    for (let i = groups.length - 1; i >= 0; i--) {
-      const group = groups[i];
-      if (!group) continue;
-      if (i === 0) {
-        out.push(ruThree(group, unit ? unit.gender : "m"));
-      } else {
-        out.push(ruThree(group, RU_SCALES[i].gender), pluralRu(group, RU_SCALES[i].forms));
-      }
-    }
-  }
-  if (unit) out.push(pluralRu(groups[0], unit.forms));
-  return out.join(" ");
-}
-
-/** Root of the Russian fraction name for a denominator of 10^n: десят-, сот-, тысячн-, … */
-const RU_FRACTION_SCALES = [
-  "",
-  "тысячн",
-  "миллионн",
-  "миллиардн",
-  "триллионн",
-  "квадриллионн",
-  "квинтиллионн",
-];
-
-function ruFractionUnit(places: number): RuUnit {
-  let root: string;
-  if (places === 1) root = "десят";
-  else if (places === 2) root = "сот";
-  else root = ["", "десяти", "сто"][places % 3] + RU_FRACTION_SCALES[Math.floor(places / 3)];
-  return { forms: [`${root}ая`, `${root}ых`, `${root}ых`], gender: "f" };
-}
-
-const RU_WHOLE: RuUnit = { forms: ["целая", "целых", "целых"], gender: "f" };
-
-/** «одна целая пять десятых», «три целых четырнадцать сотых», «ноль целых сто двадцать пять тысячных». */
-function ruDecimal(int: string, frac: string): string {
-  const fracDigits = frac.replace(/^0+(?=\d)/, "");
-  return `${ruInteger(int, RU_WHOLE)} ${ruInteger(fracDigits, ruFractionUnit(frac.length))}`;
-}
-
-/** Reads a run of digits one at a time: "56" → "five six" / «пять шесть». */
-function digitsToWords(digits: string, lang: WordsLang): string {
+/** Reads a run of digits one at a time: "56" → "five six". */
+function digitsToWords(digits: string): string {
   return digits
     .split("")
-    .map((d) => (lang === "ru" ? RU_DIGITS[Number(d)] : EN_ONES[Number(d)]))
+    .map((d) => EN_ONES[Number(d)])
     .join(" ");
 }
 
@@ -460,19 +541,35 @@ function incrementDigits(digits: string): string {
   return chars.join("");
 }
 
-/** Rounds the fractional digits to two places, carrying into the integer part if needed. */
-function toMinorUnits(intDigits: string, frac: string): { int: string; minor: string } {
-  const padded = `${frac}000`.slice(0, 3);
-  let minor = Number(padded.slice(0, 2));
-  if (Number(padded[2]) >= 5) minor += 1;
-  if (minor < 100) return { int: intDigits, minor: String(minor).padStart(2, "0") };
+/**
+ * Rounds the fractional digits to `places` (2 for cents, 3 for fils, 0 for yen), carrying
+ * into the integer part if needed. `minor` has exactly `places` digits ("" for 0).
+ */
+function toMinorUnits(
+  intDigits: string,
+  frac: string,
+  places: MinorDigits = 2,
+): { int: string; minor: string } {
+  const padded = `${frac}0000`.slice(0, places + 1);
+  let minor = places ? Number(padded.slice(0, places)) : 0;
+  if (Number(padded[places]) >= 5) minor += 1;
+  const limit = 10 ** places;
+  if (minor < limit) {
+    return { int: intDigits, minor: places ? String(minor).padStart(places, "0") : "" };
+  }
 
   const carried = incrementDigits(intDigits);
   // A carry past the last supported scale would have nothing to read it with.
   if (carried.length > MAX_INTEGER_DIGITS) {
-    return { int: intDigits, minor: "99" };
+    return { int: intDigits, minor: "9".repeat(places) };
   }
-  return { int: carried, minor: "00" };
+  return { int: carried, minor: "0".repeat(places) };
+}
+
+/** Decimal places of a currency's minor unit: 2 (cents), 3 (fils, baisa) or 0 (yen). */
+export function currencyMinorDigits(code: CurrencyCode): MinorDigits {
+  if (code === "none" || !Object.hasOwn(CURRENCIES, code)) return 2;
+  return CURRENCIES[code].digits;
 }
 
 function groupDigits(digits: string, separator: string): string {
@@ -516,9 +613,23 @@ interface Parsed {
   negative: boolean;
   int: string;
   frac: string;
+  /** A lone decimal mark before exactly three digits: 1.000 could also be one thousand. */
+  ambiguous: boolean;
   error: string;
   errorCode: NumberErrorCode;
 }
+
+/** ISO codes people type around the figure: "AED 1,250", "1250 KWD". */
+const CODE_PATTERN = Object.keys(CURRENCIES).join("|");
+const LEADING_CODE = new RegExp(String.raw`^(?:rs\.?|${CODE_PATTERN}|r(?=\s*\d))\s*`, "i");
+const TRAILING_CODE = new RegExp(String.raw`\s*(?:\/-|${CODE_PATTERN})$`, "i");
+/** Russian unit words people paste with the figure: «1 234 руб. 56 коп.», «5000 тенге». */
+const RU_RUBLES = String.raw`(?:руб(?:\.|л(?:ь|я|ей))?|р\.?)`;
+const RU_RUB_KOP = new RegExp(
+  String.raw`^([\d\s]*\d)\s*${RU_RUBLES}\s*(\d{1,2})\s*коп(?:\.|ейка|ейки|еек)?$`,
+  "i",
+);
+const RU_TRAILING_UNIT = new RegExp(String.raw`(\d)\s*(?:${RU_RUBLES}|тенге|тг\.?|грн\.?)$`, "i");
 
 /** Thousands grouping written with `sep`: 1,234,567 — or the Indian 12,34,567 for commas. */
 function isGrouping(intPart: string, sep: "," | "."): boolean {
@@ -530,8 +641,8 @@ function isGrouping(intPart: string, sep: "," | "."): boolean {
 /**
  * Accepts the shapes people actually paste: "1234.56", "1,234.56", "1 234,56",
  * "$1,234.56", "-12". In English a lone comma followed by exactly three digits is a
- * thousands separator ("1,999" = 1999); in Russian the comma is the decimal separator,
- * so "1,999" is one point nine nine nine. Repeated separators must form real digit
+ * thousands separator ("1,999" = 1999), unless it follows a zero ("0,125"); in Russian the
+ * comma is the decimal separator, so "1,999" is one point nine nine nine. Repeated separators must form real digit
  * groups: "1.2.3" is refused rather than read as 123.
  */
 function parseNumber(raw: string, lang: WordsLang = "en"): Parsed | null {
@@ -539,6 +650,7 @@ function parseNumber(raw: string, lang: WordsLang = "en"): Parsed | null {
     negative,
     int: "",
     frac: "",
+    ambiguous: false,
     error: ERROR_TEXT[errorCode],
     errorCode,
   });
@@ -554,10 +666,13 @@ function parseNumber(raw: string, lang: WordsLang = "en"): Parsed | null {
   }
 
   // Currency codes and the rupee/rand abbreviations people type around the figure.
-  s = s
-    .replace(/^(?:rs\.?|inr|aed|zar|usd|eur|gbp|rub|uah|r(?=\s*\d))\s*/i, "")
-    .replace(/\s*(?:\/-|inr|aed|zar|usd|eur|gbp|rub|uah)$/i, "");
-  s = s.replace(/[\s'_$€£₽₴₹]/g, "");
+  s = s.replace(LEADING_CODE, "").replace(TRAILING_CODE, "");
+  if (lang === "ru") {
+    s = s
+      .replace(RU_RUB_KOP, (_, rub: string, kop: string) => `${rub},${kop.padStart(2, "0")}`)
+      .replace(RU_TRAILING_UNIT, "$1");
+  }
+  s = s.replace(/[\s'_$€£₽₴₸₹¥₦₱৳]/g, "");
   if (!s) return fail(negative, "empty");
   if (!/^[0-9.,]+$/.test(s)) return fail(negative, "chars");
 
@@ -576,7 +691,7 @@ function parseNumber(raw: string, lang: WordsLang = "en"): Parsed | null {
   } else if (lastComma >= 0) {
     const commas = s.split(",").length - 1;
     const tail = s.slice(lastComma + 1);
-    if (commas === 1 && (lang === "ru" || tail.length !== 3)) {
+    if (commas === 1 && (lang === "ru" || tail.length !== 3 || /^0+,/.test(s))) {
       decimalAt = lastComma;
     } else if (isGrouping(s, ",")) {
       s = s.split(",").join("");
@@ -593,6 +708,9 @@ function parseNumber(raw: string, lang: WordsLang = "en"): Parsed | null {
       return fail(negative, "separators");
     }
   }
+
+  // One separator of one kind, read as the decimal mark, in the shape of a thousands group.
+  const ambiguous = decimalAt >= 0 && /^[1-9]\d{0,2}[.,]\d{3}$/.test(s);
 
   let int = s;
   let frac = "";
@@ -612,7 +730,7 @@ function parseNumber(raw: string, lang: WordsLang = "en"): Parsed | null {
   }
   if (frac.length > 20) frac = frac.slice(0, 20);
 
-  return { negative, int, frac, error: "", errorCode: "" };
+  return { negative, int, frac, ambiguous, error: "", errorCode: "" };
 }
 
 /** Applies a capitalisation style to a finished phrase. */
@@ -646,6 +764,7 @@ export function numberToWords(
   const system: NumberSystem =
     lang === "en" && opts.system === "indian" ? "indian" : "international";
   const uk = lang === "en" && opts.andStyle === "uk";
+  const ruCase: RuCase = opts.ruCase && RU_CASES.includes(opts.ruCase) ? opts.ruCase : "nom";
   const text =
     typeof input === "string"
       ? input
@@ -656,7 +775,7 @@ export function numberToWords(
   if (!parsed) return { ...EMPTY };
   if (parsed.error) return { ...EMPTY, error: parsed.error, errorCode: parsed.errorCode };
 
-  const { int, frac } = parsed;
+  const { int, frac, ambiguous } = parsed;
   const isZero = int === "0" && frac === "";
   const negative = parsed.negative && !isZero;
   const minusWord = lang === "ru" ? "минус " : "minus ";
@@ -671,44 +790,71 @@ export function numberToWords(
 
   // Plain reading. English speaks every fractional digit ("point five six"); Russian reads
   // a decimal fraction as a number of tenths, hundredths…: «одна целая пять десятых».
-  const intWords = lang === "ru" ? ruInteger(int) : enInteger(int, system, uk);
+  const intWords = lang === "ru" ? ruInteger(int, undefined, ruCase) : enInteger(int, system, uk);
   let words = intWords;
   if (frac)
-    words = lang === "ru" ? ruDecimal(int, frac) : `${intWords} point ${digitsToWords(frac, lang)}`;
+    words =
+      lang === "ru" ? ruDecimal(int, frac, ruCase) : `${intWords} point ${digitsToWords(frac)}`;
   if (negative) words = minusWord + words;
 
-  // Cheque / currency wording — rounded to two decimals, the way an amount is written.
-  const { int: payInt, minor } = toMinorUnits(int, frac);
-  const minorValue = Number(minor);
+  // Cheque / currency wording — rounded to the currency's minor unit (cents: two decimals,
+  // fils: three, yen: none), the way an amount is written.
+  const places: MinorDigits = currency ? currency.digits : 2;
+  const { int: payInt, minor } = toMinorUnits(int, frac, places);
+  const minorValue = Number(minor || "0");
+  const fraction = places ? `${minor}/${10 ** places}` : "";
   let cheque: string;
   let currencyWords = "";
+  let contract: ContractParts | null = null;
+  let bankFigure = "";
 
   if (lang === "ru") {
     if (currency) {
-      const majorPhrase = ruInteger(payInt, currency.ru.major);
-      cheque = `${majorPhrase} ${minor} ${pluralRu(minorValue, currency.ru.minor.forms)}`;
+      const { major, minor: coin } = currency.ru;
+      const majorPhrase = ruInteger(payInt, major, ruCase);
+      const coinWord = ruUnitForm(minorValue, coin, ruCase);
+      const dropCoins = !places || (opts.omitZeroMinor && minorValue === 0);
+      const coins = dropCoins ? "" : ` ${minor} ${coinWord}`;
+      cheque = majorPhrase + coins;
       currencyWords =
         minorValue === 0
           ? majorPhrase
-          : `${majorPhrase} ${ruThree(minorValue, currency.ru.minor.gender)} ${pluralRu(
-              minorValue,
-              currency.ru.minor.forms,
-            )}`;
+          : `${majorPhrase} ${ruThree(minorValue, coin.gender, ruCase)} ${coinWord}`;
+      const majorWord = ruUnitForm(Number(payInt.slice(-3)), major, ruCase);
+      contract = {
+        figure: (negative ? "−" : "") + groupDigits(payInt, groupSeparator),
+        words: (negative ? minusWord : "") + majorPhrase.slice(0, -majorWord.length - 1),
+        unit: majorWord + coins,
+      };
+      if (currencyCode === "rub" && !negative) bankFigure = payInt + (coins ? `-${minor}` : "=");
     } else {
-      cheque = `${ruInteger(payInt)} и ${minor}/100`;
+      cheque = `${ruInteger(payInt, undefined, ruCase)} и ${fraction}`;
     }
   } else {
     const majorWords = enInteger(payInt, system, uk);
     if (currency) {
       const majorUnit = payInt === "1" ? currency.en.major[0] : currency.en.major[1];
       const minorUnit = minorValue === 1 ? currency.en.minor[0] : currency.en.minor[1];
-      cheque = `${majorWords} ${majorUnit} and ${minor}/100`;
+      const position: ChequeUnit =
+        opts.chequeUnit === "after" || opts.chequeUnit === "omit" ? opts.chequeUnit : "before";
+      if (!places) {
+        cheque = position === "omit" ? majorWords : `${majorWords} ${majorUnit}`;
+      } else if (position === "after") {
+        // The unit now names the whole amount: "one and 50/100 dollars", but "one and 00/100 dollar".
+        const unit =
+          payInt === "1" && minorValue === 0 ? currency.en.major[0] : currency.en.major[1];
+        cheque = `${majorWords} and ${fraction} ${unit}`;
+      } else if (position === "omit") {
+        cheque = `${majorWords} and ${fraction}`;
+      } else {
+        cheque = `${majorWords} ${majorUnit} and ${fraction}`;
+      }
       currencyWords =
         minorValue === 0
           ? `${majorWords} ${majorUnit}`
           : `${majorWords} ${majorUnit} and ${enInteger(minor)} ${minorUnit}`;
     } else {
-      cheque = `${majorWords} and ${minor}/100`;
+      cheque = `${majorWords} and ${fraction}`;
     }
     if (opts.only) {
       cheque += " only";
@@ -720,8 +866,18 @@ export function numberToWords(
     if (currencyWords) currencyWords = minusWord + currencyWords;
   }
 
-  // Ordinals only make sense for a whole, non-negative count, and only in English here.
-  const ordinal = lang === "en" && !frac && !negative ? toOrdinal(intWords) : "";
+  // Three decimals are ordinary for a currency that has them: KWD 1.250 has one reading.
+  const asThousands =
+    ambiguous && places !== 3
+      ? (negative ? "−" : "") +
+        (system === "indian"
+          ? groupDigitsIndian(int + frac.padEnd(3, "0"))
+          : groupDigits(int + frac.padEnd(3, "0"), groupSeparator))
+      : "";
+
+  // Ordinals only make sense for a whole, non-negative count.
+  let ordinal = "";
+  if (!frac && !negative) ordinal = lang === "ru" ? ruOrdinal(int) : toOrdinal(intWords);
 
   return {
     ok: true,
@@ -729,18 +885,103 @@ export function numberToWords(
     normalized: (negative ? "-" : "") + int + (frac ? `.${frac}` : ""),
     errorCode: "",
     grouped,
+    asThousands,
     groupedMoney:
       (negative ? "−" : "") +
       (system === "indian" ? groupDigitsIndian(payInt) : groupDigits(payInt, groupSeparator)) +
-      decimalSeparator +
-      minor,
-    rounded: `${negative ? "-" : ""}${payInt}.${minor}`,
+      (places ? decimalSeparator + minor : ""),
+    rounded: `${negative ? "-" : ""}${payInt}${places ? `.${minor}` : ""}`,
     words,
     cheque,
     currencyWords,
     ordinal,
+    contract,
+    bankFigure,
     negative,
   };
+}
+
+/** The contract line in one string, with the words in the given capitalisation. */
+export function contractLine(parts: ContractParts, style: TextCaseStyle = "sentence"): string {
+  const unit =
+    style === "upper" || style === "title" ? applyTextCase(parts.unit, style) : parts.unit;
+  return `${parts.figure} (${applyTextCase(parts.words, style)}) ${unit}`;
+}
+
+/** "included": the amount already contains the tax. "added": the tax comes on top. */
+export type VatMode = "included" | "added";
+
+export interface VatResult {
+  ok: boolean;
+  /** Plain-digit amounts in the currency's minor precision: "1011.93". */
+  net: string;
+  tax: string;
+  gross: string;
+  /** «одна тысяча … рубля 56 копеек, в том числе НДС 22% — двести … рубля 63 копейки». */
+  line: string;
+}
+
+/** VAT rates are whole per cents below one hundred. */
+function isVatRate(rate: number): boolean {
+  return Number.isInteger(rate) && rate > 0 && rate < 100;
+}
+
+/**
+ * A Russian amount in words with its VAT: the tax inside the amount (rate / (100 + rate)) or on
+ * top of it. Counted in whole minor units, so kopecks are rounded once and net + tax = gross.
+ */
+export function vatInWords(
+  input: string,
+  options: NumberToWordsOptions & { mode: VatMode; rate: number },
+): VatResult {
+  const empty: VatResult = { ok: false, net: "", tax: "", gross: "", line: "" };
+  const opts = { ...options, lang: "ru" as const };
+  const base = numberToWords(input, opts);
+  if (!base.ok || !base.contract || !isVatRate(options.rate)) return empty;
+
+  const places = currencyMinorDigits(opts.currency ?? "none");
+  const rate = BigInt(options.rate);
+  const units = BigInt(base.rounded.replace(/[-.]/g, ""));
+  const roundDiv = (a: bigint, b: bigint) => (a * 2n + b) / (b * 2n);
+  const added = options.mode === "added";
+  const tax = roundDiv(units * rate, added ? 100n : 100n + rate);
+  const gross = added ? units + tax : units;
+  const sign = base.negative ? "-" : "";
+  const amount = (n: bigint) => {
+    const digits = String(n).padStart(places + 1, "0");
+    if (!places) return sign + digits;
+    return `${sign}${digits.slice(0, -places)}.${digits.slice(-places)}`;
+  };
+
+  const total = numberToWords(amount(gross), opts);
+  // The total can outgrow the scale names when the tax is added to a 21-digit amount.
+  if (!total.ok) return empty;
+  // After «в том числе НДС 22% —» the tax stands in the nominative whatever the main case.
+  const taxWords = numberToWords(amount(tax), { ...opts, ruCase: "nom" });
+  return {
+    ok: true,
+    net: amount(gross - tax),
+    tax: amount(tax),
+    gross: amount(gross),
+    line: `${total.cheque}, в том числе НДС ${options.rate}% — ${taxWords.cheque}`,
+  };
+}
+
+const RU_MAJOR = Object.values(CURRENCIES).map((c) => c.ru.major);
+const RU_MINOR = Object.values(CURRENCIES)
+  .map((c) => c.ru.minor)
+  .filter((unit) => unit.forms[0]);
+
+/**
+ * Reads a Russian amount in words, in any case and with any supported currency, back into
+ * digits. The mirror of `wordsToNumber`, with its error messages in Russian.
+ */
+export function ruWordsToNumber(text: string, options: WordsToNumberOptions = {}): RuWordsResult {
+  return parseRuWords(text, {
+    major: RU_MAJOR,
+    minor: RU_MINOR,
+    minorDigits: options?.minorDigits,
+  });
 }
 
 export interface WordsToNumberResult {
@@ -775,19 +1016,25 @@ const SCALE_ZEROS: Record<string, number> = {
 };
 
 const MAJOR_UNITS = new Set<string>(
-  [...Object.values(CURRENCIES).flatMap((c) => [...c.en.major]), "rouble", "roubles", "rs"].map(
-    (w) => w.toLowerCase(),
-  ),
+  [
+    // "Belarusian rubles" → "rubles": the adjective is filler.
+    ...Object.values(CURRENCIES).flatMap((c) => c.en.major.map((w) => w.split(" ").at(-1) ?? w)),
+    "rouble",
+    "roubles",
+    "rs",
+  ].map((w) => w.toLowerCase()),
 );
 const MINOR_UNITS = new Set<string>([
-  ...Object.values(CURRENCIES).flatMap((c) => [...c.en.minor]),
+  ...Object.values(CURRENCIES)
+    .flatMap((c) => [...c.en.minor])
+    .filter(Boolean),
   "kopek",
   "kopeks",
   "paisas",
   "pennies",
 ]);
 /** Words that carry no value in a written amount. */
-const FILLER = new Set(["and", "only", "exactly", "of", "us", "usd"]);
+const FILLER = new Set(["and", "only", "exactly", "of", "us", "usd", "belarusian"]);
 
 /** Adds words to a running total; BigInt so 21 digits survive. */
 class Accumulator {
@@ -841,13 +1088,27 @@ class Accumulator {
   }
 }
 
+export interface WordsToNumberOptions {
+  /**
+   * Decimal places of the minor unit the words may name: 2 (cents, the default) or 3 for
+   * fils and baisa, where "two hundred fifty fils" is 0.250 and "and 250/1000" is allowed.
+   */
+  minorDigits?: number;
+}
+
 /**
  * Reads an English amount written in words back into digits — the check that the line on
  * a cheque says what the figure says. Understands US and British "and", hyphens, lakh and
- * crore, "point five six", "and 56/100", "and fifty-six cents", currency names and "only".
+ * crore, "point five six", "and 56/100" (or "and 250/1000"), "and fifty-six cents",
+ * currency names and "only".
  */
-export function wordsToNumber(text: string): WordsToNumberResult {
+export function wordsToNumber(
+  text: string,
+  options: WordsToNumberOptions = {},
+): WordsToNumberResult {
   const fail = (error: string): WordsToNumberResult => ({ ok: false, error, value: "" });
+  const minorPlaces = options?.minorDigits === 3 ? 3 : 2;
+  const minorLimit = 10n ** BigInt(minorPlaces);
   if (typeof text !== "string") return fail("");
   const tokens = text
     .toLowerCase()
@@ -877,13 +1138,16 @@ export function wordsToNumber(text: string): WordsToNumberResult {
     if (FILLER.has(word)) continue;
     if (done) {
       if (MAJOR_UNITS.has(word) || MINOR_UNITS.has(word)) continue;
-      if (/^\d{1,2}\/100$/.test(word)) return fail("The cents are written twice.");
+      if (/^\d{1,3}\/1000?$/.test(word)) return fail("The cents are written twice.");
       return fail(`"${word}" comes after the end of the amount.`);
     }
-    const fractionMatch = /^(\d{1,2})\/100$/.exec(word);
+    // "56/100" for cents, "250/1000" for fils: the numerator must fit the denominator.
+    const fractionMatch = /^(\d{1,3})\/(1000?)$/.exec(word);
     if (fractionMatch) {
       if (fraction !== null || minor.used) return fail("The cents are written twice.");
-      fraction = fractionMatch[1].padStart(2, "0");
+      const places = fractionMatch[2].length - 1;
+      if (fractionMatch[1].length > places) return fail(`"${word}" is not a valid fraction.`);
+      fraction = fractionMatch[1].padStart(places, "0");
       continue;
     }
     if (MAJOR_UNITS.has(word)) {
@@ -945,8 +1209,8 @@ export function wordsToNumber(text: string): WordsToNumberResult {
   if (minor.used) {
     if (fraction !== null) return fail("The cents are written twice.");
     const cents = minor.value();
-    if (cents >= 100n) return fail("The cents must be under 100.");
-    frac = String(cents).padStart(2, "0");
+    if (cents >= minorLimit) return fail(`The cents must be under ${minorLimit}.`);
+    frac = String(cents).padStart(minorPlaces, "0");
   }
   if (pointDigits) {
     if (frac) return fail("Use either cents or a decimal point, not both.");

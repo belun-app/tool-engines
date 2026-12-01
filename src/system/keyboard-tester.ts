@@ -1,7 +1,11 @@
 /**
- * Keyboard test logic: a full-size layout keyed by KeyboardEvent.code, key names, key-event
- * descriptions, test progress, key chatter detection and AltGr handling.
+ * Keyboard test logic: layouts from full size to 60 % keyed by KeyboardEvent.code, key names,
+ * key-event descriptions, test progress and AltGr handling. The test session (chatter, rollover,
+ * combinations, verdict, CSV) and the key code table live in their own modules.
  */
+
+export * from "./_key-codes.js";
+export * from "./_keyboard-session.js";
 
 export interface KeyDefinition {
   /** KeyboardEvent.code value this key reports */
@@ -32,9 +36,13 @@ export interface KeyboardSection {
   /** Global row index of the section's first row (the numpad starts at the number row). */
   startRow?: number;
   rows: KeyRow[];
+  /** No function row: the first row is not set apart from the second (65 %, 60 %). */
+  compact?: boolean;
 }
 
-export type LayoutSize = "full" | "tkl" | "laptop";
+export type LayoutSize = "full" | "tkl" | "75" | "65" | "60" | "laptop";
+
+export const LAYOUT_SIZES: readonly LayoutSize[] = ["full", "tkl", "laptop", "75", "65", "60"];
 export type LayoutStandard = "ansi" | "iso";
 export type LayoutOs = "win" | "mac";
 
@@ -59,6 +67,18 @@ function fRow(size: LayoutSize, os: LayoutOs): KeyRow {
     return os === "mac"
       ? { keys: [k("Escape", "Esc", { width: 1.5 }), ...fkeys] }
       : { keys: [k("Escape", "Esc"), ...fkeys, k("PrintScreen", "PrtSc"), k("Delete", "Del")] };
+  }
+  if (size === "75") {
+    const fkeys = Array.from({ length: 12 }, (_, i) => f(i + 1));
+    return {
+      keys: [
+        k("Escape", "Esc"),
+        ...fkeys,
+        ...(os === "mac"
+          ? [k("F13", "F13"), k("Delete", "Del", { gap: 1 })]
+          : [k("PrintScreen", "PrtSc"), k("Insert", "Ins"), k("Delete", "Del")]),
+      ],
+    };
   }
   return {
     keys: [
@@ -89,8 +109,15 @@ function bottomRow(size: LayoutSize, os: LayoutOs): KeyRow {
   const altR = (w: number) => k("AltRight", mac ? "Opt" : "Alt", { width: w, side: "right" });
   const space = (w: number) => k("Space", "Space", { width: w });
 
+  const arrows = [k("ArrowLeft", "←"), k("ArrowDown", "↓"), k("ArrowRight", "→")];
+  if (size === "75" || size === "65") {
+    // The unit between the right Alt and the right Ctrl is the board's Fn, which sends no event.
+    const fnGap = { ...ctrlR(1), gap: 1 };
+    return mac
+      ? { keys: [ctrlL, altL, metaL, space(6.25), metaR(1), fnGap, ...arrows] }
+      : { keys: [ctrlL, metaL, altL, space(6.25), altR(1), fnGap, ...arrows] };
+  }
   if (size === "laptop") {
-    const arrows = [k("ArrowLeft", "←"), k("ArrowDown", "↓"), k("ArrowRight", "→")];
     return mac
       ? { keys: [ctrlL, altL, metaL, space(6.25), metaR(1), altR(1), ...arrows] }
       : { keys: [ctrlL, metaL, altL, space(6.25), altR(1), ctrlR(1), ...arrows] };
@@ -114,14 +141,19 @@ function bottomRow(size: LayoutSize, os: LayoutOs): KeyRow {
 function mainSection(size: LayoutSize, standard: LayoutStandard, os: LayoutOs): KeyboardSection {
   const iso = standard === "iso";
   const laptop = size === "laptop";
+  const noFRow = size === "65" || size === "60";
+  // 75 % and 65 % boards carry one column of navigation keys on the right.
+  const column = size === "75" || size === "65";
+  const col = (code: string, label: string) => (column ? [k(code, label)] : []);
   const numberRow: KeyRow = {
     keys: [
-      k("Backquote", "`"),
+      noFRow ? k("Escape", "Esc") : k("Backquote", "`"),
       ...Array.from({ length: 9 }, (_, i) => k(`Digit${i + 1}`, String(i + 1))),
       k("Digit0", "0"),
       k("Minus", "-"),
       k("Equal", "="),
       k("Backspace", "Backspace", { width: 2 }),
+      ...(size === "65" ? col("Delete", "Del") : col("Home", "Home")),
     ],
   };
   // ISO: a tall Enter spans the Q and A rows, the Backslash key moves next to it
@@ -133,6 +165,7 @@ function mainSection(size: LayoutSize, standard: LayoutStandard, os: LayoutOs): 
       k("BracketLeft", "["),
       k("BracketRight", "]"),
       iso ? k("Enter", "Enter", { width: 1.5, height: 2 }) : k("Backslash", "\\", { width: 1.5 }),
+      ...col("PageUp", "PgUp"),
     ],
   };
   const aRow: KeyRow = {
@@ -143,6 +176,8 @@ function mainSection(size: LayoutSize, standard: LayoutStandard, os: LayoutOs): 
           k("Semicolon", ";"),
           k("Quote", "'"),
           k("Backslash", "\\"),
+          // The tall Enter takes the 1.5 units after the Backslash key.
+          ...(column ? [k("PageDown", "PgDn", { gap: 1.5 })] : []),
         ]
       : [
           k("CapsLock", "Caps", { width: 1.75 }),
@@ -150,6 +185,7 @@ function mainSection(size: LayoutSize, standard: LayoutStandard, os: LayoutOs): 
           k("Semicolon", ";"),
           k("Quote", "'"),
           k("Enter", "Enter", { width: 2.25 }),
+          ...col("PageDown", "PgDn"),
         ],
   };
   const zTail = [
@@ -164,12 +200,14 @@ function mainSection(size: LayoutSize, standard: LayoutStandard, os: LayoutOs): 
     keys: [
       ...(iso ? [shiftL(1.25), k("IntlBackslash", "\\", { name: "\\ (ISO)" })] : [shiftL(2.25)]),
       ...zTail,
-      ...(laptop ? [shiftR(1.75), k("ArrowUp", "↑")] : [shiftR(2.75)]),
+      ...(laptop || column ? [shiftR(1.75), k("ArrowUp", "↑")] : [shiftR(2.75)]),
+      ...col("End", "End"),
     ],
   };
   return {
     id: "main",
-    rows: [fRow(size, os), numberRow, qRow, aRow, zRow, bottomRow(size, os)],
+    ...(noFRow ? { compact: true } : {}),
+    rows: [...(noFRow ? [] : [fRow(size, os)]), numberRow, qRow, aRow, zRow, bottomRow(size, os)],
   };
 }
 
@@ -235,13 +273,17 @@ function numpadSection(os: LayoutOs): KeyboardSection {
   };
 }
 
-/** Build a layout: full-size (104 on ANSI Windows), tenkeyless or laptop; ANSI or ISO; Windows or Mac. */
+/**
+ * Build a layout: full-size (104 on ANSI Windows), tenkeyless, laptop, 75 %, 65 % or 60 %; ANSI
+ * or ISO; Windows or Mac. Compact boards differ between makers, and their Fn key is left out
+ * because it sends no event.
+ */
 export function buildLayout(options: LayoutOptions = {}): KeyboardSection[] {
   const size = options.size ?? "full";
   const standard = options.standard ?? "ansi";
   const os = options.os ?? "win";
   const sections = [mainSection(size, standard, os)];
-  if (size !== "laptop") sections.push(navSection(os));
+  if (size === "full" || size === "tkl") sections.push(navSection(os));
   if (size === "full") sections.push(numpadSection(os));
   return sections;
 }
@@ -283,8 +325,6 @@ export interface PlacedKey extends KeyDefinition {
   y: number;
   w: number;
   h: number;
-  /** Scale of the key's section (the stacked phone layout draws nav and numpad larger) */
-  scale: number;
 }
 
 export interface PlacedLayout {
@@ -292,6 +332,8 @@ export interface PlacedLayout {
   /** Board size in key units */
   width: number;
   height: number;
+  /** Top of the blocks under the main one; null when they stand beside it */
+  lowerY: number | null;
 }
 
 /** Gap between the F-row and the number row, and between blocks, in units. */
@@ -303,13 +345,14 @@ const BLOCK_GAP = 0.5;
  * a proportional keyboard (Backspace 2u, Space 6.25u, ↑ above ↓, tall numpad keys).
  *
  * `stacked` (narrow screens): the navigation cluster and the numpad go under the main
- * block, drawn `lowerScale` times larger so their keys stay legible.
+ * block. Every block keeps the same key unit, so a key is as large there as anywhere.
  */
 export function placeKeys(
   layout: KeyboardSection[] = KEYBOARD_LAYOUT,
-  options: { stacked?: boolean; lowerScale?: number } = {},
+  options: { stacked?: boolean } = {},
 ): PlacedLayout {
-  const rowY = (r: number) => (r === 0 ? 0 : r + ROW_GAP);
+  const compact = layout.some((s) => s.compact);
+  const rowY = (r: number) => (r === 0 || compact ? r : r + ROW_GAP);
   const keys: PlacedKey[] = [];
   const sectionWidth = (s: KeyboardSection) =>
     Math.max(
@@ -323,9 +366,8 @@ export function placeKeys(
   const mainW = main ? sectionWidth(main) : 0;
   const mainH = main ? sectionHeight(main) : 0;
   const stacked = Boolean(options.stacked) && others.length > 0;
-  const scale = stacked ? (options.lowerScale ?? 1.5) : 1;
 
-  const place = (s: KeyboardSection, ox: number, oy: number, sc: number) => {
+  const place = (s: KeyboardSection, ox: number, oy: number) => {
     s.rows.forEach((row, i) => {
       let x = 0;
       const y = rowY((s.startRow ?? 0) + i);
@@ -338,42 +380,42 @@ export function placeKeys(
         keys.push({
           ...key,
           section: s.id,
-          x: ox + x * sc,
-          y: oy + y * sc,
-          w: w * sc,
-          h: span * sc,
-          scale: sc,
+          x: ox + x,
+          y: oy + y,
+          w,
+          h: span,
         });
         x += w;
       }
     });
   };
 
-  if (main) place(main, 0, 0, 1);
+  if (main) place(main, 0, 0);
   let width = mainW;
   let height = mainH;
+  let lowerY: number | null = null;
   if (stacked) {
     let x = 0;
-    const oy = mainH + BLOCK_GAP;
+    lowerY = mainH + BLOCK_GAP;
     let lowerH = 0;
     for (const s of others) {
-      place(s, x, oy, scale);
-      x += (sectionWidth(s) + BLOCK_GAP) * scale;
-      lowerH = Math.max(lowerH, sectionHeight(s) * scale);
+      place(s, x, lowerY);
+      x += sectionWidth(s) + BLOCK_GAP;
+      lowerH = Math.max(lowerH, sectionHeight(s));
     }
-    width = Math.max(width, x - BLOCK_GAP * scale);
-    height = oy + lowerH;
+    width = Math.max(width, x - BLOCK_GAP);
+    height = lowerY + lowerH;
   } else {
     let x = mainW;
     for (const s of others) {
       x += BLOCK_GAP;
-      place(s, x, 0, 1);
+      place(s, x, 0);
       x += sectionWidth(s);
       height = Math.max(height, sectionHeight(s));
     }
     width = x;
   }
-  return { keys, width, height };
+  return { keys, width, height, lowerY };
 }
 
 /** Words used to build unique key names for the untested list. */
@@ -480,8 +522,11 @@ export function summarizeProgress(
   pressedCodes: Iterable<string>,
   layout: KeyboardSection[] = KEYBOARD_LAYOUT,
   words: KeyNameWords = EN_KEY_WORDS,
+  /** Keys the user's keyboard does not have: left out of the count */
+  excluded: Iterable<string> = [],
 ): KeyboardProgress {
   const pressed = new Set(pressedCodes ?? []);
+  const skip = new Set(excluded);
   const remaining: string[] = [];
   const remainingCodes: string[] = [];
   let tested = 0;
@@ -490,6 +535,7 @@ export function summarizeProgress(
   for (const section of layout) {
     for (const row of section.rows) {
       for (const key of row.keys) {
+        if (skip.has(key.code)) continue;
         total++;
         if (pressed.has(key.code)) tested++;
         else {
@@ -508,22 +554,6 @@ export function summarizeProgress(
     remainingCodes,
     complete: total > 0 && tested === total,
   };
-}
-
-/**
- * Chatter (switch bounce): a fresh keydown of the same key that comes less than
- * `thresholdMs` after its keyup. Auto-repeat (`repeat`) is never chatter, and a
- * key with no earlier keyup cannot chatter.
- */
-export function isChatter(
-  lastUpAt: number | undefined,
-  downAt: number,
-  thresholdMs: number,
-  repeat = false,
-): boolean {
-  if (repeat || lastUpAt === undefined || !Number.isFinite(lastUpAt)) return false;
-  const gap = downAt - lastUpAt;
-  return gap >= 0 && gap < thresholdMs;
 }
 
 /**
@@ -548,29 +578,47 @@ export function isAltGrPair(ctrl: KeyStamp, next: KeyStamp): boolean {
   return Number.isFinite(gap) && gap >= 0 && gap <= ALTGR_PAIR_MS;
 }
 
-const MODIFIER_CODES = new Set([
-  "ShiftLeft",
-  "ShiftRight",
-  "ControlLeft",
-  "ControlRight",
-  "AltLeft",
-  "AltRight",
-  "MetaLeft",
-  "MetaRight",
-]);
-
-/** True for Shift, Ctrl, Alt and Win/Cmd on either side. */
-export function isModifierCode(code: string): boolean {
-  return MODIFIER_CODES.has(code);
+/**
+ * What an off-layout key says about the chosen layout: "iso" — the extra key next to the left
+ * Shift; "numlock" — numpad codes from a board without a numpad (a laptop's Num Lock layer);
+ * "full" — a key only a bigger layout has.
+ */
+export function suggestLayout(
+  code: string,
+  options: LayoutOptions,
+): "iso" | "numlock" | "full" | null {
+  const size = options.size ?? "full";
+  const standard = options.standard ?? "ansi";
+  const os = options.os ?? "win";
+  if (findKey(code, buildLayout({ size, standard, os }))) return null;
+  if (code === "IntlBackslash") return "iso";
+  if (size === "full") return null;
+  if (/^Numpad/.test(code)) return size === "tkl" ? "full" : "numlock";
+  return findKey(code, buildLayout({ size: "full", standard, os })) ? "full" : null;
 }
 
-/**
- * Keys still held after a keyup. macOS sends no keyup for keys released while Cmd is
- * down, so releasing Cmd also releases every non-modifier key; otherwise only the
- * released key goes.
- */
-export function releaseKey(held: Iterable<string>, code: string): string[] {
-  const rest = [...held].filter((c) => c !== code);
-  if (code === "MetaLeft" || code === "MetaRight") return rest.filter(isModifierCode);
-  return rest;
+export interface LayoutSizeRow {
+  size: LayoutSize;
+  /** Keys that send an event, by standard, on a Windows board */
+  ansi: number;
+  iso: number;
+  /** The same on a Mac board, ANSI */
+  mac: number;
+  /** Codes of the full ANSI Windows layout this one does not have */
+  lacks: string[];
+}
+
+/** Key counts of every layout, counted from the layouts themselves. */
+export function layoutSizeRows(): LayoutSizeRow[] {
+  const full = allKeyCodes();
+  return LAYOUT_SIZES.map((size) => {
+    const own = new Set(allKeyCodes(buildLayout({ size })));
+    return {
+      size,
+      ansi: own.size,
+      iso: allKeyCodes(buildLayout({ size, standard: "iso" })).length,
+      mac: allKeyCodes(buildLayout({ size, os: "mac" })).length,
+      lacks: full.filter((c) => !own.has(c)),
+    };
+  });
 }

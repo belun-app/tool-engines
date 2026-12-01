@@ -13,6 +13,16 @@
  */
 
 import { segmentGraphemes } from "../_graphemes.js";
+import {
+  ABBR_BEFORE,
+  ABBR_CAPITAL,
+  ABBR_MAX,
+  ABBR_MAYBE,
+  ABBR_NUMBER_SIGN,
+  ABBR_TITLE,
+  AFTER_TIME,
+  SENTENCE_OPENERS,
+} from "./_abbreviations.js";
 
 export interface CharacterTally {
   /** Unicode code points. */
@@ -188,26 +198,306 @@ export function countVisibleCharacters(text: string): VisibleCharacters {
   return { characters, charactersNoSpaces: characters - spaces };
 }
 
+/** Scripts written without spaces between words. */
+const UNSPACED =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/gu;
+
+/** Whether most letters of a text belong to a script that puts no spaces between words. */
+export function isUnspacedText(text: string, tally: CharacterTally): boolean {
+  const half = tally.letters / 2;
+  if (tally.letters - tally.latin - tally.cyrillic <= half) return false;
+  let letters = 0;
+  for (const m of text.matchAll(UNSPACED)) {
+    if (/\p{L}/u.test(m[0])) letters++;
+    if (letters > half) return true;
+  }
+  return false;
+}
+
 /** Words are runs of non-whitespace: "state-of-the-art" is one, "1 200" is two. */
 export function splitWords(text: string): string[] {
-  const trimmed = text.trim();
-  return trimmed ? trimmed.split(/\s+/) : [];
+  const out: string[] = [];
+  let from = -1;
+  for (let i = 0; i < text.length; i++) {
+    if (!isSpaceCode(text.charCodeAt(i))) {
+      if (from < 0) from = i;
+    } else if (from >= 0) {
+      out.push(text.slice(from, i));
+      from = -1;
+    }
+  }
+  if (from >= 0) out.push(text.slice(from));
+  return out;
+}
+
+/** A sentence as a range of the text, without the mark that ends it. */
+export interface SentenceRange {
+  start: number;
+  /** End of the sentence text, before its final mark. */
+  end: number;
+}
+
+/** А–я, Ё and ё. */
+const isBasicCyrillic = (c: number) => (c >= 0x410 && c <= 0x44f) || c === 0x401 || c === 0x451;
+/** ASCII and basic Cyrillic letters. */
+const isLetterCode = (c: number) =>
+  (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || isBasicCyrillic(c);
+/** The same and ASCII digits. */
+const isWordCode = (c: number) => (c >= 48 && c <= 57) || isLetterCode(c);
+/** What `\s` matches, by code. */
+const isSpaceCode = (c: number) =>
+  c <= 32
+    ? c === 32 || (c >= 9 && c <= 13)
+    : c === 0xa0 || (c >= 0x1680 && /\s/.test(String.fromCharCode(c)));
+
+const WORD_POINT = /^[\p{L}\p{Nd}]/u;
+
+/**
+ * A word without the marks at both ends ("(don't)," → "don't"). Marks inside are walked once,
+ * so a token like "a", 50,000 hyphens and "b" costs nothing special.
+ */
+export function trimMarks(word: string): string {
+  let from = 0;
+  let to = word.length;
+  while (from < to && !WORD_POINT.test(String.fromCodePoint(word.codePointAt(from) ?? 0))) {
+    from += (word.codePointAt(from) ?? 0) > 0xffff ? 2 : 1;
+  }
+  while (to > from) {
+    const low = word.charCodeAt(to - 1);
+    const pair = low >= 0xdc00 && low <= 0xdfff && to - 2 >= from;
+    if (WORD_POINT.test(word.slice(pair ? to - 2 : to - 1, to))) break;
+    to -= pair ? 2 : 1;
+  }
+  return word.slice(from, to);
+}
+
+/** Full-width, Arabic and Indic marks need no space after them and end a sentence anyway. */
+const TERMINATORS = /[.!?…。！？؟۔।]+/g;
+const CLOSERS = /[»”’"')\]」』）]*/y;
+const SCRIPT_MARK = /[。！？؟۔।]/;
+const BLANK_LINE = /\n[^\S\n]*\n/;
+/** What a price or a quantity starts with ("approx. $5"). */
+const SIGN = /[$€£¥₽№#~≈±%&]/;
+const isLetter = (ch: string) =>
+  isLetterCode(ch.charCodeAt(0)) || (ch > "\x7f" && /\p{L}/u.test(ch));
+const isLower = (ch: string) => ch !== "" && ch === ch.toLowerCase() && ch !== ch.toUpperCase();
+const isUpper = (ch: string) => ch !== "" && ch !== ch.toLowerCase() && ch === ch.toUpperCase();
+const isDigit = (ch: string) => ch >= "0" && ch <= "9";
+
+/** The letters right before position i, at most 8 of them. */
+function wordBefore(text: string, i: number): string {
+  let from = i;
+  while (from > 0 && i - from < 8 && isLetter(text[from - 1])) from--;
+  return text.slice(from, i);
+}
+
+/** Letters with dots between them right before position i ("U.S", "p.m", "Ph.D"), or "". */
+function dottedBefore(text: string, i: number): string {
+  let from = i;
+  while (from > 0 && i - from < 16 && (text[from - 1] === "." || isLetter(text[from - 1]))) from--;
+  const token = text.slice(from, i);
+  return /^\p{L}{1,3}(?:\.\p{L}{1,3})+$/u.test(token) ? token : "";
+}
+
+/** The lower-cased word that starts at position i, at most 12 letters of it. */
+function wordAt(text: string, i: number): string {
+  let to = i;
+  while (to < text.length && to - i < 12 && isLetter(text[to])) to++;
+  return text.slice(i, to).toLowerCase();
+}
+
+/** Where an abbreviation's sentence would go on: past a dash, quotes and brackets. */
+function pastMarks(text: string, i: number): number {
+  let at = i;
+  while (at < text.length && (/[«„“"'([—–-]/.test(text[at]) || isSpaceCode(text.charCodeAt(at)))) {
+    at++;
+  }
+  return at;
+}
+
+const isCapitalCode = (c: number) =>
+  (c >= 65 && c <= 90) || (c >= 0x410 && c <= 0x42f) || c === 0x401;
+
+/** Whether a word longer than any known abbreviation ends at position i. */
+function isLongWordBefore(text: string, i: number): boolean {
+  if (i <= ABBR_MAX) return false;
+  for (let k = 1; k <= ABBR_MAX + 1; k++) if (!isLetterCode(text.charCodeAt(i - k))) return false;
+  return true;
+}
+
+/** Digits right before position i that open a line: the number of a list item. */
+function isListNumber(text: string, i: number): boolean {
+  let from = i;
+  while (from > 0 && isDigit(text[from - 1])) from--;
+  if (from === i || i - from > 3) return false;
+  while (from > 0 && (text[from - 1] === " " || text[from - 1] === "\t")) from--;
+  return from === 0 || text[from - 1] === "\n" || text[from - 1] === "\r";
 }
 
 /**
- * Sentences end at `.`, `!`, `?` and the ellipsis character `…` (Word's autocorrect
- * turns "..." into it); a run of them is one boundary. A dot between two digits is
- * a decimal point or a version separator, so "3.5 kg" and "1.2.3" never split a
- * sentence. Abbreviations ("Mr.", "т. д.") are still read as endings — the documented
- * limit of the method.
+ * Whether the dot at position `from` after a word (or a dotted group of letters) ends a
+ * sentence; `next` is past the spaces.
  */
+function endsAfterWord(text: string, from: number, to: number, next: number, word: string) {
+  // A blank line ends what an abbreviation stands at the end of.
+  if (BLANK_LINE.test(text.slice(to, Math.min(next, to + 200)))) return true;
+  const at = pastMarks(text, next);
+  const first = text[at] ?? "";
+  const goesOn = isLower(first) || isDigit(first) || SIGN.test(first);
+  const opens = () => SENTENCE_OPENERS.has(wordAt(text, at));
+  const lower = word.toLowerCase();
+
+  const dotted =
+    word.length <= 3 && text[from - word.length - 1] === "." && dottedBefore(text, from);
+  if (dotted) {
+    if (/^(?:e\.g|i\.e)$/i.test(dotted)) return false;
+    if (goesOn) return false;
+    if (/^[ap]\.m$/i.test(dotted)) return !AFTER_TIME.has(wordAt(text, at));
+    // "the U.S. Army", "J.R.R. Tolkien" against "in the U.S. He came back"
+    if (isUpper(word)) return isUpper(first) ? opens() : true;
+    return true;
+  }
+  if (word.length === 1) {
+    // An initial ("А. С. Пушкин"); the pronoun I is not one.
+    if (isUpper(word)) return word === "I" || !(isUpper(first) || isLower(first));
+    // "Roe v. Wade"
+    if (word === "v") return false;
+    // «г. Москва» against «в 2020 г. Потом…»: a year has a number before it.
+    if (lower === "г" && !/[\dIVXLC]\s*$/.test(text.slice(Math.max(0, from - 6), from - 1))) {
+      return false;
+    }
+    return !goesOn;
+  }
+  if (ABBR_BEFORE.has(lower)) return false;
+  if (word === "Ph" && next === to) return first !== "D";
+  if (ABBR_MAYBE.has(lower)) return !goesOn;
+  const digit = isDigit(first) || first === "#" || first === "№";
+  if (digit && ABBR_NUMBER_SIGN.has(lower)) return false;
+  if (isUpper(word[0])) {
+    if (ABBR_TITLE.has(lower)) return !(goesOn || (isUpper(first) && !opens()));
+    if (ABBR_CAPITAL.has(lower)) return !goesOn;
+  }
+  return true;
+}
+
+/** Whether the run of marks text[from, to) ends a sentence; `after` is past closing quotes. */
+function endsSentence(text: string, from: number, to: number, after: number): boolean {
+  let next = after;
+  if (
+    to === from + 1 &&
+    after === to &&
+    text.charCodeAt(from) === 46 &&
+    isSpaceCode(text.charCodeAt(to)) &&
+    isCapitalCode(text.charCodeAt(to + 1)) &&
+    isLongWordBefore(text, from)
+  ) {
+    return true;
+  }
+  while (next < text.length && isSpaceCode(text.charCodeAt(next))) next++;
+  if (next >= text.length) return true;
+  const ch = text[next];
+  if (SCRIPT_MARK.test(text[from])) {
+    // 「何？」と言った: the sentence goes on after the quoted speech.
+    return after === to || next > after || !isLetter(ch);
+  }
+  // "3.5", "belun.app", "page?id=1": a mark inside a word. "пришёл.Она" is a lost space.
+  if (next === after) {
+    if (isDigit(ch) || isLower(ch)) return false;
+    // "U.S.-based", "Ph.D.-level"
+    if (ch === "-" && after === to && isLetter(text[next + 1] ?? "")) return false;
+    if (!isLetter(ch)) return /[«„“"(—–-]/.test(ch);
+  }
+  // What the next sentence would open with, past an opening quote or bracket.
+  let opening = next;
+  while (opening < text.length && /[«„“"'([]/.test(text[opening])) opening++;
+  const first = text[opening] ?? "";
+
+  const run = text.slice(from, to);
+  const mark = run[0];
+  if (mark === "…" || run.startsWith("..")) return !isLower(first);
+
+  if (mark === "!" || mark === "?") {
+    // «Куда?» — спросил он. / "Why?" she asked.
+    const dash = /^[—–-]\s*(\S)/.exec(text.slice(next, next + 6));
+    if (dash) return !isLower(dash[1]);
+    return !(after > to && isLower(first));
+  }
+
+  const word = wordBefore(text, from);
+  if (word === "") return !isListNumber(text, from);
+  return endsAfterWord(text, from, to, next, word);
+}
+
+/**
+ * Sentences end at `.`, `!`, `?` and the ellipsis character `…`; a run of them is one
+ * boundary. Not a boundary: a dot inside a number, a version or an address ("3.5 kg",
+ * "belun.app"), after the number of a list item, after an initial ("А. С. Пушкин") or a
+ * common Russian or English abbreviation ("т. д.", "ул.", "Dr."), an ellipsis followed by a
+ * lower-case letter, and the mark of quoted speech the author's words continue («Куда?» —
+ * спросил он). An abbreviation followed by a capital letter ("и т. д. Потом…") ends one, and
+ * after "U.S." or a title the word that follows decides: "the U.S. Army" goes on, "in the U.S.
+ * He came" does not.
+ */
+export function findSentences(text: string): SentenceRange[] {
+  const out: SentenceRange[] = [];
+  let start = 0;
+  let hasText = false;
+  const push = (end: number) => {
+    if (!hasText) return;
+    let from = start;
+    while (from < end && isSpaceCode(text.charCodeAt(from))) from++;
+    let to = end;
+    while (to > from && isSpaceCode(text.charCodeAt(to - 1))) to--;
+    if (to > from) out.push({ start: from, end: to });
+  };
+  // A piece without a letter or a digit is not a sentence.
+  const look = (from: number, to: number) => {
+    for (let i = from; i < to && !hasText; i++) {
+      const c = text.charCodeAt(i);
+      hasText =
+        isWordCode(c) ||
+        (c > 0x7f && !isBasicCyrillic(c) && /[\p{L}\p{Nd}]/u.test(text.slice(i, i + 2)));
+    }
+  };
+  TERMINATORS.lastIndex = 0;
+  let looked = 0;
+  for (let m = TERMINATORS.exec(text); m; m = TERMINATORS.exec(text)) {
+    const to = m.index + m[0].length;
+    look(looked, m.index);
+    looked = to;
+    let after = to;
+    if (after < text.length && !isSpaceCode(text.charCodeAt(after))) {
+      CLOSERS.lastIndex = to;
+      after = to + (CLOSERS.exec(text)?.[0].length ?? 0);
+    }
+    if (!endsSentence(text, m.index, to, after)) continue;
+    push(m.index);
+    start = after;
+    looked = after;
+    hasText = false;
+    TERMINATORS.lastIndex = after;
+  }
+  look(looked, text.length);
+  push(text.length);
+  return out;
+}
+
+/** The sentences of a text, without their final marks (see {@link findSentences}). */
 export function splitSentences(text: string): string[] {
-  const trimmed = text.trim();
-  if (!trimmed) return [];
-  return trimmed
-    .replace(/(\d)\.(?=\d)/g, "$1")
-    .split(/[.!?…]+/)
-    .filter((s) => s.trim().length > 0);
+  return findSentences(text).map((s) => text.slice(s.start, s.end));
+}
+
+/** How many words {@link splitWords} would find in text[start, end), without making them. */
+export function countWordsIn(text: string, start = 0, end = text.length): number {
+  let words = 0;
+  let inside = false;
+  for (let i = start; i < end; i++) {
+    const c = text.charCodeAt(i);
+    const space = isSpaceCode(c);
+    if (!space && !inside) words++;
+    inside = !space;
+  }
+  return words;
 }
 
 /** Paragraphs are blocks separated by a blank line. */

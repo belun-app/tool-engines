@@ -14,21 +14,24 @@
  */
 
 import {
+  type DecryptOptions,
   type PVal,
   type PageEntry,
   type PdfDocument,
   type PdfInflate,
   buildZip,
   decodeStream,
+  decodeStreamData,
   dictOf,
   formatFileSize,
   intOf,
   nameOf,
+  pageContent,
   pageRotation,
   parseDocument,
 } from "./_pdf-lib.js";
 
-export type { PdfInflate, PdfDocument, ZipEntry } from "./_pdf-lib.js";
+export type { DecryptOptions, PdfInflate, PdfDocument, ZipEntry } from "./_pdf-lib.js";
 export { formatFileSize, buildZip } from "./_pdf-lib.js";
 
 type PDict = Extract<PVal, { k: "dict" }>;
@@ -51,6 +54,8 @@ export interface GlyphRun {
   c: string;
   /** Offset along the baseline, in the run's text space. */
   x: number;
+  /** Advance width in the same units. Text mode only. */
+  w?: number;
 }
 
 export type ImageSource =
@@ -93,8 +98,24 @@ export type RenderOp =
       stroke: string | null;
       alpha: number;
       glyphs: GlyphRun[];
+      /** /BaseFont of the run's font, without the subset prefix. Text mode only. */
+      fontName?: string;
+      /** Invisible text (render mode 3 or 7), such as the OCR layer of a scan. Text mode only. */
+      hidden?: boolean;
+      /**
+       * Marked content the text belongs to: "12" for MCID 12 of the page, "8:12" for MCID 12 of
+       * form object 8. Text mode only.
+       */
+      mark?: string;
     }
-  | { t: "image"; m: Matrix; alpha: number; image: ImageSource };
+  | {
+      t: "image";
+      m: Matrix;
+      alpha: number;
+      image: ImageSource;
+      /** Object number of the image, so a picture drawn twice is recognised. Text mode only. */
+      ref?: number;
+    };
 
 export interface RenderedPage {
   index: number;
@@ -104,6 +125,29 @@ export interface RenderedPage {
   ops: RenderOp[];
   /** True when the page produced no drawing operations at all. */
   blank: boolean;
+  /** Parts of the page (content streams, forms, objects) that could not be decoded. */
+  lostParts: number;
+  /** Glyphs whose code maps to no character (text mode only). */
+  lostGlyphs?: number;
+  /** Images in a compression this reader cannot decode (text mode only). */
+  skippedImages?: number;
+}
+
+/** What {@link renderPage} collects beyond a plain picture of the page. */
+export interface RenderOptions {
+  /**
+   * Collect text for extraction: spaces, advance widths, font names, invisible text and the
+   * glyphs of symbol fonts are kept. Draw the result with the `hidden` runs left out.
+   */
+  text?: boolean;
+  /** Set to false to leave images undecoded and out of the display list. */
+  images?: boolean;
+  /** Unicode for a glyph name the built-in short list does not know. */
+  glyphName?: (name: string) => string | null;
+  /** Character for a code of a font that says nothing about its encoding. */
+  builtinEncoding?: (fontName: string) => Map<number, string> | null;
+  /** Pass the same map for every page of a document and each font is read only once. */
+  fontCache?: Map<object, unknown>;
 }
 
 export interface Viewport {
@@ -536,6 +580,14 @@ interface FontInfo {
   fallbackWidths: number[];
   /** Icon and dingbat fonts render as gibberish with a substitute face, so we skip them. */
   skip: boolean;
+  /** /BaseFont without the subset prefix. */
+  name: string;
+  /** Symbol, Wingdings and similar: codes are pictures, not letters. */
+  symbolic: boolean;
+  macRoman: boolean;
+  /** Type 3 widths are in glyph space; this brings them to the usual 1/1000 em. */
+  widthScale: number;
+  builtin: Map<number, string> | null;
 }
 
 const DEFAULT_FONT: FontInfo = {
@@ -549,6 +601,11 @@ const DEFAULT_FONT: FontInfo = {
   defaultWidth: 500,
   fallbackWidths: HELVETICA_WIDTHS,
   skip: false,
+  name: "Helvetica",
+  symbolic: false,
+  macRoman: false,
+  widthScale: 1,
+  builtin: null,
 };
 
 function classifyFont(baseFont: string, flags: number, italicAngle: number) {
@@ -567,9 +624,16 @@ function classifyFont(baseFont: string, flags: number, italicAngle: number) {
     fallbackWidths = TIMES_WIDTHS;
   }
 
+  // Abbreviated weights: NimbusRomNo9L-Medi, HelveticaNeueLTStd-BdIt, CMBX10.
   const weight =
-    /bold|black|heavy|semibold|demi/.test(lower) || (flags & 0x40000) !== 0 ? "bold" : "normal";
-  const style = /italic|oblique/.test(lower) || italicAngle !== 0 ? "italic" : "normal";
+    /bold|black|heavy|semibold|demi|medi(ital)?$|-(bd|blk|hv)|^cmbx|^sfbx/.test(lower) ||
+    (flags & 0x40000) !== 0
+      ? "bold"
+      : "normal";
+  const style =
+    /italic|oblique|-(bd|blk|hv|md|lt)?(it|obl)$|^cmti|^cmsl|^cmmi/.test(lower) || italicAngle !== 0
+      ? "italic"
+      : "normal";
   const skip = /symbol|dingbat|wingding|webding|fontawesome|glyphicon|icomoon/.test(lower);
 
   return { family, weight, style, fallbackWidths, skip };
@@ -616,6 +680,27 @@ function winAnsiChar(code: number): string {
   if (code >= 0xa0 && code <= 0xff) return String.fromCharCode(code);
   return "";
 }
+
+/** MacRomanEncoding, codes 0x80-0xFF (older macOS and InDesign exports). */
+const MAC_ROMAN_HIGH =
+  "ÄÅÇÉÑÖÜáàâäãåçéèêëíìîïñóòôöõúùûü†°¢£§•¶ß®©™´¨≠ÆØ∞±≤≥¥µ∂∑∏π∫ªºΩæø" +
+  "¿¡¬√ƒ≈∆«»… ÀÃÕŒœ–—“”‘’÷◊ÿŸ⁄€‹›ﬁﬂ‡·‚„‰ÂÊÁËÈÍÎÏÌÓÔ�ÒÚÛÙıˆ˜¯˘˙˚¸˝˛ˇ";
+
+/** Bullets as Symbol and Wingdings number them; Word writes these for its default lists. */
+const SYMBOL_BULLETS: Record<number, string> = {
+  108: "●",
+  110: "■",
+  113: "❑",
+  117: "◆",
+  118: "❖",
+  159: "•",
+  167: "▪",
+  168: "◻",
+  183: "•",
+  216: "➢",
+  224: "→",
+  252: "✓",
+};
 
 /** The handful of glyph names worth resolving without shipping the full Adobe glyph list. */
 const GLYPH_NAMES: Record<string, string> = {
@@ -667,6 +752,9 @@ function utf16beToString(hex: string): string {
   return s;
 }
 
+/** Font subtypes whose codes are one byte, whatever their ToUnicode map looks like. */
+const SIMPLE_FONT = new Set(["TrueType", "Type1", "MMType1", "Type3"]);
+
 function parseToUnicode(text: string): { map: Map<number, string>; twoByte: boolean } {
   const map = new Map<number, string>();
   let twoByte = false;
@@ -686,7 +774,7 @@ function parseToUnicode(text: string): { map: Map<number, string>; twoByte: bool
     }
   }
   for (const block of text.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
-    const re = /<([0-9A-Fa-f]+)>\s+<([0-9A-Fa-f]+)>\s+(?:<([0-9A-Fa-f]+)>|\[([\s\S]*?)\])/g;
+    const re = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:<([0-9A-Fa-f]+)>|\[([\s\S]*?)\])/g;
     let e: RegExpExecArray | null = re.exec(block[1]);
     while (e !== null) {
       const lo = parseHexCode(e[1]);
@@ -707,203 +795,6 @@ function parseToUnicode(text: string): { map: Map<number, string>; twoByte: bool
     }
   }
   return { map, twoByte };
-}
-
-/* ------------------------------------------------------------------ *
- * Stream filters the shared core does not cover
- * ------------------------------------------------------------------ */
-
-function filterNames(d: PDict): string[] {
-  const f = d.v.get("Filter");
-  if (!f) return [];
-  if (f.k === "name") return [f.v];
-  if (f.k === "arr")
-    return f.v.filter((x): x is Extract<PVal, { k: "name" }> => x.k === "name").map((x) => x.v);
-  return [];
-}
-
-function decodeAscii85(data: Uint8Array): Uint8Array {
-  const out: number[] = [];
-  let tuple = 0;
-  let count = 0;
-  for (let i = 0; i < data.length; i++) {
-    const c = data[i];
-    if (c === 0x7e) break; // "~>"
-    if (isWsByte(c)) continue;
-    if (c === 0x7a && count === 0) {
-      out.push(0, 0, 0, 0);
-      continue;
-    }
-    if (c < 0x21 || c > 0x75) continue;
-    tuple = tuple * 85 + (c - 0x21);
-    count++;
-    if (count === 5) {
-      out.push((tuple >>> 24) & 0xff, (tuple >>> 16) & 0xff, (tuple >>> 8) & 0xff, tuple & 0xff);
-      tuple = 0;
-      count = 0;
-    }
-  }
-  if (count > 0) {
-    for (let i = count; i < 5; i++) tuple = tuple * 85 + 84;
-    const bytes = [
-      (tuple >>> 24) & 0xff,
-      (tuple >>> 16) & 0xff,
-      (tuple >>> 8) & 0xff,
-      tuple & 0xff,
-    ];
-    for (let i = 0; i < count - 1; i++) out.push(bytes[i]);
-  }
-  return Uint8Array.from(out);
-}
-
-function decodeAsciiHex(data: Uint8Array): Uint8Array {
-  const out: number[] = [];
-  let hi = -1;
-  for (let i = 0; i < data.length; i++) {
-    const c = data[i];
-    if (c === 0x3e) break;
-    const v = hexVal(c);
-    if (v < 0) continue;
-    if (hi < 0) hi = v;
-    else {
-      out.push((hi << 4) | v);
-      hi = -1;
-    }
-  }
-  if (hi >= 0) out.push(hi << 4);
-  return Uint8Array.from(out);
-}
-
-function decodeRunLength(data: Uint8Array): Uint8Array {
-  const out: number[] = [];
-  let i = 0;
-  while (i < data.length) {
-    const len = data[i++];
-    if (len === 128) break;
-    if (len < 128) {
-      for (let k = 0; k <= len && i < data.length; k++) out.push(data[i++]);
-    } else {
-      const b = data[i++];
-      for (let k = 0; k < 257 - len; k++) out.push(b);
-    }
-  }
-  return Uint8Array.from(out);
-}
-
-/** LZW as used by PDF (variable code width, early change by default). */
-function decodeLzw(data: Uint8Array, earlyChange: number): Uint8Array {
-  const out: number[] = [];
-  const dict: number[][] = [];
-  const reset = () => {
-    dict.length = 0;
-    for (let i = 0; i < 256; i++) dict.push([i]);
-    dict.push([]); // 256 clear
-    dict.push([]); // 257 eod
-  };
-  reset();
-
-  let codeWidth = 9;
-  let prev: number[] | null = null;
-  let bitBuf = 0;
-  let bitCount = 0;
-
-  for (let i = 0; i <= data.length; i++) {
-    if (i < data.length) {
-      bitBuf = (bitBuf << 8) | data[i];
-      bitCount += 8;
-    } else if (bitCount < codeWidth) {
-      break;
-    }
-    while (bitCount >= codeWidth) {
-      const code = (bitBuf >> (bitCount - codeWidth)) & ((1 << codeWidth) - 1);
-      bitCount -= codeWidth;
-
-      if (code === 256) {
-        reset();
-        codeWidth = 9;
-        prev = null;
-        continue;
-      }
-      if (code === 257) return Uint8Array.from(out);
-
-      let entry: number[];
-      if (code < dict.length && dict[code].length > 0) entry = dict[code];
-      else if (code < 256) entry = [code];
-      else if (prev) entry = [...prev, prev[0]];
-      else return Uint8Array.from(out);
-
-      for (const b of entry) out.push(b);
-      if (prev) dict.push([...prev, entry[0]]);
-      prev = entry;
-
-      const limit = dict.length + earlyChange;
-      if (limit >= 512 && codeWidth === 9) codeWidth = 10;
-      else if (limit >= 1024 && codeWidth === 10) codeWidth = 11;
-      else if (limit >= 2048 && codeWidth === 11) codeWidth = 12;
-    }
-  }
-  return Uint8Array.from(out);
-}
-
-function applyPredictor(
-  data: Uint8Array,
-  predictor: number,
-  colors: number,
-  bpc: number,
-  columns: number,
-): Uint8Array | null {
-  if (predictor < 2) return data;
-  // /Colors and /Columns come straight from the file: positive integers only, and a row is
-  // never allocated before it is known to fit the data, or a hostile /Columns would make
-  // this allocate gigabytes for a few bytes of input.
-  if (!Number.isInteger(colors) || colors < 1 || colors > 32) return null;
-  if (bpc !== 1 && bpc !== 2 && bpc !== 4 && bpc !== 8 && bpc !== 16) return null;
-  if (!Number.isInteger(columns) || columns < 1) return null;
-  const bpp = Math.max(1, Math.ceil((colors * bpc) / 8));
-  const rowLen = Math.ceil((colors * bpc * columns) / 8);
-
-  if (predictor === 2) {
-    if (bpc !== 8) return data;
-    const out = new Uint8Array(data);
-    const rows = Math.floor(out.length / rowLen);
-    for (let r = 0; r < rows; r++) {
-      const base = r * rowLen;
-      for (let i = bpp; i < rowLen; i++)
-        out[base + i] = (out[base + i] + out[base + i - bpp]) & 0xff;
-    }
-    return out;
-  }
-
-  const rows = Math.floor(data.length / (rowLen + 1));
-  if (rows === 0) return new Uint8Array(0);
-  const out = new Uint8Array(rows * rowLen);
-  let prev = new Uint8Array(rowLen);
-  for (let r = 0; r < rows; r++) {
-    const tag = data[r * (rowLen + 1)];
-    const src = data.subarray(r * (rowLen + 1) + 1, r * (rowLen + 1) + 1 + rowLen);
-    const row = new Uint8Array(rowLen);
-    for (let i = 0; i < rowLen; i++) {
-      const raw = src[i];
-      const left = i >= bpp ? row[i - bpp] : 0;
-      const up = prev[i];
-      const upLeft = i >= bpp ? prev[i - bpp] : 0;
-      let value: number;
-      if (tag === 1) value = raw + left;
-      else if (tag === 2) value = raw + up;
-      else if (tag === 3) value = raw + ((left + up) >> 1);
-      else if (tag === 4) {
-        const p = left + up - upLeft;
-        const pa = Math.abs(p - left);
-        const pb = Math.abs(p - up);
-        const pc = Math.abs(p - upLeft);
-        value = raw + (pa <= pb && pa <= pc ? left : pb <= pc ? up : upLeft);
-      } else value = raw;
-      row[i] = value & 0xff;
-    }
-    out.set(row, r * rowLen);
-    prev = row;
-  }
-  return out;
 }
 
 /* ------------------------------------------------------------------ *
@@ -943,17 +834,31 @@ class PageRenderer {
   ops: RenderOp[] = [];
   private objects: Map<number, PVal>;
   private inflate: PdfInflate;
-  private fontCache = new Map<string, FontInfo>();
+  /** Keyed by the font's dictionary: two forms may use one resource name for two fonts. */
+  private fontCache: Map<object, unknown>;
   private truncated = false;
+  lostGlyphs = 0;
+  skippedImages = 0;
+  lostParts = 0;
+  /** Marked content around the current operator, innermost last. */
+  private marks: string[] = [];
+  /** Object number of the form being run; 0 on the page itself. */
+  private formNumber = 0;
 
-  constructor(doc: PdfDocument, inflate: PdfInflate) {
+  constructor(
+    private doc: PdfDocument,
+    inflate: PdfInflate,
+    private options: RenderOptions = {},
+  ) {
     this.objects = doc.objects;
     this.inflate = inflate;
+    this.fontCache = options.fontCache ?? new Map();
   }
 
   private resolve(v: PVal | undefined): PVal | undefined {
     let cur = v;
     for (let i = 0; i < 32 && cur?.k === "ref"; i++) cur = this.objects.get(cur.n);
+    if (!cur && v && this.doc.lostObjects) this.lostParts++;
     return cur;
   }
 
@@ -1015,7 +920,8 @@ class PageRenderer {
         const lookup = this.resolve(v.v[3]);
         let raw: Uint8Array | null = null;
         if (lookup?.k === "str") raw = lookup.v;
-        else if (lookup?.k === "stream") raw = await decodeStream(lookup, this.inflate);
+        else if (lookup?.k === "stream")
+          raw = await decodeStream(lookup, this.inflate, this.objects);
         const baseComponents = base.kind === "cmyk" ? 4 : base.kind === "gray" ? 1 : 3;
         return {
           kind: "indexed",
@@ -1032,15 +938,11 @@ class PageRenderer {
 
   /* ---------------- fonts ---------------- */
 
-  private async loadFont(key: string, fontRef: PVal | undefined): Promise<FontInfo> {
-    const cached = this.fontCache.get(key);
-    if (cached) return cached;
-
+  private async loadFont(fontRef: PVal | undefined): Promise<FontInfo> {
     const font = dictOf(this.resolve(fontRef));
-    if (!font) {
-      this.fontCache.set(key, DEFAULT_FONT);
-      return DEFAULT_FONT;
-    }
+    if (!font) return DEFAULT_FONT;
+    const cached = this.fontCache.get(font) as FontInfo | undefined;
+    if (cached) return cached;
 
     const subtype = nameOf(font, "Subtype");
     const isType0 = subtype === "Type0";
@@ -1065,18 +967,19 @@ class PageRenderer {
     let twoByte = isType0;
     const tu = this.resolve(font.v.get("ToUnicode"));
     if (tu?.k === "stream") {
-      const data = await decodeStream(tu, this.inflate);
+      const data = await decodeStream(tu, this.inflate, this.objects);
       if (data) {
         try {
           const parsed = parseToUnicode(latin1(data, 0, data.length));
           if (parsed.map.size > 0) {
             toUnicode = parsed.map;
-            twoByte = twoByte || parsed.twoByte;
+            // Only composite fonts have two-byte codes; some writers pad a simple font's CMap.
+            if (!SIMPLE_FONT.has(subtype ?? "")) twoByte = twoByte || parsed.twoByte;
           }
         } catch {
           /* malformed CMap — fall back to the encoding */
         }
-      }
+      } else if (isType0) this.lostParts++; // without it the codes of this font say nothing
     }
 
     // /Differences remaps individual codes to glyph names for simple fonts.
@@ -1136,6 +1039,10 @@ class PageRenderer {
       }
     }
 
+    const fontMatrix = this.resolve(font.v.get("FontMatrix"));
+    const matrixX = fontMatrix?.k === "arr" ? this.resolve(fontMatrix.v[0]) : undefined;
+    const encodingName = encoding?.k === "name" ? encoding.v : nameOf(encDict, "BaseEncoding");
+
     const info: FontInfo = {
       family: classified.family,
       weight: classified.weight,
@@ -1147,8 +1054,16 @@ class PageRenderer {
       defaultWidth: defaultWidth || (isType0 ? 1000 : 0),
       fallbackWidths: classified.fallbackWidths,
       skip: classified.skip || subtype === "Type3",
+      name: baseName.replace(/^[A-Z]{6}\+/, ""),
+      symbolic: classified.skip,
+      macRoman: encodingName === "MacRomanEncoding",
+      widthScale: subtype === "Type3" && matrixX?.k === "num" ? Math.abs(matrixX.v) * 1000 : 1,
+      builtin:
+        toUnicode || encoding || !descriptor
+          ? null
+          : (this.options.builtinEncoding?.(baseName.replace(/^[A-Z]{6}\+/, "")) ?? null),
     };
-    this.fontCache.set(key, info);
+    this.fontCache.set(font, info);
     return info;
   }
 
@@ -1160,17 +1075,26 @@ class PageRenderer {
     if (font.differences) {
       const name = font.differences.get(code);
       if (name) {
-        const ch = glyphNameToChar(name);
+        const ch = glyphNameToChar(name) ?? this.options.glyphName?.(name) ?? null;
         if (ch !== null) return ch;
+        // A name that means nothing ("g123"): the code is not a letter either in these fonts.
+        if (this.options.text && font.skip) return "";
       }
     }
     if (font.twoByte) return "";
+    const own = font.builtin?.get(code);
+    if (own !== undefined) return own;
+    if (this.options.text) {
+      if (font.symbolic) return SYMBOL_BULLETS[code] ?? (code === 32 ? " " : "");
+      if (font.skip && !font.differences) return "";
+    }
+    if (font.macRoman && code >= 0x80) return MAC_ROMAN_HIGH[code - 0x80] ?? "";
     return winAnsiChar(code);
   }
 
   private widthFor(font: FontInfo, code: number, ch: string): number {
     const explicit = font.widths.get(code);
-    if (explicit !== undefined) return explicit;
+    if (explicit !== undefined) return explicit * font.widthScale;
     if (font.defaultWidth > 0) return font.defaultWidth;
     const point = ch.charCodeAt(0);
     if (point >= 32 && point <= 126) return font.fallbackWidths[point - 32];
@@ -1180,56 +1104,14 @@ class PageRenderer {
   /* ---------------- images ---------------- */
 
   private async imageBytes(stream: PStream): Promise<{ data: Uint8Array; jpeg: boolean } | null> {
-    const filters = filterNames(stream.d);
-    if (filters.length === 0) return { data: stream.raw, jpeg: false };
-
-    const last = filters[filters.length - 1];
-    if (last === "JPXDecode" || last === "JBIG2Decode" || last === "CCITTFaxDecode") return null;
-    if (last === "DCTDecode" || last === "DCT") {
-      // A DCT image is handed to the browser untouched; only a leading ASCII armour matters.
-      let data = stream.raw;
-      for (const f of filters.slice(0, -1)) {
-        if (f === "ASCII85Decode" || f === "A85") data = decodeAscii85(data);
-        else if (f === "ASCIIHexDecode" || f === "AHx") data = decodeAsciiHex(data);
-        else return null;
-      }
+    const decoded = await decodeStreamData(stream, this.inflate, this.objects);
+    if (!decoded) return null;
+    const { data, rest } = decoded;
+    if (rest.length === 0) return { data, jpeg: false };
+    // A JPEG is handed to the browser; JPX, JBIG2 and CCITT fax images cannot be drawn.
+    if (rest.length === 1 && (rest[0] === "DCTDecode" || rest[0] === "DCT"))
       return { data, jpeg: true };
-    }
-
-    let data = stream.raw;
-    for (const f of filters) {
-      if (f === "FlateDecode" || f === "Fl") {
-        try {
-          data = await this.inflate(data);
-        } catch {
-          return null;
-        }
-      } else if (f === "LZWDecode" || f === "LZW") {
-        const parms = dictOf(this.resolve(stream.d.v.get("DecodeParms") ?? stream.d.v.get("DP")));
-        data = decodeLzw(data, intOf(parms, "EarlyChange") ?? 1);
-      } else if (f === "ASCII85Decode" || f === "A85") data = decodeAscii85(data);
-      else if (f === "ASCIIHexDecode" || f === "AHx") data = decodeAsciiHex(data);
-      else if (f === "RunLengthDecode" || f === "RL") data = decodeRunLength(data);
-      else return null;
-    }
-
-    const parmsVal = this.resolve(stream.d.v.get("DecodeParms") ?? stream.d.v.get("DP"));
-    const parms = dictOf(
-      parmsVal?.k === "arr" ? this.resolve(parmsVal.v[parmsVal.v.length - 1]) : parmsVal,
-    );
-    const predictor = intOf(parms, "Predictor") ?? 1;
-    if (predictor > 1) {
-      const predicted = applyPredictor(
-        data,
-        predictor,
-        intOf(parms, "Colors") ?? 1,
-        intOf(parms, "BitsPerComponent") ?? 8,
-        intOf(parms, "Columns") ?? 1,
-      );
-      if (!predicted) return null;
-      data = predicted;
-    }
-    return { data, jpeg: false };
+    return null;
   }
 
   /** Reads one sample of `bpc` bits from a packed, row-aligned buffer. */
@@ -1491,7 +1373,9 @@ class PageRenderer {
 
     const showText = (bytes: Uint8Array, adjustments: Array<{ at: number; by: number }> = []) => {
       const font = gs.font ?? DEFAULT_FONT;
-      if (font.skip || gs.renderMode === 3 || gs.renderMode === 7) {
+      const forText = this.options.text === true;
+      const hidden = gs.renderMode === 3 || gs.renderMode === 7;
+      if (!forText && (font.skip || hidden)) {
         // Invisible text (the OCR layer of a scanned page) still has to advance the matrix.
         tm = mul([1, 0, 0, 1, this.advanceOnly(bytes, gs, font, adjustments), 0], tm);
         return;
@@ -1511,9 +1395,11 @@ class PageRenderer {
         }
         const code = step === 2 ? (bytes[i] << 8) | bytes[i + 1] : bytes[i];
         const ch = this.charFor(font, code);
-        if (ch && ch !== " " && ch !== " ") glyphs.push({ c: ch, x });
-
         const w = this.widthFor(font, code, ch || " ") / 1000;
+        if (forText) {
+          if (ch) glyphs.push({ c: ch, x, w: w * gs.fontSize * gs.hScale });
+          else this.lostGlyphs++;
+        } else if (ch && ch !== " " && ch !== " ") glyphs.push({ c: ch, x });
         const wordSpace = step === 1 && code === 32 ? gs.wordSpacing : 0;
         x += (w * gs.fontSize + gs.charSpacing + wordSpace) * gs.hScale;
         index++;
@@ -1539,6 +1425,8 @@ class PageRenderer {
             gs.renderMode === 1 || gs.renderMode === 2 || gs.renderMode === 5 ? gs.stroke : null,
           alpha: gs.fillAlpha,
           glyphs,
+          ...(forText ? { fontName: font.name, hidden } : {}),
+          ...(forText && this.marks.length ? { mark: this.marks[this.marks.length - 1] } : {}),
         });
       }
       tm = mul([1, 0, 0, 1, x, 0], tm);
@@ -1752,10 +1640,7 @@ class PageRenderer {
           gs.fontSize = num(stack.length - 1);
           if (nameTok?.t === "name") {
             const fontRes = dictOf(this.resolve(resources?.v.get("Font")));
-            gs.font = await this.loadFont(
-              `${nameTok.v}:${depth}:${fontRes ? "r" : "-"}`,
-              fontRes?.v.get(nameTok.v),
-            );
+            gs.font = await this.loadFont(fontRes?.v.get(nameTok.v));
           }
           break;
         }
@@ -1854,14 +1739,24 @@ class PageRenderer {
           const nameTok = stack[stack.length - 1];
           if (nameTok?.t === "name") {
             const xobjects = dictOf(this.resolve(resources?.v.get("XObject")));
-            const target = this.resolve(xobjects?.v.get(nameTok.v));
+            const entry = xobjects?.v.get(nameTok.v);
+            const target = this.resolve(entry);
             if (target?.k === "stream") {
               const subtype = nameOf(target.d, "Subtype");
               if (subtype === "Image") {
+                if (this.options.images === false) break;
                 const image = await this.decodeImage(target, resources, gs.fill);
-                if (image) this.emit({ t: "image", m: gs.ctm, alpha: gs.fillAlpha, image });
+                const ref = this.options.text && entry?.k === "ref" ? { ref: entry.n } : {};
+                if (image) this.emit({ t: "image", m: gs.ctm, alpha: gs.fillAlpha, image, ...ref });
+                else this.skippedImages++;
               } else if (subtype === "Form") {
+                const open = this.marks;
+                const form = this.formNumber;
+                this.marks = open.slice(-1);
+                this.formNumber = entry?.k === "ref" ? entry.n : 0;
                 await this.runForm(target, resources, gs, depth);
+                this.marks = open;
+                this.formNumber = form;
               }
             }
           }
@@ -1873,14 +1768,36 @@ class PageRenderer {
           break;
         }
 
+        case "BMC":
+          this.marks.push(this.marks[this.marks.length - 1] ?? "");
+          break;
+        case "BDC": {
+          const props = stack[stack.length - 1];
+          let id: number | null = null;
+          if (props?.t === "dict") {
+            const v = props.v.get("MCID");
+            if (v?.t === "num") id = v.v;
+          } else if (props?.t === "name") {
+            // Not `resolve`: a lost property list is not lost content.
+            const look = (v: PVal | undefined) => (v?.k === "ref" ? this.objects.get(v.n) : v);
+            const list = dictOf(look(resources?.v.get("Properties")));
+            const v = look(dictOf(look(list?.v.get(props.v)))?.v.get("MCID"));
+            if (v?.k === "num") id = v.v;
+          }
+          const outer = this.marks[this.marks.length - 1] ?? "";
+          const own = this.formNumber ? `${this.formNumber}:${id}` : String(id);
+          this.marks.push(id === null ? outer : own);
+          break;
+        }
+        case "EMC":
+          this.marks.pop();
+          break;
+
         case "sh":
         case "BX":
         case "EX":
         case "MP":
         case "DP":
-        case "BMC":
-        case "BDC":
-        case "EMC":
         case "d0":
         case "d1":
         case "ri":
@@ -1921,8 +1838,11 @@ class PageRenderer {
     gs: GState,
     depth: number,
   ): Promise<void> {
-    const content = await decodeStream(form, this.inflate);
-    if (!content) return;
+    const content = await decodeStream(form, this.inflate, this.objects);
+    if (!content) {
+      this.lostParts++;
+      return;
+    }
 
     const inner = cloneState(gs);
     const matrix = this.resolve(form.d.v.get("Matrix"));
@@ -2040,6 +1960,16 @@ class PageRenderer {
           .map((x) => ({ k: "name", v: x.v }) as PVal),
       });
     }
+    const parms = get("DecodeParms", "DP");
+    const parmsDict = (tok: Tok | undefined): PVal => {
+      const out: PDict = { k: "dict", v: new Map() };
+      if (tok?.t === "dict")
+        for (const [key, v] of tok.v) if (v.t === "num") out.v.set(key, { k: "num", v: v.v });
+      return out;
+    };
+    if (parms?.t === "dict") streamDict.v.set("DecodeParms", parmsDict(parms));
+    else if (parms?.t === "arr")
+      streamDict.v.set("DecodeParms", { k: "arr", v: parms.v.map(parmsDict) });
     const cs = get("ColorSpace", "CS");
     if (cs?.t === "name") {
       const expand: Record<string, string> = {
@@ -2051,6 +1981,7 @@ class PageRenderer {
       streamDict.v.set("ColorSpace", { k: "name", v: expand[cs.v] ?? cs.v });
     }
 
+    if (this.options.images === false) return;
     const stream: PStream = { k: "stream", d: streamDict, raw: new Uint8Array(data) };
     const image = await this.decodeImage(stream, resources, gs.fill);
     if (image) this.emit({ t: "image", m: gs.ctm, alpha: gs.fillAlpha, image });
@@ -2062,11 +1993,15 @@ class PageRenderer {
  * ------------------------------------------------------------------ */
 
 /** Parses a PDF once; the returned document is passed back to `renderPage` for each page. */
-export async function openPdf(data: Uint8Array, inflate: PdfInflate): Promise<PdfOpenResult> {
+export async function openPdf(
+  data: Uint8Array,
+  inflate: PdfInflate,
+  decrypt?: DecryptOptions,
+): Promise<PdfOpenResult> {
   if (!data || data.length === 0)
     return { ok: false, error: "empty file", doc: null, pageCount: 0 };
   try {
-    const { doc, error } = await parseDocument(data, inflate);
+    const { doc, error } = await parseDocument(data, inflate, decrypt);
     if (!doc)
       return { ok: false, error: error ?? "could not read this PDF", doc: null, pageCount: 0 };
     return { ok: true, doc, pageCount: doc.pages.length };
@@ -2093,45 +2028,12 @@ function pageBox(entry: PageEntry, objects: Map<number, PVal>): [number, number,
   return [0, 0, 612, 792];
 }
 
-async function contentBytes(
-  entry: PageEntry,
-  objects: Map<number, PVal>,
-  inflate: PdfInflate,
-): Promise<Uint8Array> {
-  const resolve = (v: PVal | undefined): PVal | undefined =>
-    v?.k === "ref" ? objects.get(v.n) : v;
-  const streams: PStream[] = [];
-  const value = resolve(entry.dict.v.get("Contents"));
-  if (value?.k === "stream") streams.push(value);
-  else if (value?.k === "arr") {
-    for (const item of value.v) {
-      const s = resolve(item);
-      if (s?.k === "stream") streams.push(s);
-    }
-  }
-
-  const parts: Uint8Array[] = [];
-  let total = 0;
-  for (const s of streams) {
-    const decoded = await decodeStream(s, inflate);
-    if (!decoded) continue;
-    parts.push(decoded, Uint8Array.from([0x0a]));
-    total += decoded.length + 1;
-  }
-  const joined = new Uint8Array(total);
-  let at = 0;
-  for (const p of parts) {
-    joined.set(p, at);
-    at += p.length;
-  }
-  return joined;
-}
-
 /** Builds the display list for one page. Index is 0-based. */
 export async function renderPage(
   doc: PdfDocument,
   index: number,
   inflate: PdfInflate,
+  options: RenderOptions = {},
 ): Promise<RenderedPage | null> {
   const entry = doc.pages[index];
   if (!entry) return null;
@@ -2139,7 +2041,7 @@ export async function renderPage(
   const viewBox = pageBox(entry, doc.objects);
   const rotate = pageRotation(entry);
 
-  const renderer = new PageRenderer(doc, inflate);
+  const renderer = new PageRenderer(doc, inflate, options);
   const resources =
     dictOf(
       entry.dict.v.get("Resources")?.k === "ref"
@@ -2176,7 +2078,8 @@ export async function renderPage(
   };
 
   try {
-    const content = await contentBytes(entry, doc.objects, inflate);
+    const { bytes: content, lost } = await pageContent(entry, doc.objects, inflate);
+    renderer.lostParts += lost;
     if (content.length > 0) await renderer.run(content, resources, initial, 0);
   } catch {
     /* a broken page yields whatever was drawn before the failure */
@@ -2188,6 +2091,10 @@ export async function renderPage(
     rotate,
     ops: renderer.ops,
     blank: renderer.ops.every((op) => op.t === "save" || op.t === "restore" || op.t === "clip"),
+    lostParts: renderer.lostParts,
+    ...(options.text
+      ? { lostGlyphs: renderer.lostGlyphs, skippedImages: renderer.skippedImages }
+      : {}),
   };
 }
 

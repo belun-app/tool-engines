@@ -1,6 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { scriptedRandom, seededRandom } from "../_random.js";
-import { parseNames, pickNames } from "./random-name-picker.js";
+import {
+  SANTA_MAX,
+  decodeSantaCard,
+  drawSecretSanta,
+  encodeSantaCard,
+  hatDrawSuccess,
+  parseExclusions,
+  parseNames,
+  pickNames,
+  uniqueNames,
+} from "./random-name-picker.js";
 
 function stubUint32(values: number[]) {
   let i = 0;
@@ -113,5 +123,256 @@ describe("pickNames randomness", () => {
       total: 4,
       error: "no-secure-random",
     });
+  });
+});
+
+describe("uniqueNames", () => {
+  it("keeps one entry per person: case, leading @ and extra spaces ignored", () => {
+    expect(
+      uniqueNames(["@Anna_K", "Boris", "anna_k", "Anna_K ", "boris", "Vera  Li", "vera li"]),
+    ).toEqual({
+      names: ["@Anna_K", "Boris", "Vera  Li"],
+      removed: 4,
+    });
+  });
+
+  it("skips blanks and non-strings without counting them as removed", () => {
+    expect(uniqueNames(["A", "", "  ", 5 as unknown as string, "a"])).toEqual({
+      names: ["A"],
+      removed: 1,
+    });
+    expect(uniqueNames(null as unknown as string[])).toEqual({ names: [], removed: 0 });
+  });
+});
+
+describe("parseExclusions", () => {
+  it("reads groups split by dashes, commas, plus and ampersand", () => {
+    expect(
+      parseExclusions("Анна — Борис\nVera, Gleb, Dasha\nEgor + Zhenya\nIlya & Katya\nLev - Mila"),
+    ).toEqual([
+      ["Анна", "Борис"],
+      ["Vera", "Gleb", "Dasha"],
+      ["Egor", "Zhenya"],
+      ["Ilya", "Katya"],
+      ["Lev", "Mila"],
+    ]);
+  });
+
+  it("splits on slash, «и» and «and», keeps hyphenated names whole", () => {
+    expect(
+      parseExclusions("Анна / Борис\nВера и Глеб\nAnn and Bob\nАнна-Мария — Пётр\n\n"),
+    ).toEqual([
+      ["Анна", "Борис"],
+      ["Вера", "Глеб"],
+      ["Ann", "Bob"],
+      ["Анна-Мария", "Пётр"],
+    ]);
+    expect(parseExclusions(7 as unknown as string)).toEqual([]);
+  });
+
+  it("keeps a line it cannot split as one name, so the draw reports it", () => {
+    expect(parseExclusions("Анна-Борис\nAnna Boris")).toEqual([["Анна-Борис"], ["Anna Boris"]]);
+    const r = drawSecretSanta(["Анна", "Борис", "Вера"], { groups: parseExclusions("Анна-Борис") });
+    expect(r).toEqual({ pairs: [], error: "unknown-name", name: "Анна-Борис" });
+  });
+});
+
+describe("drawSecretSanta", () => {
+  const people = ["Anna", "Boris", "Vera", "Gleb", "Dasha", "Egor"];
+
+  function check(
+    pairs: { giver: string; receiver: string }[],
+    names: string[],
+    groups: string[][] = [],
+  ) {
+    expect(pairs.map((p) => p.giver)).toEqual(names);
+    expect([...pairs.map((p) => p.receiver)].sort()).toEqual([...names].sort());
+    for (const p of pairs) {
+      expect(p.receiver).not.toBe(p.giver);
+      for (const g of groups) expect(g.includes(p.giver) && g.includes(p.receiver)).toBe(false);
+    }
+  }
+
+  it("gives everyone one recipient, never themselves (real randomness)", () => {
+    for (let k = 0; k < 200; k++) {
+      const r = drawSecretSanta(people);
+      expect(r.error).toBeUndefined();
+      check(r.pairs, people);
+    }
+  });
+
+  it("keeps couples apart", () => {
+    const groups = [
+      ["Anna", "Boris"],
+      ["Vera", "Gleb"],
+    ];
+    for (let k = 0; k < 200; k++) check(drawSecretSanta(people, { groups }).pairs, people, groups);
+  });
+
+  it("is uniform over all valid assignments (3 people: two cycles, 3 000 draws)", () => {
+    const counts = new Map<string, number>();
+    for (let k = 0; k < 3000; k++) {
+      const key = drawSecretSanta(["A", "B", "C"])
+        .pairs.map((p) => p.receiver)
+        .join("");
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    expect([...counts.keys()].sort()).toEqual(["BCA", "CAB"]);
+    for (const v of counts.values()) {
+      expect(v).toBeGreaterThan(1200);
+      expect(v).toBeLessThan(1800);
+    }
+  });
+
+  it("finds the only valid assignment of a tightly constrained list", () => {
+    // 4 people, two couples: A,B must give to C,D and C,D to A,B.
+    const groups = [
+      ["A", "B"],
+      ["C", "D"],
+    ];
+    for (let k = 0; k < 50; k++)
+      check(drawSecretSanta(["A", "B", "C", "D"], { groups }).pairs, ["A", "B", "C", "D"], groups);
+  });
+
+  it("falls back to a valid matching when random tries keep failing", () => {
+    // A scripted source that always returns 0 makes every Fisher–Yates shuffle the same
+    // rotation; the fallback must still return a valid assignment.
+    const groups = [["P1", "P2", "P3"]];
+    const names = ["P1", "P2", "P3", "Q1", "Q2", "Q3"];
+    const r = drawSecretSanta(names, { groups, rng: () => 0 });
+    expect(r.error).toBeUndefined();
+    check(r.pairs, names, groups);
+  });
+
+  it("reports impossible lists", () => {
+    expect(drawSecretSanta(["A", "B", "C"], { groups: [["A", "B"]] }).error).toBe("impossible");
+    expect(drawSecretSanta(people, { groups: [["Anna", "Boris", "Vera", "Gleb"]] }).error).toBe(
+      "impossible",
+    );
+  });
+
+  it("reports too few, too many, duplicates and unknown names", () => {
+    expect(drawSecretSanta(["A", "B"]).error).toBe("too-few");
+    expect(drawSecretSanta(Array.from({ length: SANTA_MAX + 1 }, (_, i) => `P${i}`)).error).toBe(
+      "too-many",
+    );
+    expect(drawSecretSanta(["Anna", "Boris", "anna "])).toEqual({
+      pairs: [],
+      error: "duplicate",
+      name: "anna",
+    });
+    expect(drawSecretSanta(people, { groups: [["Anna", "Zoe"]] })).toEqual({
+      pairs: [],
+      error: "unknown-name",
+      name: "Zoe",
+    });
+  });
+
+  it("matches exclusion names case-insensitively", () => {
+    const groups = [["anna", "BORIS"]];
+    for (let k = 0; k < 50; k++)
+      check(drawSecretSanta(people, { groups }).pairs, people, [["Anna", "Boris"]]);
+  });
+
+  it("handles the maximum list size quickly", () => {
+    const names = Array.from({ length: SANTA_MAX }, (_, i) => `P${i}`);
+    const t = performance.now();
+    check(drawSecretSanta(names, { rng: seededRandom(3) }).pairs, names);
+    expect(performance.now() - t).toBeLessThan(2000);
+  });
+
+  it("is reproducible with a seed and reports missing Web Crypto", () => {
+    expect(drawSecretSanta(people, { rng: seededRandom(5) })).toEqual(
+      drawSecretSanta(people, { rng: seededRandom(5) }),
+    );
+    vi.stubGlobal("crypto", undefined);
+    expect(drawSecretSanta(people).error).toBe("no-secure-random");
+  });
+});
+
+describe("Santa links", () => {
+  it("round-trips Cyrillic, emoji and a note", () => {
+    const card = { giver: "Анна", receiver: "Борис 🎄", note: "до 1 500 ₽, обмен 27 декабря" };
+    const code = encodeSantaCard(card);
+    expect(code).toMatch(/^1\.[A-Za-z0-9_-]+$/);
+    expect(code).not.toContain("Борис");
+    expect(decodeSantaCard(code)).toEqual(card);
+  });
+
+  it("cuts long names and notes", () => {
+    const d = decodeSantaCard(
+      encodeSantaCard({ giver: "x".repeat(150), receiver: "y", note: "z".repeat(400) }),
+    );
+    expect(d?.giver).toHaveLength(100);
+    expect(d?.note).toHaveLength(300);
+  });
+
+  it("rejects anything that is not a card", () => {
+    const bad = (json: string) => `1.${Buffer.from(json).toString("base64url")}`;
+    for (const code of [
+      "",
+      "2.abc",
+      "1.***",
+      "1.",
+      bad("{}"),
+      bad('["a","b"]'),
+      bad('["a","b",3]'),
+      bad('["","b",""]'),
+      bad(`["${"a".repeat(101)}","b",""]`),
+      `1.${Buffer.from([0xff, 0xfe]).toString("base64url")}`,
+      42 as unknown as string,
+    ]) {
+      expect(decodeSantaCard(code)).toBeNull();
+    }
+  });
+});
+
+describe("hatDrawSuccess", () => {
+  it("equals derangements over n! for small n", () => {
+    // D(n): 0, 1, 2, 9, 44, 265
+    const fact = [1, 1, 2, 6, 24, 120, 720];
+    const d = [1, 0, 1, 2, 9, 44, 265];
+    for (let n = 1; n <= 6; n++) expect(hatDrawSuccess(n)).toBeCloseTo(d[n] / fact[n], 12);
+  });
+
+  it("tends to 1/e and rejects bad input", () => {
+    expect(hatDrawSuccess(20)).toBeCloseTo(1 / Math.E, 12);
+    expect(hatDrawSuccess(0)).toBe(0);
+    expect(hatDrawSuccess(2.5)).toBe(0);
+  });
+});
+
+describe("Santa draw speed and link cuts (review fixes)", () => {
+  it("teams that give only outside the team: valid and fast", () => {
+    const names = Array.from({ length: 30 }, (_, i) => `P${i}`);
+    const groups = [names.slice(0, 10), names.slice(10, 20), names.slice(20)];
+    const t = performance.now();
+    const r = drawSecretSanta(names, { groups });
+    expect(performance.now() - t).toBeLessThan(1000);
+    expect(r.error).toBeUndefined();
+    for (const p of r.pairs) {
+      const team = groups.find((g) => g.includes(p.giver));
+      expect(team?.includes(p.receiver)).toBe(false);
+    }
+  });
+
+  it("does not split an emoji at the length limit", () => {
+    const giver = `${"a".repeat(99)}🎄`;
+    const d = decodeSantaCard(encodeSantaCard({ giver, receiver: "b", note: "" }));
+    expect(d?.giver).toBe("a".repeat(99));
+  });
+});
+
+describe("half-typed exclusion lines", () => {
+  const people = ["Anna", "Boris", "Vera", "Gleb"];
+  it("a line with one person is an error, not silently ignored", () => {
+    expect(drawSecretSanta(people, { groups: parseExclusions("Anna —") })).toEqual({
+      pairs: [],
+      error: "lonely",
+      name: "Anna",
+    });
+    expect(drawSecretSanta(people, { groups: parseExclusions("Anna — anna") }).error).toBe(
+      "lonely",
+    );
   });
 });

@@ -1,7 +1,12 @@
 /**
  * Client-side PDF → Word (.docx) converter.
  *
- * Two independent pieces:
+ * `convertPdf` is the layout-aware converter behind the tool page: it reads each page's display
+ * list (pdf-to-jpg.ts), works out paragraphs, headings, lists, tables, columns, pictures and
+ * running headers (_pdf-page.ts, _pdf-blocks.ts) and writes them as native Word structures
+ * (_docx.ts). `pdfToWord` is the older text-only path: one paragraph per line.
+ *
+ * The text-only path is two independent pieces:
  *   1. A text extractor that parses the PDF object graph, decodes each page's content
  *      streams, and walks the text-showing operators (Tj / TJ / ' / ") while tracking the
  *      text matrix to recover line and paragraph breaks. Font bytes are mapped to Unicode
@@ -14,7 +19,47 @@
  * implemented, exactly like the PDF merger.
  */
 
-export type PdfInflate = (data: Uint8Array) => Promise<Uint8Array>;
+import {
+  type DecryptOptions,
+  type PDict,
+  type PVal,
+  type PdfDocument,
+  type PdfInflate,
+  PdfParser,
+  UNREADABLE_PARTS,
+  decodeStream,
+  dictOf,
+  indexOfSeq,
+  isDelim,
+  isDigit,
+  isWs,
+  latin1,
+  nameOf,
+  pageContent,
+  parseDocument,
+} from "./_pdf-lib.js";
+
+export {
+  type ConvertError,
+  type ConvertOptions,
+  type ConvertResult,
+  type ConvertStats,
+  type PageBoxArea,
+  type RgbaImage,
+  convertPdf,
+  encodePng,
+} from "./_pdf-convert.js";
+export {
+  type OcrLine,
+  type OcrPage,
+  type OcrPicture,
+  type OcrWord,
+  scanPictures,
+  xHeightOf,
+} from "./_pdf-ocr.js";
+export { type SamplePdf, buildSamplePdf } from "./_pdf-sample.js";
+
+export type { DecryptOptions, PdfInflate };
 
 /** Document properties written into the .docx. Each is left out unless given. */
 export interface PdfToWordOptions {
@@ -31,571 +76,6 @@ export interface PdfToWordResult {
   pageCount: number;
   wordCount: number;
   charCount: number;
-}
-
-/* ================================================================== *
- * PDF object model + parser (reading only)
- * ================================================================== */
-
-type PNum = { k: "num"; v: number };
-type PBool = { k: "bool"; v: boolean };
-type PNull = { k: "null" };
-type PName = { k: "name"; v: string };
-type PStr = { k: "str"; v: Uint8Array };
-type PRef = { k: "ref"; n: number };
-type PArr = { k: "arr"; v: PVal[] };
-type PDict = { k: "dict"; v: Map<string, PVal> };
-type PStream = { k: "stream"; d: PDict; raw: Uint8Array };
-type PVal = PNum | PBool | PNull | PName | PStr | PRef | PArr | PDict | PStream;
-
-const NULL_VAL: PNull = { k: "null" };
-const INHERITABLE = ["Resources", "MediaBox", "CropBox", "Rotate"];
-
-const WS = new Set([0x00, 0x09, 0x0a, 0x0c, 0x0d, 0x20]);
-const DELIM = new Set([0x28, 0x29, 0x3c, 0x3e, 0x5b, 0x5d, 0x7b, 0x7d, 0x2f, 0x25]);
-
-const isWs = (c: number) => WS.has(c);
-const isDelim = (c: number) => DELIM.has(c);
-const isDigit = (c: number) => c >= 0x30 && c <= 0x39;
-
-function latin1(bytes: Uint8Array, start: number, end: number): string {
-  let s = "";
-  for (let i = start; i < end; i++) s += String.fromCharCode(bytes[i]);
-  return s;
-}
-
-function indexOfSeq(buf: Uint8Array, needle: string, from: number): number {
-  const last = buf.length - needle.length;
-  for (let i = Math.max(0, from); i <= last; i++) {
-    let hit = true;
-    for (let j = 0; j < needle.length; j++) {
-      if (buf[i + j] !== needle.charCodeAt(j)) {
-        hit = false;
-        break;
-      }
-    }
-    if (hit) return i;
-  }
-  return -1;
-}
-
-function matchesAt(buf: Uint8Array, pos: number, s: string): boolean {
-  if (pos + s.length > buf.length) return false;
-  for (let i = 0; i < s.length; i++) if (buf[pos + i] !== s.charCodeAt(i)) return false;
-  return true;
-}
-
-class PdfParser {
-  buf: Uint8Array;
-  pos: number;
-
-  constructor(buf: Uint8Array, pos = 0) {
-    this.buf = buf;
-    this.pos = pos;
-  }
-
-  skipWs(): void {
-    while (this.pos < this.buf.length) {
-      const c = this.buf[this.pos];
-      if (isWs(c)) this.pos++;
-      else if (c === 0x25) {
-        while (
-          this.pos < this.buf.length &&
-          this.buf[this.pos] !== 0x0a &&
-          this.buf[this.pos] !== 0x0d
-        )
-          this.pos++;
-      } else break;
-    }
-  }
-
-  readToken(): string {
-    this.skipWs();
-    const start = this.pos;
-    while (this.pos < this.buf.length) {
-      const c = this.buf[this.pos];
-      if (isWs(c) || isDelim(c)) break;
-      this.pos++;
-    }
-    return latin1(this.buf, start, this.pos);
-  }
-
-  readInteger(): number | null {
-    const save = this.pos;
-    const tok = this.readToken();
-    if (!/^[+-]?\d+$/.test(tok)) {
-      this.pos = save;
-      return null;
-    }
-    return Number.parseInt(tok, 10);
-  }
-
-  parseName(): PName {
-    this.pos++;
-    let s = "";
-    while (this.pos < this.buf.length) {
-      const c = this.buf[this.pos];
-      if (isWs(c) || isDelim(c)) break;
-      if (c === 0x23 && this.pos + 2 < this.buf.length) {
-        const hex = latin1(this.buf, this.pos + 1, this.pos + 3);
-        if (/^[0-9a-fA-F]{2}$/.test(hex)) {
-          s += String.fromCharCode(Number.parseInt(hex, 16));
-          this.pos += 3;
-          continue;
-        }
-      }
-      s += String.fromCharCode(c);
-      this.pos++;
-    }
-    return { k: "name", v: s };
-  }
-
-  parseLiteralString(): PStr {
-    this.pos++;
-    const out: number[] = [];
-    let depth = 1;
-    while (this.pos < this.buf.length) {
-      const c = this.buf[this.pos++];
-      if (c === 0x5c) {
-        const e = this.buf[this.pos++];
-        if (e === 0x6e) out.push(0x0a);
-        else if (e === 0x72) out.push(0x0d);
-        else if (e === 0x74) out.push(0x09);
-        else if (e === 0x62) out.push(0x08);
-        else if (e === 0x66) out.push(0x0c);
-        else if (e === 0x0a) {
-          /* continuation */
-        } else if (e === 0x0d) {
-          if (this.buf[this.pos] === 0x0a) this.pos++;
-        } else if (e >= 0x30 && e <= 0x37) {
-          let oct = e - 0x30;
-          for (let i = 0; i < 2; i++) {
-            const d = this.buf[this.pos];
-            if (d >= 0x30 && d <= 0x37) {
-              oct = oct * 8 + (d - 0x30);
-              this.pos++;
-            } else break;
-          }
-          out.push(oct & 0xff);
-        } else out.push(e);
-        continue;
-      }
-      if (c === 0x28) depth++;
-      if (c === 0x29) {
-        depth--;
-        if (depth === 0) break;
-      }
-      out.push(c);
-    }
-    return { k: "str", v: Uint8Array.from(out) };
-  }
-
-  parseHexString(): PStr {
-    this.pos++;
-    const digits: string[] = [];
-    while (this.pos < this.buf.length) {
-      const c = this.buf[this.pos++];
-      if (c === 0x3e) break;
-      const ch = String.fromCharCode(c);
-      if (/[0-9a-fA-F]/.test(ch)) digits.push(ch);
-    }
-    if (digits.length % 2 === 1) digits.push("0");
-    const out = new Uint8Array(digits.length / 2);
-    for (let i = 0; i < out.length; i++)
-      out[i] = Number.parseInt(digits[i * 2] + digits[i * 2 + 1], 16);
-    return { k: "str", v: out };
-  }
-
-  parseArray(depth: number): PArr {
-    this.pos++;
-    const items: PVal[] = [];
-    while (this.pos < this.buf.length) {
-      this.skipWs();
-      if (this.buf[this.pos] === 0x5d) {
-        this.pos++;
-        break;
-      }
-      const before = this.pos;
-      items.push(this.parseValue(depth + 1));
-      if (this.pos === before) this.pos++;
-    }
-    return { k: "arr", v: items };
-  }
-
-  parseDict(depth: number): PDict {
-    this.pos += 2;
-    const map = new Map<string, PVal>();
-    while (this.pos < this.buf.length) {
-      this.skipWs();
-      if (matchesAt(this.buf, this.pos, ">>")) {
-        this.pos += 2;
-        break;
-      }
-      if (this.buf[this.pos] !== 0x2f) {
-        this.pos++;
-        continue;
-      }
-      const key = this.parseName().v;
-      map.set(key, this.parseValue(depth + 1));
-    }
-    return { k: "dict", v: map };
-  }
-
-  parseValue(depth = 0): PVal {
-    if (depth > 96) return NULL_VAL;
-    this.skipWs();
-    if (this.pos >= this.buf.length) return NULL_VAL;
-    const c = this.buf[this.pos];
-    if (c === 0x2f) return this.parseName();
-    if (c === 0x28) return this.parseLiteralString();
-    if (c === 0x5b) return this.parseArray(depth);
-    if (c === 0x3c) {
-      if (this.buf[this.pos + 1] === 0x3c) return this.parseDict(depth);
-      return this.parseHexString();
-    }
-    if (c === 0x5d || c === 0x3e || c === 0x29 || c === 0x7b || c === 0x7d) {
-      this.pos++;
-      return NULL_VAL;
-    }
-    const save = this.pos;
-    const tok = this.readToken();
-    if (tok === "") {
-      this.pos = save + 1;
-      return NULL_VAL;
-    }
-    if (tok === "true") return { k: "bool", v: true };
-    if (tok === "false") return { k: "bool", v: false };
-    if (tok === "null") return NULL_VAL;
-    if (/^[+-]?\d+$/.test(tok)) {
-      const afterInt = this.pos;
-      const gen = this.readInteger();
-      if (gen !== null) {
-        const beforeR = this.pos;
-        if (this.readToken() === "R") return { k: "ref", n: Number.parseInt(tok, 10) };
-        this.pos = beforeR;
-      }
-      this.pos = afterInt;
-      return { k: "num", v: Number.parseInt(tok, 10) };
-    }
-    if (/^[+-]?(\d+\.?\d*|\.\d+)$/.test(tok)) {
-      const n = Number.parseFloat(tok);
-      return { k: "num", v: Number.isFinite(n) ? n : 0 };
-    }
-    return NULL_VAL;
-  }
-
-  parseIndirectBody(): PVal {
-    const value = this.parseValue();
-    if (value.k !== "dict") return value;
-    this.skipWs();
-    if (!matchesAt(this.buf, this.pos, "stream")) return value;
-    this.pos += 6;
-    if (this.buf[this.pos] === 0x0d) this.pos++;
-    if (this.buf[this.pos] === 0x0a) this.pos++;
-    const start = this.pos;
-    let end = -1;
-    const len = value.v.get("Length");
-    if (len && len.k === "num" && len.v >= 0 && start + len.v <= this.buf.length) {
-      let probe = start + len.v;
-      while (probe < this.buf.length && isWs(this.buf[probe])) probe++;
-      if (matchesAt(this.buf, probe, "endstream")) end = start + len.v;
-    }
-    if (end < 0) {
-      const marker = indexOfSeq(this.buf, "endstream", start);
-      if (marker < 0) {
-        this.pos = this.buf.length;
-        return { k: "stream", d: value, raw: this.buf.slice(start) };
-      }
-      end = marker;
-      if (end > start && this.buf[end - 1] === 0x0a) end--;
-      if (end > start && this.buf[end - 1] === 0x0d) end--;
-    }
-    const raw = this.buf.slice(start, end);
-    const after = indexOfSeq(this.buf, "endstream", end);
-    this.pos = after < 0 ? this.buf.length : after + 9;
-    return { k: "stream", d: value, raw };
-  }
-}
-
-/* ------------------------------------------------------------------ *
- * Dictionary + reference helpers
- * ------------------------------------------------------------------ */
-
-function dictOf(v: PVal | undefined): PDict | null {
-  if (!v) return null;
-  if (v.k === "dict") return v;
-  if (v.k === "stream") return v.d;
-  return null;
-}
-
-function nameOf(d: PDict | null, key: string): string | null {
-  const v = d?.v.get(key);
-  return v && v.k === "name" ? v.v : null;
-}
-
-function intOf(d: PDict | null, key: string): number | null {
-  const v = d?.v.get(key);
-  return v && v.k === "num" ? v.v : null;
-}
-
-/* ------------------------------------------------------------------ *
- * Stream decoding
- * ------------------------------------------------------------------ */
-
-/**
- * Row length in bytes for a PNG or TIFF predictor, or null when the /DecodeParms values are
- * unusable: /Colors and /Columns must be positive integers and /BitsPerComponent one of 1, 2,
- * 4, 8 or 16. A file can put any number in /Columns; nothing is allocated from these values
- * until they pass this check and fit the decoded data.
- */
-function predictorRowLength(colors: number, bpc: number, columns: number): number | null {
-  if (!Number.isInteger(colors) || colors < 1 || colors > 32) return null;
-  if (bpc !== 1 && bpc !== 2 && bpc !== 4 && bpc !== 8 && bpc !== 16) return null;
-  if (!Number.isInteger(columns) || columns < 1) return null;
-  return Math.ceil((colors * bpc * columns) / 8);
-}
-
-function applyPngPredictor(
-  data: Uint8Array,
-  colors: number,
-  bpc: number,
-  columns: number,
-): Uint8Array | null {
-  const rowLen = predictorRowLength(colors, bpc, columns);
-  if (rowLen === null) return null;
-  const rows = Math.floor(data.length / (rowLen + 1));
-  if (rows === 0) return new Uint8Array(0);
-  const bpp = Math.max(1, Math.ceil((colors * bpc) / 8));
-  const out = new Uint8Array(rows * rowLen);
-  let prev = new Uint8Array(rowLen);
-  for (let r = 0; r < rows; r++) {
-    const tag = data[r * (rowLen + 1)];
-    const src = data.subarray(r * (rowLen + 1) + 1, r * (rowLen + 1) + 1 + rowLen);
-    const row = new Uint8Array(rowLen);
-    for (let i = 0; i < rowLen; i++) {
-      const raw = src[i];
-      const left = i >= bpp ? row[i - bpp] : 0;
-      const up = prev[i];
-      const upLeft = i >= bpp ? prev[i - bpp] : 0;
-      let value: number;
-      if (tag === 0) value = raw;
-      else if (tag === 1) value = raw + left;
-      else if (tag === 2) value = raw + up;
-      else if (tag === 3) value = raw + ((left + up) >> 1);
-      else if (tag === 4) {
-        const p = left + up - upLeft;
-        const pa = Math.abs(p - left);
-        const pb = Math.abs(p - up);
-        const pc = Math.abs(p - upLeft);
-        value = raw + (pa <= pb && pa <= pc ? left : pb <= pc ? up : upLeft);
-      } else value = raw;
-      row[i] = value & 0xff;
-    }
-    out.set(row, r * rowLen);
-    prev = row;
-  }
-  return out;
-}
-
-async function decodeStream(stream: PStream, inflate: PdfInflate): Promise<Uint8Array | null> {
-  const filterVal = stream.d.v.get("Filter");
-  const filters: string[] = [];
-  if (filterVal?.k === "name") filters.push(filterVal.v);
-  else if (filterVal?.k === "arr")
-    for (const f of filterVal.v) if (f.k === "name") filters.push(f.v);
-
-  if (filters.length === 0) return stream.raw;
-  if (filters.length !== 1) return null;
-  const filter = filters[0];
-  if (filter !== "FlateDecode" && filter !== "Fl") return null;
-
-  let data: Uint8Array;
-  try {
-    data = await inflate(stream.raw);
-  } catch {
-    return null;
-  }
-
-  const parmsVal = stream.d.v.get("DecodeParms") ?? stream.d.v.get("DP");
-  const parms = dictOf(parmsVal?.k === "arr" ? parmsVal.v[0] : parmsVal);
-  const predictor = intOf(parms, "Predictor") ?? 1;
-  if (predictor >= 10) {
-    const colors = intOf(parms, "Colors") ?? 1;
-    const bpc = intOf(parms, "BitsPerComponent") ?? 8;
-    const columns = intOf(parms, "Columns") ?? 1;
-    return applyPngPredictor(data, colors, bpc, columns);
-  }
-  return data;
-}
-
-/* ------------------------------------------------------------------ *
- * Document parsing
- * ------------------------------------------------------------------ */
-
-function scanObjects(buf: Uint8Array): Map<number, PVal> {
-  const objects = new Map<number, PVal>();
-  let i = 0;
-  while (i < buf.length - 3) {
-    if (buf[i] !== 0x6f || buf[i + 1] !== 0x62 || buf[i + 2] !== 0x6a) {
-      i++;
-      continue;
-    }
-    const after = buf[i + 3];
-    if (after !== undefined && !isWs(after) && !isDelim(after)) {
-      i++;
-      continue;
-    }
-    let j = i - 1;
-    while (j >= 0 && isWs(buf[j])) j--;
-    const genEnd = j;
-    while (j >= 0 && isDigit(buf[j])) j--;
-    const genStart = j + 1;
-    if (genEnd < genStart) {
-      i++;
-      continue;
-    }
-    while (j >= 0 && isWs(buf[j])) j--;
-    const numEnd = j;
-    while (j >= 0 && isDigit(buf[j])) j--;
-    const numStart = j + 1;
-    if (numEnd < numStart) {
-      i++;
-      continue;
-    }
-    if (numStart > 0 && !isWs(buf[numStart - 1]) && !isDelim(buf[numStart - 1])) {
-      i++;
-      continue;
-    }
-    const num = Number.parseInt(latin1(buf, numStart, numEnd + 1), 10);
-    if (!Number.isFinite(num)) {
-      i++;
-      continue;
-    }
-    const parser = new PdfParser(buf, i + 3);
-    let value: PVal;
-    try {
-      value = parser.parseIndirectBody();
-    } catch {
-      i += 3;
-      continue;
-    }
-    objects.set(num, value);
-    i = parser.pos > i + 3 ? parser.pos : i + 3;
-  }
-  return objects;
-}
-
-async function expandObjectStreams(objects: Map<number, PVal>, inflate: PdfInflate): Promise<void> {
-  const direct = new Set(objects.keys());
-  const snapshot = [...objects.values()];
-  for (const value of snapshot) {
-    if (value.k !== "stream" || nameOf(value.d, "Type") !== "ObjStm") continue;
-    const data = await decodeStream(value, inflate);
-    if (!data) continue;
-    const count = intOf(value.d, "N") ?? 0;
-    const first = intOf(value.d, "First") ?? 0;
-    if (count <= 0 || first <= 0 || first > data.length) continue;
-    const header = new PdfParser(data);
-    const pairs: Array<[number, number]> = [];
-    for (let i = 0; i < count; i++) {
-      const objNum = header.readInteger();
-      const offset = header.readInteger();
-      if (objNum === null || offset === null) break;
-      pairs.push([objNum, offset]);
-    }
-    for (const [objNum, offset] of pairs) {
-      if (direct.has(objNum)) continue;
-      const start = first + offset;
-      if (start < 0 || start >= data.length) continue;
-      try {
-        objects.set(objNum, new PdfParser(data, start).parseValue());
-      } catch {
-        /* skip one bad entry */
-      }
-    }
-  }
-}
-
-function findRoot(
-  buf: Uint8Array,
-  objects: Map<number, PVal>,
-): { root: number | null; encrypted: boolean } {
-  let root: number | null = null;
-  let encrypted = false;
-  let at = indexOfSeq(buf, "trailer", 0);
-  while (at >= 0) {
-    const parser = new PdfParser(buf, at + 7);
-    parser.skipWs();
-    if (matchesAt(buf, parser.pos, "<<")) {
-      const dict = parser.parseDict(0);
-      const r = dict.v.get("Root");
-      if (r?.k === "ref") root = r.n;
-      if (dict.v.has("Encrypt")) encrypted = true;
-    }
-    at = indexOfSeq(buf, "trailer", at + 7);
-  }
-  for (const value of objects.values()) {
-    if (value.k !== "stream" || nameOf(value.d, "Type") !== "XRef") continue;
-    const r = value.d.v.get("Root");
-    if (r?.k === "ref" && root === null) root = r.n;
-    if (value.d.v.has("Encrypt")) encrypted = true;
-  }
-  if (root === null) {
-    for (const [num, value] of objects) {
-      if (nameOf(dictOf(value), "Type") === "Catalog") {
-        root = num;
-        break;
-      }
-    }
-  }
-  return { root, encrypted };
-}
-
-interface PageEntry {
-  dict: PDict;
-  resources: PDict | null;
-}
-
-function collectPages(objects: Map<number, PVal>, root: number | null): PageEntry[] {
-  const resolve = (v: PVal | undefined): PVal | undefined =>
-    v?.k === "ref" ? objects.get(v.n) : v;
-  const pages: PageEntry[] = [];
-  const seen = new Set<number>();
-
-  const walk = (ref: number, inherited: Map<string, PVal>, depth: number): void => {
-    if (depth > 64 || seen.has(ref)) return;
-    const node = dictOf(objects.get(ref));
-    if (!node) return;
-    const inh = new Map(inherited);
-    for (const key of INHERITABLE) {
-      const v = node.v.get(key);
-      if (v !== undefined) inh.set(key, v);
-    }
-    const type = nameOf(node, "Type");
-    const kids = resolve(node.v.get("Kids"));
-    if (type !== "Page" && kids?.k === "arr") {
-      seen.add(ref);
-      for (const kid of kids.v) if (kid.k === "ref") walk(kid.n, inh, depth + 1);
-      return;
-    }
-    seen.add(ref);
-    pages.push({ dict: node, resources: dictOf(resolve(inh.get("Resources"))) });
-  };
-
-  const catalog = root === null ? null : dictOf(objects.get(root));
-  const pagesRef = catalog?.v.get("Pages");
-  if (pagesRef?.k === "ref") walk(pagesRef.n, new Map(), 0);
-
-  if (pages.length > 0) return pages;
-
-  const loose = [...objects.entries()]
-    .filter(([, v]) => nameOf(dictOf(v), "Type") === "Page")
-    .sort((a, b) => a[0] - b[0]);
-  for (const [, value] of loose) {
-    const dict = dictOf(value);
-    if (dict) pages.push({ dict, resources: dictOf(resolve(dict.v.get("Resources"))) });
-  }
-  return pages;
 }
 
 /* ================================================================== *
@@ -648,6 +128,263 @@ function winAnsiChar(code: number): string {
 interface FontDecoder {
   twoByte: boolean;
   toUnicode: Map<number, string> | null;
+  /** Single-byte codes the font's /Encoding /Differences re-assigns, already as Unicode. */
+  differences: Map<number, string> | null;
+}
+
+/* Glyph names (Adobe Glyph List subset) for fonts that carry an /Encoding /Differences
+ * array but no /ToUnicode CMap: LaTeX's Type 1 fonts are the common case. Ligatures map
+ * to their letters, because the point of extraction is searchable text. */
+const GLYPH_PUNCT: Record<string, number | string> = {
+  space: 0x20,
+  exclam: 0x21,
+  quotedbl: 0x22,
+  numbersign: 0x23,
+  dollar: 0x24,
+  percent: 0x25,
+  ampersand: 0x26,
+  quotesingle: 0x27,
+  parenleft: 0x28,
+  parenright: 0x29,
+  asterisk: 0x2a,
+  plus: 0x2b,
+  comma: 0x2c,
+  hyphen: 0x2d,
+  period: 0x2e,
+  slash: 0x2f,
+  colon: 0x3a,
+  semicolon: 0x3b,
+  less: 0x3c,
+  equal: 0x3d,
+  greater: 0x3e,
+  question: 0x3f,
+  at: 0x40,
+  bracketleft: 0x5b,
+  backslash: 0x5c,
+  bracketright: 0x5d,
+  asciicircum: 0x5e,
+  underscore: 0x5f,
+  grave: 0x60,
+  braceleft: 0x7b,
+  bar: 0x7c,
+  braceright: 0x7d,
+  asciitilde: 0x7e,
+  zero: 0x30,
+  one: 0x31,
+  two: 0x32,
+  three: 0x33,
+  four: 0x34,
+  five: 0x35,
+  six: 0x36,
+  seven: 0x37,
+  eight: 0x38,
+  nine: 0x39,
+  exclamdown: 0xa1,
+  cent: 0xa2,
+  sterling: 0xa3,
+  currency: 0xa4,
+  yen: 0xa5,
+  brokenbar: 0xa6,
+  section: 0xa7,
+  dieresis: 0xa8,
+  copyright: 0xa9,
+  ordfeminine: 0xaa,
+  guillemotleft: 0xab,
+  logicalnot: 0xac,
+  registered: 0xae,
+  macron: 0xaf,
+  degree: 0xb0,
+  plusminus: 0xb1,
+  twosuperior: 0xb2,
+  threesuperior: 0xb3,
+  acute: 0xb4,
+  mu: 0xb5,
+  paragraph: 0xb6,
+  periodcentered: 0xb7,
+  cedilla: 0xb8,
+  onesuperior: 0xb9,
+  ordmasculine: 0xba,
+  guillemotright: 0xbb,
+  onequarter: 0xbc,
+  onehalf: 0xbd,
+  threequarters: 0xbe,
+  questiondown: 0xbf,
+  multiply: 0xd7,
+  divide: 0xf7,
+  germandbls: 0xdf,
+  AE: 0xc6,
+  ae: 0xe6,
+  Oslash: 0xd8,
+  oslash: 0xf8,
+  Eth: 0xd0,
+  eth: 0xf0,
+  Thorn: 0xde,
+  thorn: 0xfe,
+  OE: 0x152,
+  oe: 0x153,
+  Lslash: 0x141,
+  lslash: 0x142,
+  dotlessi: 0x131,
+  florin: 0x192,
+  circumflex: 0x2c6,
+  caron: 0x2c7,
+  tilde: 0x2dc,
+  ring: 0x2da,
+  breve: 0x2d8,
+  dotaccent: 0x2d9,
+  hungarumlaut: 0x2dd,
+  ogonek: 0x2db,
+  endash: 0x2013,
+  emdash: 0x2014,
+  quoteleft: 0x2018,
+  quoteright: 0x2019,
+  quotesinglbase: 0x201a,
+  quotedblleft: 0x201c,
+  quotedblright: 0x201d,
+  quotedblbase: 0x201e,
+  dagger: 0x2020,
+  daggerdbl: 0x2021,
+  bullet: 0x2022,
+  ellipsis: 0x2026,
+  perthousand: 0x2030,
+  guilsinglleft: 0x2039,
+  guilsinglright: 0x203a,
+  fraction: 0x2044,
+  Euro: 0x20ac,
+  trademark: 0x2122,
+  minus: 0x2212,
+  afii61352: 0x2116,
+  nbspace: 0x20,
+  nonbreakingspace: 0x20,
+  sfthyphen: "",
+  fi: "fi",
+  fl: "fl",
+  ff: "ff",
+  ffi: "ffi",
+  ffl: "ffl",
+};
+
+/** Accent suffixes of composed Latin glyph names (eacute, Udieresis…) → combining mark. */
+const GLYPH_ACCENTS: Array<[string, number]> = [
+  ["acute", 0x301],
+  ["grave", 0x300],
+  ["circumflex", 0x302],
+  ["tilde", 0x303],
+  ["dieresis", 0x308],
+  ["ring", 0x30a],
+  ["cedilla", 0x327],
+  ["caron", 0x30c],
+  ["breve", 0x306],
+  ["macron", 0x304],
+  ["ogonek", 0x328],
+  ["dotaccent", 0x307],
+  ["hungarumlaut", 0x30b],
+];
+
+/* afii100xx: the Cyrillic names. 10017–10049 and 10065–10097 run А…Я / а…я with Ё / ё
+ * in seventh place; the Ukrainian, Belarusian and Serbian letters are listed one by one. */
+const AFII_EXTRA: Record<number, number> = {
+  10050: 0x490,
+  10051: 0x402,
+  10052: 0x403,
+  10053: 0x404,
+  10054: 0x405,
+  10055: 0x406,
+  10056: 0x407,
+  10057: 0x408,
+  10058: 0x409,
+  10059: 0x40a,
+  10060: 0x40b,
+  10061: 0x40c,
+  10062: 0x40e,
+  10145: 0x40f,
+  10098: 0x491,
+  10099: 0x452,
+  10100: 0x453,
+  10101: 0x454,
+  10102: 0x455,
+  10103: 0x456,
+  10104: 0x457,
+  10105: 0x458,
+  10106: 0x459,
+  10107: 0x45a,
+  10108: 0x45b,
+  10109: 0x45c,
+  10110: 0x45e,
+  10193: 0x45f,
+};
+
+function cyrillicAfii(n: number): string | null {
+  const run = (start: number, ioAt: number, base: number): string | null => {
+    const k = n - start;
+    if (k < 0 || k > 32) return null;
+    if (k === 6) return String.fromCharCode(ioAt);
+    return String.fromCharCode(base + (k < 6 ? k : k - 1));
+  };
+  const upper = run(10017, 0x401, 0x410);
+  if (upper !== null) return upper;
+  const lower = run(10065, 0x451, 0x430);
+  if (lower !== null) return lower;
+  const extra = AFII_EXTRA[n];
+  return extra !== undefined ? String.fromCharCode(extra) : null;
+}
+
+/** Unicode for a glyph name, or null when the name is not one we recognise. */
+export function glyphNameToUnicode(rawName: string): string | null {
+  const name = rawName.split(".")[0];
+  if (!name) return null;
+  if (name.includes("_")) {
+    // f_f_i, T_h: a ligature spelled out by its components.
+    const parts = name.split("_").map((p) => glyphNameToUnicode(p));
+    return parts.every((p) => p !== null) ? parts.join("") : null;
+  }
+  if (/^[A-Za-z]$/.test(name)) return name;
+  if (Object.hasOwn(GLYPH_PUNCT, name)) {
+    const known = GLYPH_PUNCT[name];
+    return typeof known === "string" ? known : String.fromCharCode(known);
+  }
+
+  const uni = name.match(/^uni((?:[0-9A-F]{4})+)$/);
+  if (uni) {
+    let out = "";
+    for (let i = 0; i < uni[1].length; i += 4) {
+      out += String.fromCharCode(Number.parseInt(uni[1].slice(i, i + 4), 16));
+    }
+    return out;
+  }
+  const u = name.match(/^u([0-9A-F]{4,6})$/);
+  if (u) {
+    const cp = Number.parseInt(u[1], 16);
+    return cp <= 0x10ffff ? String.fromCodePoint(cp) : null;
+  }
+  const afii = name.match(/^afii(\d{5})$/);
+  if (afii) return cyrillicAfii(Number(afii[1]));
+
+  for (const [suffix, mark] of GLYPH_ACCENTS) {
+    if (name.length === suffix.length + 1 && name.endsWith(suffix) && /^[A-Za-z]/.test(name)) {
+      return `${name[0]}${String.fromCharCode(mark)}`.normalize("NFC");
+    }
+  }
+  return null;
+}
+
+/** The code → text overrides a simple font's /Encoding << /Differences [...] >> defines. */
+function parseDifferences(encoding: PDict | null): Map<number, string> | null {
+  const diffs = encoding?.v.get("Differences");
+  if (diffs?.k !== "arr") return null;
+  const map = new Map<number, string>();
+  let code = -1;
+  for (const item of diffs.v) {
+    if (item.k === "num") code = Math.trunc(item.v);
+    else if (item.k === "name" && code >= 0) {
+      if (code <= 255) {
+        const text = glyphNameToUnicode(item.v);
+        if (text !== null) map.set(code, text);
+      }
+      code++;
+    }
+  }
+  return map.size > 0 ? map : null;
 }
 
 function parseHexCode(hex: string): number {
@@ -665,6 +402,9 @@ function utf16beToString(hex: string): string {
 }
 
 /** Parses a /ToUnicode CMap stream into a code → string map. */
+/** Font subtypes whose codes are one byte, whatever their ToUnicode map looks like. */
+const SIMPLE_FONT = new Set(["TrueType", "Type1", "MMType1", "Type3"]);
+
 function parseToUnicode(text: string): { map: Map<number, string>; twoByte: boolean } {
   const map = new Map<number, string>();
   let twoByte = false;
@@ -687,7 +427,7 @@ function parseToUnicode(text: string): { map: Map<number, string>; twoByte: bool
   for (const block of text.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
     // Each entry is <lo> <hi> <dst>  OR  <lo> <hi> [<d0> <d1> ...].
     const body = block[1];
-    const re = /<([0-9A-Fa-f]+)>\s+<([0-9A-Fa-f]+)>\s+(?:<([0-9A-Fa-f]+)>|\[([\s\S]*?)\])/g;
+    const re = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:<([0-9A-Fa-f]+)>|\[([\s\S]*?)\])/g;
     let e: RegExpExecArray | null = re.exec(body);
     while (e !== null) {
       const lo = parseHexCode(e[1]);
@@ -710,14 +450,26 @@ function parseToUnicode(text: string): { map: Map<number, string>; twoByte: bool
   return { map, twoByte };
 }
 
+/** One page being read; `lost` counts the parts of it that could not be decoded. */
+interface PageReader {
+  doc: PdfDocument;
+  inflate: PdfInflate;
+  lost: number;
+}
+
+function resolveIn(reader: PageReader, v: PVal | undefined): PVal | undefined {
+  if (v?.k !== "ref") return v;
+  const found = reader.doc.objects.get(v.n);
+  if (!found && reader.doc.lostObjects) reader.lost++;
+  return found;
+}
+
 async function buildFontDecoders(
   resources: PDict | null,
-  objects: Map<number, PVal>,
-  inflate: PdfInflate,
+  reader: PageReader,
 ): Promise<Map<string, FontDecoder>> {
   const decoders = new Map<string, FontDecoder>();
-  const resolve = (v: PVal | undefined): PVal | undefined =>
-    v?.k === "ref" ? objects.get(v.n) : v;
+  const resolve = (v: PVal | undefined) => resolveIn(reader, v);
   const fontDict = dictOf(resolve(resources?.v.get("Font")));
   if (!fontDict) return decoders;
 
@@ -730,20 +482,22 @@ async function buildFontDecoders(
 
     const tuVal = resolve(font.v.get("ToUnicode"));
     if (tuVal?.k === "stream") {
-      const data = await decodeStream(tuVal, inflate);
+      const data = await decodeStream(tuVal, reader.inflate, reader.doc.objects);
       if (data) {
         try {
           const parsed = parseToUnicode(latin1(data, 0, data.length));
           if (parsed.map.size > 0) {
             toUnicode = parsed.map;
-            twoByte = twoByte || parsed.twoByte;
+            // Only composite fonts have two-byte codes; some writers pad a simple font's CMap.
+            if (!SIMPLE_FONT.has(subtype ?? "")) twoByte = twoByte || parsed.twoByte;
           }
         } catch {
           /* ignore malformed CMap */
         }
-      }
+      } else if (twoByte) reader.lost++; // without it the codes of this font say nothing
     }
-    decoders.set(name, { twoByte, toUnicode });
+    const encoding = twoByte ? null : dictOf(resolve(font.v.get("Encoding")));
+    decoders.set(name, { twoByte, toUnicode, differences: parseDifferences(encoding) });
   }
   return decoders;
 }
@@ -755,14 +509,12 @@ async function buildFontDecoders(
  */
 async function buildForms(
   resources: PDict | null,
-  objects: Map<number, PVal>,
-  inflate: PdfInflate,
+  reader: PageReader,
   chain: number[] = [],
 ): Promise<Map<string, FormSource>> {
   const forms = new Map<string, FormSource>();
   if (chain.length >= MAX_FORM_DEPTH) return forms;
-  const resolve = (v: PVal | undefined): PVal | undefined =>
-    v?.k === "ref" ? objects.get(v.n) : v;
+  const resolve = (v: PVal | undefined) => resolveIn(reader, v);
   const xobjects = dictOf(resolve(resources?.v.get("XObject")));
   if (!xobjects) return forms;
 
@@ -770,15 +522,18 @@ async function buildForms(
     if (ref?.k === "ref" && chain.includes(ref.n)) continue;
     const xo = resolve(ref);
     if (xo?.k !== "stream" || nameOf(xo.d, "Subtype") !== "Form") continue;
-    const content = await decodeStream(xo, inflate);
-    if (!content) continue;
+    const content = await decodeStream(xo, reader.inflate, reader.doc.objects);
+    if (!content) {
+      reader.lost++;
+      continue;
+    }
     const own = dictOf(resolve(xo.d.v.get("Resources")));
     const formResources = own ?? resources;
     const nextChain = ref?.k === "ref" ? [...chain, ref.n] : [...chain, -1];
     forms.set(name, {
       content,
-      fonts: await buildFontDecoders(formResources, objects, inflate),
-      forms: await buildForms(formResources, objects, inflate, nextChain),
+      fonts: await buildFontDecoders(formResources, reader),
+      forms: await buildForms(formResources, reader, nextChain),
     });
   }
   return forms;
@@ -799,8 +554,12 @@ function decodeString(bytes: Uint8Array, font: FontDecoder | null): string {
     // Composite font with no ToUnicode — we cannot recover glyphs reliably.
     return "";
   }
+  const differences = font?.differences;
   let out = "";
-  for (let i = 0; i < bytes.length; i++) out += winAnsiChar(bytes[i]);
+  for (let i = 0; i < bytes.length; i++) {
+    const remapped = differences?.get(bytes[i]);
+    out += remapped !== undefined ? remapped : winAnsiChar(bytes[i]);
+  }
   return out;
 }
 
@@ -1052,45 +811,6 @@ function extractPageText(
   return out;
 }
 
-async function pageContentBytes(
-  entry: PageEntry,
-  objects: Map<number, PVal>,
-  inflate: PdfInflate,
-): Promise<Uint8Array> {
-  const resolve = (v: PVal | undefined): PVal | undefined =>
-    v?.k === "ref" ? objects.get(v.n) : v;
-  const contents = entry.dict.v.get("Contents");
-  const streams: PStream[] = [];
-  const collect = (v: PVal | undefined) => {
-    const r = resolve(v);
-    if (r?.k === "stream") streams.push(r);
-    else if (r?.k === "arr")
-      for (const item of r.v) {
-        const s = resolve(item);
-        if (s?.k === "stream") streams.push(s);
-      }
-  };
-  collect(contents);
-
-  const parts: Uint8Array[] = [];
-  for (const s of streams) {
-    const data = await decodeStream(s, inflate);
-    if (data) {
-      parts.push(data);
-      parts.push(Uint8Array.from([0x0a]));
-    }
-  }
-  let total = 0;
-  for (const p of parts) total += p.length;
-  const joined = new Uint8Array(total);
-  let at = 0;
-  for (const p of parts) {
-    joined.set(p, at);
-    at += p.length;
-  }
-  return joined;
-}
-
 /* ================================================================== *
  * DOCX writer (ZIP of Office Open XML parts, stored/uncompressed)
  * ================================================================== */
@@ -1294,36 +1014,41 @@ function countWords(text: string): number {
   return m ? m.length : 0;
 }
 
-/** Extracts the text of every page, in reading order. */
+export interface ExtractedText {
+  ok: boolean;
+  error?: string;
+  pages: string[];
+  /** 1-based numbers of pages with a part that could not be decoded. */
+  unreadable: number[];
+}
+
+/**
+ * Extracts the text of every page, in reading order. A page whose text is lost to a damaged
+ * stream is listed in `unreadable`, and when that leaves no text at all the result is an error.
+ * `onPage` runs after each page with the number done and the total; awaiting it lets a caller
+ * repaint a progress line.
+ */
 export async function extractPdfText(
   data: Uint8Array,
   inflate: PdfInflate,
-): Promise<{ ok: boolean; error?: string; pages: string[] }> {
-  if (!data || data.length === 0) return { ok: false, error: "empty file", pages: [] };
-  if (indexOfSeq(data.subarray(0, 2048), "%PDF-", 0) < 0)
-    return { ok: false, error: "not a PDF file", pages: [] };
+  onPage?: (done: number, total: number) => void | Promise<void>,
+  decrypt?: DecryptOptions,
+): Promise<ExtractedText> {
+  const fail = (error: string): ExtractedText => ({ ok: false, error, pages: [], unreadable: [] });
+  if (!data || data.length === 0) return fail("empty file");
 
-  const objects = scanObjects(data);
-  if (objects.size === 0)
-    return { ok: false, error: "no PDF objects found — the file looks corrupt", pages: [] };
-
-  const { root, encrypted } = findRoot(data, objects);
-  if (encrypted)
-    return {
-      ok: false,
-      error: "password-protected PDFs are not supported — remove the password first",
-      pages: [],
-    };
-
-  await expandObjectStreams(objects, inflate);
-  const pageEntries = collectPages(objects, root);
-  if (pageEntries.length === 0) return { ok: false, error: "no pages found", pages: [] };
+  const { doc, error } = await parseDocument(data, inflate, decrypt);
+  if (!doc) return fail(error ?? "could not read this PDF");
 
   const pages: string[] = [];
-  for (const entry of pageEntries) {
-    const fonts = await buildFontDecoders(entry.resources, objects, inflate);
-    const content = await pageContentBytes(entry, objects, inflate);
-    const forms = await buildForms(entry.resources, objects, inflate);
+  const unreadable: number[] = [];
+  for (const entry of doc.pages) {
+    const reader: PageReader = { doc, inflate, lost: 0 };
+    const own = resolveIn(reader, entry.dict.v.get("Resources"));
+    const resources = dictOf(own ?? resolveIn(reader, entry.inherited.get("Resources")));
+    const fonts = await buildFontDecoders(resources, reader);
+    const { bytes: content, lost } = await pageContent(entry, doc.objects, inflate);
+    const forms = await buildForms(resources, reader);
     let text = "";
     try {
       text = extractPageText(content, fonts, forms);
@@ -1336,8 +1061,11 @@ export async function extractPdfText(
         .replace(/\n{3,}/g, "\n\n")
         .trim(),
     );
+    if (lost + reader.lost > 0) unreadable.push(pages.length);
+    if (onPage) await onPage(pages.length, doc.pages.length);
   }
-  return { ok: true, pages };
+  if (unreadable.length > 0 && pages.every((p) => p === "")) return fail(UNREADABLE_PARTS);
+  return { ok: true, pages, unreadable };
 }
 
 /**
@@ -1357,7 +1085,7 @@ export async function pdfToWord(
     charCount: 0,
   };
 
-  let extracted: { ok: boolean; error?: string; pages: string[] };
+  let extracted: ExtractedText;
   try {
     extracted = await extractPdfText(data, inflate);
   } catch {

@@ -3,6 +3,9 @@
  * coefficients for Russian), with word, sentence and syllable counts.
  */
 
+import { countSyllables } from "./_syllables.js";
+import { findSentences, splitWords } from "./_text-stats.js";
+
 export interface ReadabilityResult {
   words: number;
   sentences: number;
@@ -12,36 +15,6 @@ export interface ReadabilityResult {
   readabilityLabel: string;
   avgWordsPerSentence: number;
   avgSyllablesPerWord: number;
-}
-
-const CYRILLIC_VOWELS = /[аеёиоуыэюя]/g;
-
-function countSyllables(word: string): number {
-  // A Russian word has exactly as many syllables as vowels.
-  const cyrillic = (word.toLowerCase().match(CYRILLIC_VOWELS) ?? []).length;
-  if (cyrillic > 0) return cyrillic;
-
-  const w = word.toLowerCase().replace(/[^a-z]/g, "");
-  if (!w.length) return 0;
-  if (w.length <= 3) return 1;
-
-  let count = 0;
-  let inVowel = false;
-
-  for (const ch of w) {
-    const isVowel = "aeiouy".includes(ch);
-    if (isVowel && !inVowel) {
-      count++;
-      inVowel = true;
-    } else if (!isVowel) {
-      inVowel = false;
-    }
-  }
-
-  // Subtract silent trailing 'e'
-  if (w.endsWith("e") && count > 1) count--;
-
-  return Math.max(1, count);
 }
 
 function getLabel(score: number): string {
@@ -70,13 +43,13 @@ export function checkReadability(text: string): ReadabilityResult {
     };
   }
 
-  const wordList = trimmed.split(/\s+/).filter(Boolean);
+  const wordList = splitWords(trimmed);
   const words = wordList.length;
 
-  const sentenceList = trimmed.split(/[.!?]+/).filter((s) => s.trim().length > 0);
-  const sentences = Math.max(1, sentenceList.length);
+  // The word counter's sentences: an abbreviation or a decimal point does not end one.
+  const sentences = Math.max(1, findSentences(trimmed).length);
 
-  const syllables = wordList.reduce((sum, w) => sum + countSyllables(w), 0);
+  const syllables = wordList.reduce((sum, w) => sum + countSyllables(w.toLowerCase()), 0);
 
   const avgWordsPerSentence = words / sentences;
   const avgSyllablesPerWord = syllables / words;

@@ -1,6 +1,6 @@
 import { deflateSync, inflateSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { pageBox, pageRotation, parseDocument } from "../pdf/_pdf-lib.js";
+import { UNREADABLE_PARTS, pageBox, pageRotation, parseDocument } from "../pdf/_pdf-lib.js";
 import { formatFileSize, mergePdfs, readPdfInfo } from "./pdf-merger.js";
 
 const inflate = async (d: Uint8Array) => new Uint8Array(inflateSync(d));
@@ -586,32 +586,39 @@ describe("object streams", () => {
       );
       expect(await readPdfInfo(data, inflate), parms).toEqual({
         ok: false,
-        error: "no pages found",
+        error: UNREADABLE_PARTS,
         pageCount: 0,
       });
     }
   });
 
-  it("cannot see pages inside streams with unsupported or chained filters", async () => {
-    const hex = latin1(`${Buffer.from(plain).toString("hex")}>`);
-    for (const filter of ["/ASCIIHexDecode", "[/ASCIIHexDecode /FlateDecode]"]) {
-      const r = await readPdfInfo(objStmPdf(`/Filter ${filter}`, hex), inflate);
-      expect(r, filter).toEqual({ ok: false, error: "no pages found", pageCount: 0 });
-    }
+  it("sees pages behind other filters and chains, and says when a filter is unknown", async () => {
+    const hex = (b: Uint8Array) => latin1(`${Buffer.from(b).toString("hex")}>`);
+    const info = (filter: string, data: Uint8Array) =>
+      readPdfInfo(objStmPdf(`/Filter ${filter}`, data), inflate);
+    expect(await info("/ASCIIHexDecode", hex(plain))).toEqual({ ok: true, pageCount: 1 });
+    const chain = await info("[/ASCIIHexDecode /FlateDecode]", hex(deflateSync(plain)));
+    expect(chain).toEqual({ ok: true, pageCount: 1 });
+    for (const filter of ["/FooDecode", "[/ASCIIHexDecode /FlateDecode]"])
+      expect(await info(filter, hex(plain)), filter).toEqual({
+        ok: false,
+        error: UNREADABLE_PARTS,
+        pageCount: 0,
+      });
   });
 
   it("treats an object stream that fails to inflate as unreadable, not as a crash", async () => {
     const data = objStmPdf("/Filter /FlateDecode", latin1("this is not deflate data"));
     expect(await readPdfInfo(data, inflate)).toEqual({
       ok: false,
-      error: "no pages found",
+      error: UNREADABLE_PARTS,
       pageCount: 0,
     });
     const rejecting = async () => {
       throw new Error("boom");
     };
     const ok = objStmPdf("/Filter /FlateDecode", new Uint8Array(deflateSync(plain)));
-    expect((await readPdfInfo(ok, rejecting)).error).toBe("no pages found");
+    expect((await readPdfInfo(ok, rejecting)).error).toBe(UNREADABLE_PARTS);
   });
 });
 

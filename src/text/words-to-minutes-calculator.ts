@@ -3,33 +3,60 @@
  * number of words that fit a given time.
  */
 
-export type SpeechPaceKey = "slow" | "average" | "fast";
+import { SILENT_READING_WPM, SPEECH_PACE_WPM, type SpeechPaceKey } from "./_speech-pace.js";
+
+export {
+  READING_ALOUD_WPM_RU,
+  SILENT_READING_WPM,
+  SILENT_READING_WPM_RU,
+  SPEECH_PACE_WPM,
+  SPEECH_PACE_WPM_RU,
+  type SpeechPaceKey,
+} from "./_speech-pace.js";
+export {
+  type Cue,
+  type CueKind,
+  DEFAULT_PAUSE_SECONDS,
+  DEFAULT_SLIDE_SECONDS,
+  type LimitCheck,
+  type MinuteMark,
+  type ParsedScript,
+  type RehearsalLine,
+  type ScriptOptions,
+  type ScriptSection,
+  type ScriptTiming,
+  type ScriptToken,
+  type SkipKind,
+  type TimingOptions,
+  checkLimit,
+  clockOf,
+  cueTime,
+  markedScript,
+  minuteMarks,
+  parseLength,
+  parseScript,
+  readCue,
+  rehearsalLines,
+  scriptSections,
+  scriptTiming,
+  wordsForTarget,
+} from "./_speech-script.js";
+export { speakToken, syllablesOf } from "./_spoken-english.js";
+export { russianSyllables, speakRussian } from "./_spoken-russian.js";
+export {
+  type SpeechVoice,
+  type SpeedScale,
+  VOICE_RATES,
+  VOICE_TEST,
+  WINDOWS_VOICES,
+  measuredVoice,
+  speedShare,
+  voiceFactor,
+  voicePace,
+  voiceSeconds,
+} from "./_speech-voices.js";
+
 export type SpeechDirection = "wordsToTime" | "timeToWords";
-
-/**
- * Words per minute for the three reference paces. The band is the one speech coaches
- * quote: audiobook narration and ceremonial reading sit near 110, a conference talk
- * lands around 140, and radio or podcast delivery reaches 180. Toastmasters uses 125–150
- * as its "comfortable" window, which straddles the average column.
- */
-export const SPEECH_PACE_WPM: Record<SpeechPaceKey, number> = {
-  slow: 110,
-  average: 140,
-  fast: 180,
-};
-
-/**
- * Silent reading of continuous English prose, from Brysbaert's 2019 meta-analysis of
- * 190 studies. Silent reading runs roughly 70% faster than reading the same text aloud.
- */
-export const SILENT_READING_WPM = 238;
-
-/**
- * Silent reading of Russian prose: 184 words per minute in the IReST study
- * (Trauzettel-Klosinski & Dietz, 2012), which measured the same texts in 17 languages.
- * Russian words are longer than English ones, so fewer of them fit in a minute.
- */
-export const SILENT_READING_WPM_RU = 184;
 
 /**
  * Characters (with spaces) per Russian word in running text: an average word of about
@@ -40,6 +67,10 @@ export const CHARS_PER_WORD_RU = 6.5;
 
 /** A double-spaced 12 pt manuscript page — the unit speech scripts are printed in. */
 export const WORDS_PER_SCRIPT_PAGE = 250;
+
+/** A Russian page of typescript: 1,800 characters with spaces. */
+export const CHARS_PER_PAGE_RU = 1800;
+export const WORDS_PER_PAGE_RU = CHARS_PER_PAGE_RU / CHARS_PER_WORD_RU;
 
 export const MIN_WPM = 50;
 export const MAX_WPM = 400;
@@ -68,7 +99,7 @@ export interface WordsToMinutesResult {
   average: SpeechPaceTime;
   fast: SpeechPaceTime;
   silentReading: SpeechPaceTime;
-  /** Double-spaced manuscript pages at 250 words per page. */
+  /** Pages: double-spaced ones of 250 words unless `wordsPerPage` says otherwise. */
   scriptPages: number;
   /** In time-to-words mode: how many words each pace needs to fill the target. */
   wordsAtSlow: number;
@@ -88,6 +119,10 @@ export interface WordsToMinutesInput {
   wpm?: number;
   /** Silent-reading pace; defaults to {@link SILENT_READING_WPM} (English prose). */
   readingWpm?: number;
+  /** The three reference paces; defaults to {@link SPEECH_PACE_WPM} (English). */
+  paces?: Record<SpeechPaceKey, number>;
+  /** Words on a page; defaults to {@link WORDS_PER_SCRIPT_PAGE}. */
+  wordsPerPage?: number;
 }
 
 function paceTime(words: number, wpm: number): SpeechPaceTime {
@@ -103,8 +138,8 @@ function paceTime(words: number, wpm: number): SpeechPaceTime {
   return { wpm: safeWpm, totalSeconds, hours, minutes, seconds, clock };
 }
 
-export function clampWpm(wpm: number | undefined): number {
-  if (!Number.isFinite(wpm) || wpm === undefined) return SPEECH_PACE_WPM.average;
+export function clampWpm(wpm: number | undefined, fallback = SPEECH_PACE_WPM.average): number {
+  if (!Number.isFinite(wpm) || wpm === undefined) return fallback;
   return Math.min(MAX_WPM, Math.max(MIN_WPM, Math.round(wpm)));
 }
 
@@ -130,7 +165,8 @@ const round1 = (n: number) => Math.round(n * 10) / 10;
 export function wordsToMinutes(input: WordsToMinutesInput): WordsToMinutesResult {
   const direction: SpeechDirection =
     input.direction === "timeToWords" ? "timeToWords" : "wordsToTime";
-  const wpm = clampWpm(input.wpm);
+  const paces = input.paces ?? SPEECH_PACE_WPM;
+  const wpm = clampWpm(input.wpm, paces.average);
 
   const text = input.text ?? "";
   const hasText = text.trim().length > 0;
@@ -165,15 +201,21 @@ export function wordsToMinutes(input: WordsToMinutesInput): WordsToMinutesResult
     characters,
     wpm,
     headline,
-    slow: paceTime(words, SPEECH_PACE_WPM.slow),
-    average: paceTime(words, SPEECH_PACE_WPM.average),
-    fast: paceTime(words, SPEECH_PACE_WPM.fast),
+    slow: paceTime(words, paces.slow),
+    average: paceTime(words, paces.average),
+    fast: paceTime(words, paces.fast),
     silentReading: paceTime(words, input.readingWpm ?? SILENT_READING_WPM),
-    scriptPages: words > 0 ? round1(words / WORDS_PER_SCRIPT_PAGE) : 0,
-    wordsAtSlow: wordsForSeconds(targetSeconds, SPEECH_PACE_WPM.slow),
-    wordsAtAverage: wordsForSeconds(targetSeconds, SPEECH_PACE_WPM.average),
-    wordsAtFast: wordsForSeconds(targetSeconds, SPEECH_PACE_WPM.fast),
+    scriptPages: words > 0 ? round1(words / (input.wordsPerPage ?? WORDS_PER_SCRIPT_PAGE)) : 0,
+    wordsAtSlow: wordsForSeconds(targetSeconds, paces.slow),
+    wordsAtAverage: wordsForSeconds(targetSeconds, paces.average),
+    wordsAtFast: wordsForSeconds(targetSeconds, paces.fast),
   };
+}
+
+/** A length in seconds as the clock parts every figure of the calculator is shown with. */
+export function speechTime(totalSeconds: number, wpm: number): SpeechPaceTime {
+  const seconds = totalSeconds > 0 ? Math.max(1, Math.round(totalSeconds)) : 0;
+  return { wpm, ...splitSeconds(seconds) };
 }
 
 function splitSeconds(totalSeconds: number): Omit<SpeechPaceTime, "wpm"> {
@@ -217,4 +259,15 @@ export function parseLocaleNumber(raw: string, lang: "en" | "ru"): number {
   else t = t.replace(/,(?=\d{3}(\D|$))/g, "").replace(",", ".");
   if (!/^-?(\d+\.?\d*|\.\d+)$/.test(t)) return Number.NaN;
   return Number.parseFloat(t);
+}
+
+/**
+ * Reads a count of things (words, characters, slides). A count has no fraction, so "1.500"
+ * and "1,500" are both fifteen hundred in either language; "2,5" stays two and a half for the
+ * caller to object to.
+ */
+export function parseCount(raw: string, lang: "en" | "ru"): number {
+  const t = raw.trim().replace(/[\s']/g, "");
+  if (/^[1-9]\d{0,2}([.,])\d{3}(?:\1\d{3})*$/.test(t)) return Number(t.replace(/[.,]/g, ""));
+  return parseLocaleNumber(raw, lang);
 }
