@@ -87,6 +87,11 @@ export interface Grid extends Box {
   cells: GridCell[];
   color: string;
   width: number;
+  /**
+   * Ruled across only, with no rules between the columns: the number of rows of its head
+   * (above the first rule inside). Undefined for a grid of drawn cells.
+   */
+  open?: number;
 }
 
 export interface Picture extends Box {
@@ -744,6 +749,308 @@ function findGrids(h: Rule[], v: Rule[], fills: Fill[], page: Box): Grid[] {
 }
 
 /* ------------------------------------------------------------------ *
+ * Tables ruled across only
+ * ------------------------------------------------------------------ */
+
+/** Rules of one table start and end together. */
+const sameSpan = (a: Rule, b: Rule) =>
+  Math.abs(a.from - b.from) <= TOL && Math.abs(a.to - b.to) <= TOL;
+
+/** Where a word sits for the purpose of finding its cell: the middle of its letters. */
+const midY = (w: Word) => w.y - 0.3 * w.size;
+
+/** Words of one line set close together: one cell's text, or text that spans cells. */
+function phrases(words: Word[]): Array<{ x0: number; x1: number; words: Word[] }> {
+  const out: Array<{ x0: number; x1: number; words: Word[] }> = [];
+  for (const w of [...words].sort((a, b) => a.x0 - b.x0)) {
+    const last = out[out.length - 1];
+    if (last && w.x0 - last.x1 <= 0.6 * Math.max(w.size, last.words[0].size)) {
+      last.x1 = Math.max(last.x1, w.x1);
+      last.words.push(w);
+    } else out.push({ x0: w.x0, x1: w.x1, words: [w] });
+  }
+  return out;
+}
+
+interface OpenLine {
+  y: number;
+  size: number;
+  words: Word[];
+  /** Index of the space between two rules of the frame. */
+  band: number;
+}
+
+/**
+ * A table of the kind most reports and papers print: rules across the top, under the head and
+ * at the bottom, none between the columns. The columns are the white strips that run down
+ * through the lines of the body; a line of the head whose words cross a strip spans those
+ * columns. `frame` holds rules of one length, top to bottom.
+ */
+function openGrid(frame: Rule[], inner: Rule[], rows: Row[]): Grid | null {
+  const top = frame[0];
+  const bottom = frame[frame.length - 1];
+  const x0 = Math.min(...frame.map((r) => r.from));
+  const x1 = Math.max(...frame.map((r) => r.to));
+  const lines: OpenLine[] = [];
+  for (const row of rows) {
+    const words = row.words.filter((w) => {
+      const cx = (w.x0 + w.x1) / 2;
+      return w.grid < 0 && cx > x0 && cx < x1 && midY(w) > top.at && midY(w) < bottom.at;
+    });
+    if (words.length === 0) continue;
+    const y = midY(words[0]);
+    let band = 0;
+    while (band < frame.length - 2 && y > frame[band + 1].at) band++;
+    lines.push({ y: row.y, size: row.size, words, band });
+  }
+  lines.sort((a, b) => a.y - b.y);
+  // The space under the first rule is the head when rules divide the table further.
+  const headed = frame.length > 2 && lines.some((l) => l.band === 0);
+  const body = headed ? lines.filter((l) => l.band > 0) : lines;
+  // Lines of several pieces show the columns; a line of one piece may span them.
+  const multi = body.filter((l) => phrases(l.words).length > 1);
+  if (multi.length < 2 || multi.length < 0.5 * body.length) return null;
+  const em = median(body.map((l) => l.size));
+  const spans = multi.flatMap((l) => l.words.map((w) => [w.x0, w.x1] as [number, number]));
+  spans.sort((a, b) => a[0] - b[0]);
+  const strips: Array<[number, number]> = [];
+  let reach = spans[0][1];
+  for (const [a, b] of spans.slice(1)) {
+    if (a - reach >= 0.9 * em) strips.push([reach, a]);
+    reach = Math.max(reach, b);
+  }
+  if (strips.length === 0) return null;
+  const zones = strips.length + 1;
+  // Each column must be a column of cells, not of prose.
+  const zoneOf = (x: number) => strips.filter(([a]) => x > a).length;
+  const chars = Array.from({ length: zones }, () => ({ chars: 0, lines: 0 }));
+  const pieces = Array.from({ length: zones }, () => [] as Word[][]);
+  for (const l of body) {
+    const per = new Map<number, Word[]>();
+    for (const w of l.words) {
+      const z = zoneOf((w.x0 + w.x1) / 2);
+      per.set(z, [...(per.get(z) ?? []), w]);
+      chars[z].chars += w.text.length + 1;
+    }
+    for (const [z, words] of per) {
+      chars[z].lines++;
+      pieces[z].push(words);
+    }
+  }
+  if (chars.some((c) => c.lines === 0)) return null;
+  if (chars.filter((c) => c.chars / c.lines > 36).length >= 2) return null;
+  // A column of prose: lines of several words, each ended only because the first word of the
+  // next would not have fitted. Cells are short, or figures, or end where their text ends.
+  const prose = pieces.map((list) => {
+    if (list.length < 4) return false;
+    const edge = Math.max(...list.flat().map((w) => w.x1));
+    let full = 0;
+    for (let k = 0; k + 1 < list.length; k++) {
+      const line = list[k];
+      const next = list[k + 1][0];
+      const room = edge - line[line.length - 1].x1;
+      if (room < next.x1 - next.x0 + 0.5 * next.size) full++;
+    }
+    const worded = list.filter((ws) => ws.filter((w) => /\p{L}{2}/u.test(w.text)).length >= 3);
+    return full >= 0.7 * (list.length - 1) && worded.length >= 0.7 * list.length;
+  });
+  // Two columns of prose are a page set in columns; between only two rules (a head and a foot
+  // rule, say) there must be no prose at all.
+  if (prose.filter(Boolean).length >= 2 || (frame.length === 2 && prose.some(Boolean))) return null;
+  // Rows of a table hold more than one line between two rules somewhere; a rule under every
+  // line is a form to fill in.
+  const bands = new Map<number, number>();
+  for (const l of lines) bands.set(l.band, (bands.get(l.band) ?? 0) + 1);
+  if (![...bands.values()].some((n) => n >= 2)) return null;
+
+  // Cut each strip in the widest gap between the words of the head inside it, leaving out
+  // words that run over a whole strip: they span columns.
+  const crossing = (l: OpenLine) =>
+    phrases(l.words).filter((p) => strips.some(([a, b]) => p.x0 <= a && p.x1 >= b));
+  const spanning = new Set(lines.flatMap((l) => crossing(l).flatMap((p) => p.words)));
+  const headWords = lines
+    .filter((l) => !body.includes(l))
+    .flatMap((l) => l.words)
+    .filter((w) => !spanning.has(w));
+  const xs = [x0];
+  for (const [a, b] of strips) {
+    const taken = headWords
+      .filter((w) => w.x1 > a && w.x0 < b)
+      .map((w) => [Math.max(a, w.x0), Math.min(b, w.x1)] as [number, number])
+      .sort((p, q) => p[0] - q[0]);
+    let best: [number, number] = [a, a];
+    let from = a;
+    for (const [p, q] of [...taken, [b, b] as [number, number]]) {
+      if (p - from > best[1] - best[0]) best = [from, p];
+      from = Math.max(from, q);
+    }
+    // A word over the whole strip spans the columns: cut in the middle.
+    xs.push(best[1] > best[0] ? (best[0] + best[1]) / 2 : (a + b) / 2);
+  }
+  xs.push(x1);
+
+  // Rows: the head runs down to the first rule inside, split by short rules under part of it
+  // and below a line that spans columns; in the body every line that starts a cell in the
+  // first column, or fills two cells, starts a row.
+  const groups: OpenLine[][] = [];
+  const cuts: number[] = [];
+  const head = lines.filter((l) => !body.includes(l));
+  if (head.length) {
+    const sep = frame[1].at;
+    const under = inner.filter(
+      (r) => r.at > top.at + 1 && r.at < sep - 1 && r.from >= x0 - TOL && r.to <= x1 + TOL,
+    );
+    const marks = under.map((r) => r.at);
+    let cur: OpenLine[] = [];
+    for (const [k, l] of head.entries()) {
+      const prev = head[k - 1];
+      const split =
+        prev &&
+        (marks.some((m) => m > midY(prev.words[0]) && m < midY(l.words[0])) ||
+          crossing(prev).length > 0 ||
+          crossing(l).length > 0);
+      if (split && cur.length) {
+        groups.push(cur);
+        cur = [];
+      }
+      cur.push(l);
+    }
+    if (cur.length) groups.push(cur);
+  }
+  const headRows = groups.length;
+  // A short rule under part of the head joins the columns it spans (a "cmidrule").
+  const ruled = new Map<number, Set<number>>();
+  for (const [r, group] of groups.entries()) {
+    const low = midY(group[group.length - 1].words[0]);
+    const next = groups[r + 1]?.[0];
+    const rule = inner.find(
+      (m) =>
+        m.at > low &&
+        (!next || m.at < midY(next.words[0])) &&
+        m.at < frame[1].at - 1 &&
+        m.from >= x0 - TOL &&
+        m.to <= x1 + TOL &&
+        m.to - m.from < x1 - x0 - 2 * TOL,
+    );
+    if (!rule) continue;
+    const words = group.flatMap((l) => l.words);
+    const set = new Set<number>();
+    for (const [k, [a, b]] of strips.entries())
+      if (a >= rule.from - TOL && b <= rule.to + TOL) set.add(k);
+    // Only when the words above it stand over that part.
+    if (words.every((w) => w.x0 >= rule.from - TOL && w.x1 <= rule.to + TOL)) ruled.set(r, set);
+  }
+  for (const [k, l] of body.entries()) {
+    const prev = body[k - 1];
+    const filled = new Set(l.words.map((w) => zoneOf((w.x0 + w.x1) / 2)));
+    const starts =
+      !prev ||
+      prev.band !== l.band ||
+      filled.has(0) ||
+      filled.size > 1 ||
+      crossing(l).length > 0 ||
+      l.y - prev.y > 1.6 * Math.max(l.size, prev.size);
+    if (starts || groups.length === headRows) groups.push([l]);
+    else groups[groups.length - 1].push(l);
+  }
+  if (groups.length < 2) return null;
+  const ys = [top.at];
+  for (let k = 1; k < groups.length; k++) {
+    const a = groups[k - 1][groups[k - 1].length - 1];
+    const b = groups[k][0];
+    const ya = midY(a.words[0]);
+    const yb = midY(b.words[0]);
+    const rule = frame.find((r) => r.at > ya && r.at < yb);
+    ys.push(rule ? rule.at : (ya + yb) / 2);
+  }
+  ys.push(bottom.at);
+
+  const cells: GridCell[] = [];
+  for (const [r, group] of groups.entries()) {
+    // Columns joined by words that cross the strip between them.
+    const joined = new Set<number>(ruled.get(r) ?? []);
+    for (const l of group)
+      for (const p of crossing(l))
+        for (const [k, [a, b]] of strips.entries()) if (p.x0 <= a && p.x1 >= b) joined.add(k);
+    let c = 0;
+    while (c < zones) {
+      let span = 1;
+      while (joined.has(c + span - 1)) span++;
+      cells.push({
+        row: r,
+        col: c,
+        rowSpan: 1,
+        colSpan: span,
+        x0: xs[c],
+        x1: xs[c + span],
+        y0: ys[r],
+        y1: ys[r + 1],
+        shade: "",
+      });
+      c += span;
+    }
+  }
+  const visible = frame.find((r) => !isNearWhite(r.color));
+  return {
+    x0,
+    y0: top.at,
+    x1,
+    y1: bottom.at,
+    xs,
+    ys,
+    cells,
+    color: visible ? (visible.color === "000000" ? "auto" : visible.color) : "FFFFFF",
+    width: Math.max(0.25, Math.min(3, median(frame.map((r) => r.width)))),
+    open: headRows,
+  };
+}
+
+/** Tables ruled across only, found between rules of one length. */
+function openGrids(h: Rule[], rows: Row[], grids: Grid[]): Grid[] {
+  const free = h
+    .filter((r) => !r.used && r.to - r.from >= 72)
+    .filter(
+      (r) =>
+        !grids.some(
+          (g) => r.at >= g.y0 - TOL && r.at <= g.y1 + TOL && r.to > g.x0 && r.from < g.x1,
+        ),
+    )
+    .sort((a, b) => a.at - b.at);
+  const out: Grid[] = [];
+  const seen = new Set<Rule>();
+  for (const first of free) {
+    if (seen.has(first)) continue;
+    const chain = free.filter((r) => sameSpan(r, first));
+    for (const r of chain) seen.add(r);
+    if (chain.length < 2 || chain.length > 80) continue;
+    let i = 0;
+    while (i < chain.length - 1) {
+      let found: Grid | null = null;
+      let j = chain.length - 1;
+      for (; j > i; j--) {
+        found = openGrid(chain.slice(i, j + 1), free, rows);
+        if (found) break;
+      }
+      if (!found) {
+        i++;
+        continue;
+      }
+      out.push(found);
+      for (const r of free)
+        if (
+          r.at >= found.y0 - 0.5 &&
+          r.at <= found.y1 + 0.5 &&
+          r.from >= found.x0 - TOL &&
+          r.to <= found.x1 + TOL
+        )
+          r.used = true;
+      i = j + 1;
+    }
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------ *
  * Glyphs to words to rows
  * ------------------------------------------------------------------ */
 
@@ -915,6 +1222,70 @@ function wordsOf(line: Line, grids: Grid[]): Word[] {
   }
   flush();
   return words;
+}
+
+/**
+ * A drop cap: a large initial that stands beside the first lines of a paragraph and sits on the
+ * baseline of the last of them. It goes back to the start of the first line, joined to the rest
+ * of its word, in the size of the text; the lines beside it start where it starts.
+ */
+function dropCaps(rows: Row[]): Row[] {
+  const sorted = [...rows].sort((a, b) => a.y - b.y);
+  for (const row of sorted) {
+    const lead = row.words[0];
+    if (!lead) continue;
+    // The initial may stand in a word of its own or touch the first word of its line.
+    let n = 0;
+    while (n < lead.glyphs.length && lead.glyphs[n].style.size >= 2 * row.size) n++;
+    const capText = lead.glyphs
+      .slice(0, n)
+      .map((g) => g.c)
+      .join("");
+    if (n === 0 || !/^\p{Lu}\p{L}?$/u.test(capText)) continue;
+    const last = lead.glyphs[n - 1];
+    const cap: Word = {
+      ...lead,
+      glyphs: lead.glyphs.slice(0, n),
+      text: capText,
+      x1: last.x + last.w,
+      size: Math.max(...lead.glyphs.slice(0, n).map((g) => g.style.size)),
+    };
+    const tail = lead.glyphs.slice(n);
+    const own: Word[] = tail.length
+      ? [{ ...lead, glyphs: tail, text: tail.map((g) => g.c).join(""), x0: tail[0].x }]
+      : [];
+    // Lines beside it: above its baseline, below its top, starting just right of it.
+    const beside = sorted.filter(
+      (r) =>
+        r !== row &&
+        r.y < row.y &&
+        r.y > row.y - 1.1 * cap.size &&
+        Math.abs(r.size - row.size) < 0.15 * row.size &&
+        r.words[0].x0 >= cap.x1 - 1 &&
+        r.words[0].x0 < cap.x1 + 1.5 * row.size &&
+        !r.words.some((w) => w.x0 < cap.x0),
+    );
+    if (beside.length === 0) continue;
+    const first = beside[0];
+    const head = first.words[0];
+    const glyphs = cap.glyphs.map((g) => ({
+      ...g,
+      y: head.y,
+      style: { ...g.style, size: head.glyphs[0].style.size },
+    }));
+    row.words = [...own, ...row.words.slice(1)];
+    if (head.x0 - cap.x1 < 0.25 * row.size) {
+      first.words[0] = {
+        ...head,
+        glyphs: [...glyphs, ...head.glyphs],
+        x0: cap.x0,
+        text: cap.text + head.text,
+      };
+    } else first.words.unshift({ ...cap, glyphs, y: head.y, size: head.size });
+    for (const r of [...beside.slice(1), row])
+      if (r.words.length) r.words[0] = { ...r.words[0], x0: Math.min(r.words[0].x0, cap.x0) };
+  }
+  return rows.filter((r) => r.words.length > 0);
 }
 
 /** Puts a right-to-left line into reading order; a PDF stores it left to right. */
@@ -1207,6 +1578,13 @@ export function analyzePage(page: RenderedPage, options: AnalyzeOptions = {}): P
     return out;
   };
   let rows = build();
+  if (options.tables !== false) {
+    const open = openGrids(h, rows, grids);
+    if (open.length) {
+      grids = [...grids, ...open];
+      rows = build();
+    }
+  }
 
   drawnBullets(raw, rows);
 
@@ -1249,6 +1627,8 @@ export function analyzePage(page: RenderedPage, options: AnalyzeOptions = {}): P
     checkBoxes(boxes, rows);
     drawnBullets(raw, rows);
   }
+
+  rows = dropCaps(rows);
 
   for (const row of rows) {
     for (const w of row.words) {

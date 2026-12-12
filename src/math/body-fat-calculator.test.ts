@@ -40,10 +40,8 @@ describe("calculateBodyFat", () => {
     // BMI 80 / 1.8^2 = 24.69 ; Deurenberg 1.2*24.69 + 0.23*30 - 10.8 - 5.4 = 20.33
     expect(r.bmi).toBe(24.7);
     expect(r.bmiPercent).toBe(20.3);
-    // Jackson & Pollock ideal at 30 = 12.7 ; lean 65.28 / 0.873 = 74.78
-    expect(r.idealPercent).toBe(12.7);
-    expect(r.idealWeightKg).toBe(74.8);
-    expect(r.fatToLoseKg).toBe(5.2);
+    // No age "ideal": the table fitness sites credit to Jackson & Pollock is not in their papers.
+    expect(Object.keys(r)).not.toContain("idealPercent");
   });
 
   it("applies the U.S. Navy formula for women (uses hips)", () => {
@@ -51,7 +49,6 @@ describe("calculateBodyFat", () => {
     const r = calculateBodyFat(woman);
     expect(r.navyPercent).toBe(28.9);
     expect(r.category).toBe("average");
-    expect(r.idealPercent).toBe(19.3);
     // Deurenberg: 1.2 * 22.04 + 6.9 - 5.4 = 27.95
     expect(r.bmiPercent).toBe(27.9);
   });
@@ -67,14 +64,6 @@ describe("calculateBodyFat", () => {
     expect(calculateBodyFat({ ...woman, hipCm: 0 }).navyPercent).toBeNull();
     // zero neck
     expect(calculateBodyFat({ ...man, neckCm: 0 }).navyPercent).toBeNull();
-  });
-
-  it("interpolates the ideal body fat between table ages and clamps outside", () => {
-    // male 27: 10.5 + (2/5)(12.7 - 10.5) = 11.38
-    expect(calculateBodyFat({ ...man, age: 27 }).idealPercent).toBe(11.4);
-    expect(calculateBodyFat({ ...man, age: 16 }).idealPercent).toBe(8.5);
-    expect(calculateBodyFat({ ...man, age: 80 }).idealPercent).toBe(20.9);
-    expect(calculateBodyFat({ ...woman, age: 55 }).idealPercent).toBe(26.3);
   });
 
   it("clamps extreme estimates to 2–75%", () => {

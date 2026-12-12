@@ -110,8 +110,8 @@ function diffDays(from: Date, to: Date): number {
 /**
  * Gestational age, in days, that the given date already represents.
  *
- * Naegele's rule assumes ovulation on cycle day 14, so a known conception date is itself
- * 14 days of gestation. A day-3 embryo transfer is 17 days (14 + 3) and a day-5 blastocyst
+ * Naegele's rule assumes ovulation two weeks after the first day of the last period, so a
+ * known conception date is itself 14 days of gestation. A day-3 embryo transfer is 17 days (14 + 3) and a day-5 blastocyst
  * transfer is 19 days (14 + 5) — the offsets IVF clinics use to issue an EDD.
  */
 const OFFSET_DAYS: Record<Exclude<DueDateMethod, "lmp" | "ultrasound">, number> = {

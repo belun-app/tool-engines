@@ -5,7 +5,7 @@
  */
 
 /** The version of this package. */
-export const version = "0.2.0";
+export const version = "0.3.0";
 
 /** Every module subpath: `import("@belun-app/tool-engines/" + subpath)`. */
 export const modules = [
@@ -29,6 +29,7 @@ export const modules = [
   "convert/svg-to-png-converter",
   "convert/unit-converter",
   "convert/url-slug-generator",
+  "dev/html-entities",
   "dev/base64",
   "dev/chmod-calculator",
   "dev/color-contrast-checker",
@@ -167,6 +168,7 @@ export const modules = [
   "system/gamepad-tester",
   "system/keyboard-tester",
   "system/microphone-test",
+  "system/speaker-cleaner",
   "system/webcam-test",
   "text/abbreviations",
   "text/en-words",
@@ -174,6 +176,8 @@ export const modules = [
   "text/exam-words",
   "text/hunspell",
   "text/length-goal",
+  "text/markdown-entities",
+  "text/markdown-inline",
   "text/page-layout",
   "text/ru-words",
   "text/speech-pace",
@@ -220,6 +224,8 @@ export const modules = [
   "utility/barcode-draw",
   "utility/barcode-gs1",
   "utility/barcode-tables",
+  "utility/password-dict",
+  "utility/password-match",
   "utility/pomodoro-core",
   "utility/pomodoro-log",
   "utility/pomodoro-plan",

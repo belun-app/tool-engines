@@ -128,7 +128,7 @@ describe("countWords", () => {
     expect(r.averageWordLength).toBe(4);
   });
 
-  // Review finding: rounded to one decimal, printed with two.
+  // Regression: rounded to one decimal, printed with two.
   it("rounds the averages to two decimals", () => {
     // 26 letters in 9 words, 9 words in 2 sentences; 14 words in 3 sentences.
     expect(countWords("The cat sat on the mat. The dog ran!").averageWordLength).toBe(2.89);

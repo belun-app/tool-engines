@@ -443,8 +443,16 @@ function findGutter(items: Item[]): Gutter | null {
     starts.set(k, (starts.get(k) ?? 0) + 1);
   }
   const left = Math.min(...segs.map((s) => s.x0));
-  for (const [x, n] of starts)
-    if (n >= 4 && x > left + 6 * em) centres.set(x - 4, (centres.get(x - 4) ?? 0) + n);
+  for (const [x, n] of starts) {
+    if (n < 4 || x <= left + 6 * em) continue;
+    centres.set(x - 4, (centres.get(x - 4) ?? 0) + n);
+    // Bullets and numbers of a list hang out to the left of the column's text.
+    const hang = Math.min(...segs.filter((s) => s.x0 < x && s.x0 > x - 2.5 * em).map((s) => s.x0));
+    if (Number.isFinite(hang)) {
+      const at = Math.round((hang - 3) / 2) * 2;
+      centres.set(at, (centres.get(at) ?? 0) + n);
+    }
+  }
 
   let best: (Gutter & { score: number }) | null = null;
   const candidates = [...centres.entries()].sort((a, b) => b[1] - a[1]).slice(0, 24);
@@ -874,12 +882,15 @@ function tableFromGrid(grid: Grid, index: number, L: number, ctx: FlowContext): 
       c += own.colSpan;
     }
   }
-  const { header, boldTop } = headRows(rows, lines);
+  const found = headRows(rows, lines);
+  const { boldTop } = found;
+  // A table ruled across only knows its head from the rule under it.
+  const header = grid.open && grid.open < rows.length ? grid.open : found.header;
   return {
     t: "table",
     cols,
     rows,
-    border: { color: grid.color, width: grid.width },
+    border: grid.open === undefined ? { color: grid.color, width: grid.width } : null,
     indent: grid.x0 - L,
     before: 0,
     pageBreak: false,
@@ -1135,7 +1146,30 @@ function paragraphsOf(
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
     const prev = cur ? rows[i - 1] : undefined;
-    const list = listStart(row, rows[i + 1], L);
+    let list = listStart(row, rows[i + 1], L);
+    // "(1)" at the start of a line in the middle of a running sentence is no list item: the
+    // line above is full, ends without a stop, and the line starts where the lines above do.
+    if (list?.kind === "number" && cur && !cur.list && prev && row.segs.length === 1) {
+      const tail = rowText(wordsIn(prev)).trimEnd();
+      const marker = row.segs[0].words[0];
+      const room = Math.min(rights[i - 1], R) - prev.x1;
+      const next = rows[i + 1];
+      const hangs = next !== undefined && next.segs.length === 1 && Math.abs(next.x0 - row.x0) > 3;
+      // The next number further down at the same place makes it a list after all.
+      const value = list.value;
+      const goesOn = rows.slice(i + 1, i + 30).some((r) => {
+        const m = r.segs[0]?.words[0]?.text.match(NUMBER_RE);
+        return m != null && Number(m[1] ?? m[2]) === value + 1 && Math.abs(r.x0 - row.x0) < 3;
+      });
+      if (
+        !goesOn &&
+        !/[.:;!?]$/.test(tail) &&
+        room < marker.x1 - marker.x0 + 0.2 * row.size &&
+        Math.abs(row.x0 - prev.x0) < 3 &&
+        !hangs
+      )
+        list = null;
+    }
     let joins = false;
     // One heading element is one paragraph, and no other text is part of it.
     const own = headingTag(row);
@@ -1198,7 +1232,9 @@ function paragraphsOf(
           Math.abs(shift) < 3 || (shift < 0 && shift > -6 * size) || (shift < 6 * size && hangs);
       }
       const code = mono[i] && mono[i - 1];
-      joins = sameSize && !boldBreak && lead && dy > 0 && (code || (full && aligned));
+      // A bold lead-in that fills the first line of a list item goes on in the next line.
+      const runIn = boldBreak && cur.list !== null && cur.rows.length === 1 && full;
+      joins = sameSize && (!boldBreak || runIn) && lead && dy > 0 && (code || (full && aligned));
       // A heading set on two lines: same large size, tight leading.
       const big = ctx.headings.some((h) => Math.abs(h.size - styles[i].size) < 0.6);
       if (!joins && big && !ctx.inCell && sameSize && !boldBreak && dy > 0 && dy < 1.4 * size) {
@@ -1263,6 +1299,23 @@ function isCompound(tail: string, head: string, vocab: Set<string>): boolean {
   if (vocab.has(`${a}-${b}`)) return true;
   // Two whole words of the document that are never written as one: "sequence-aligned".
   return a.length > 3 && b.length > 3 && vocab.has(a) && vocab.has(b);
+}
+
+/**
+ * A web address broken at the end of a line goes on in the next one without a space, and a
+ * hyphen in it is part of it: typesetters break addresses, they do not hyphenate them.
+ */
+function urlBreak(tail: string, head: string): boolean {
+  if (!/^(?:\(?[a-z][a-z+.-]*:\/\/|www\.)\S+$/i.test(tail)) return false;
+  if (tail.endsWith("-")) return true;
+  if (!tail.endsWith("/")) return false;
+  // After a slash only what looks like more of the address: a path ("fy2025/report.pdf"), a
+  // query, or a file name ("report.pdf"); not a word of the sentence ("U.S.", "e.g.,",
+  // "non-profit", "2026-27").
+  if (/^\p{L}{1,4}\/\p{L}{1,4}[.,;:]?$/u.test(head)) return false; // "and/or"
+  return (
+    /^[\w~%.-]*[\w~%-][/?#=&]\S*$/.test(head) || /^[\w~%-]{2,}\.[a-z0-9]{1,5}[.,;)]?$/.test(head)
+  );
 }
 
 function trimHyphen(runs: Run[]): void {
@@ -1362,7 +1415,9 @@ function finishParagraph(
         bothCentred &&
         p.heading > 0 &&
         R - L - (prevRow.x1 - prevRow.x0) > head.x1 - head.x0 + size;
-      if (
+      if (urlBreak(tail.text, head.text)) {
+        // Joined as printed.
+      } else if (
         soft ||
         (hyphen && ctx.options.dehyphenate && !isCompound(tail.text, head.text, ctx.vocab))
       )
@@ -1756,10 +1811,21 @@ function findRunning(pages: PageContent[]): { top: Candidate[][]; bottom: Candid
     }
     for (const list of groups.values()) {
       const y = median(list.map((c) => c.row.y));
-      const near = list.filter((c) => Math.abs(c.row.y - y) < 8);
+      // A page with other margins (contents, a page set in landscape) carries the line a little
+      // higher or lower, but still as its outermost line.
+      const outermost = (c: Candidate) => {
+        const rows = c.page.rows.filter((r) => r.words.every((w) => w.grid < 0));
+        return c.row === (side === "top" ? rows[0] : rows[rows.length - 1]);
+      };
+      const near = list.filter((c) => Math.abs(c.row.y - y) < 8 || outermost(c));
       const seen = new Set(near.map((c) => c.order)).size;
-      // Two pages are enough only when both carry the line.
-      const enough = pages.length === 2 ? seen === 2 : seen >= 3 && seen >= 0.4 * pages.length;
+      // Two pages are enough only when both carry the line; of three, two.
+      const enough =
+        pages.length === 2
+          ? seen === 2
+          : pages.length === 3
+            ? seen >= 2
+            : seen >= 3 && seen >= 0.4 * pages.length;
       if (enough) result[side].push(near);
     }
     result[side].sort((a, b) => a[0].row.y - b[0].row.y);
@@ -2057,7 +2123,10 @@ export function joinAcross(prev: Block[], next: Block[], options: JoinOptions): 
   const head = start.text.split(/\s+/)[0] ?? "";
   const sure = options.sure || sameElement(prev, a, next, b);
   if (!sure && (SENTENCE_END.test(said.text.trimEnd()) || !LOWER_START.test(head))) return;
-  if (HYPHEN_END.test(tail)) {
+  if (urlBreak(tail, head)) {
+    // Joined as printed.
+  } else if (tail.endsWith("­")) trimHyphen(a.runs);
+  else if (HYPHEN_END.test(tail)) {
     if (dehyphenate && LOWER_START.test(head) && !isCompound(tail, head, vocab)) trimHyphen(a.runs);
   } else pushText(a.runs, " ", { ...said.style, vert: "", link: "" });
   for (const r of b.runs) {
@@ -2127,7 +2196,18 @@ function restoreNotes(pages: PageBlocks[], notes: Note[], loose: number[]): void
 }
 
 /** Lays out every page. */
-export function layoutDocument(all: PageContent[], options: LayoutOptions): DocumentBlocks {
+export function layoutDocument(all: PageContent[], given: LayoutOptions): DocumentBlocks {
+  // A file that marks the breaks of its words with soft hyphens prints a hyphen at the end of
+  // a line only where the word has one.
+  let soft = 0;
+  for (const p of all)
+    for (const r of p.rows) if (r.words[r.words.length - 1]?.text.endsWith("­")) soft++;
+  let hard = 0;
+  for (const p of all)
+    for (const r of p.rows) if (/\p{L}-$/u.test(r.words[r.words.length - 1]?.text ?? "")) hard++;
+  // Only where soft hyphens make most of the breaks: a few of them in a file that breaks its
+  // words with plain hyphens say nothing.
+  const options = soft >= 2 && soft >= 3 * hard ? { ...given, dehyphenate: false } : given;
   const running: ReturnType<typeof findRunning> =
     options.running === "text" ? { top: [], bottom: [] } : findRunning(all);
   vetRunning(running, all);

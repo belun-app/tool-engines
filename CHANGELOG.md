@@ -4,6 +4,89 @@ All notable changes to this package are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/) (before 1.0, minor versions may break APIs).
 
+## [0.3.0] - 2026-12-12
+
+Ten engines were rewritten or extended after a review of their tools, and five of them change
+their API: `dev/xml-formatter`, `dev/text-to-binary`, `utility/password-strength-checker`,
+`math/body-fat-calculator` and `math/bmi-calculator`. Read **Changed** and **Removed** before
+upgrading. Everything else is additive.
+
+### Added
+
+- `system/speaker-cleaner`: the schedule behind a water-eject tone. A pulsed tone (100–500 Hz,
+  165 Hz by default, 1.6 s on in every 2 s), three sine sweeps (100–400 Hz, 100–1,000 Hz,
+  100–10,000 Hz) and a left/right channel check, with the progress and readouts of a run. Pure
+  arithmetic; the page plays it with Web Audio.
+- `text/markdown-to-html`: a CommonMark 0.31 parser with the GFM tables, task lists,
+  strikethrough and bare-URL links, in place of the old subset (nested lists and quotes,
+  lazy lines, setext headings, indented code and reference definitions now work). Raw HTML
+  is escaped and link targets are limited to safe schemes. New `htmlDocument(body, title,
+  lang?)` wraps the result in a standalone page.
+- `text/text-diff`: changed words are marked inside changed lines (`DiffLine.segments`), lines
+  carry their numbers (`lineA`, `lineB`), and `diffTexts(a, b, options?)` takes
+  `ignoreWhitespace`, `ignoreCase` and `maxLines`. A work budget keeps huge inputs fast; when it
+  runs out, `approximate` is set. New `totalA`, `totalB`, `skippedA`, `skippedB`, and
+  `diffWords`, `tokenize`, `formatUnified`.
+- `seo/robots-txt-generator`: groups for single crawlers (`groups`), Yandex `cleanParam`,
+  presets (`ROBOTS_PRESETS`), and `testRobotsUrl(content, url)`, which says whether each
+  crawler may fetch a URL and which rule decides. New issue codes `clean-param-invalid`,
+  `group-agent`, `group-no-agent`. `seo/robots-match` now exports `robotsMatch`.
+- `dev/css-gradient-generator`: conic gradients, radial size and position, repeating
+  gradients, colour parsing (`parseColor`, `formatColor`, `toHex`) and `parseGradient`, which
+  reads a CSS gradient back into stops.
+- `dev/html-entity-encoder`: decoding knows all 2,231 named references of the HTML standard
+  (new module `dev/html-entities`) and reports `decoded` and `unknown`; new `namedEntity(name)`.
+- `math/fraction-calculator`: the working step by step (`steps`), the decimal form
+  (`decimalText`, `decimalExact`, `decimalExpansion`), Russian number formatting (`lang`), the
+  error code `zero-denominator`, and input with a leading plus, Unicode fractions, the fraction
+  slash and the Unicode minus.
+- `math/mortgage-calculator`: PMI ends as the Homeowners Protection Act ends it automatically,
+  once the balance is scheduled to reach 78% of the home price or after the payment at the
+  midpoint of the term. New result fields `pmiMonths`, `totalPmi`, `pmiEnd`
+  (`"ltv78" | "midpoint" | ""`) and `monthlyTotalAfterPmi`; `monthlyTotal` is still the first
+  month's payment, PMI included.
+- `math/calorie-calculator`: `KCAL_PER_KG` (7,700) and `weeklyChangeKg(dailyKcal)`, the weekly
+  weight change a daily deficit or surplus gives.
+- `dev/xml-formatter`: `decodeXmlBytes` and `encodeXmlText` open and save files in the
+  encoding their XML declaration names (`declaredEncoding`).
+
+### Changed
+
+- `utility/password-strength-checker`: rewritten on zxcvbn's model (Wheeler 2016). Instead of
+  length × character pool, it estimates guesses: common passwords and words first (with
+  capitals, look-alike symbols, reversals, Russian words in translit or typed on the English
+  layout), then keyboard runs, sequences, repeats and dates, letter statistics for word-like
+  strings, brute force for the rest. Built-in lists ship in `utility/password-dict`; word
+  lists of your own go in through `parseWordList`. API:
+  - `checkPasswordStrength(password, referenceYear?, wordLists?)`;
+  - `feedback` is now `{ code, tokens, words? }[]`, with codes of `FeedbackCode` in place of
+    the `PasswordFeedback` strings;
+  - new fields `sequence` (the matches), `guessesLog10`, `truncated`; inputs past
+    `MAX_ANALYSED` (64) characters are scored on their first part;
+  - removed fields: see **Removed**.
+- `dev/xml-formatter`: a real XML 1.0 well-formedness check in place of a tag-balance check.
+  `XmlFormatResult.error` is now an `XmlIssue` (`code`, `line`, `column`, `offset`, `args`)
+  instead of a string; turn it into text with `describeXmlIssue`. New fields `warnings`,
+  `root` and `elements`. `formatXML(input, indent?)` takes a number of spaces or `"tab"`.
+  Whitespace follows `xmllint --format`: text in mixed content is never changed.
+- `dev/text-to-binary`: works on bytes, UTF-8 by default (Windows-1251 as an option), eight
+  bits per byte. Version 0.2.0 wrote one group per code point, so Cyrillic and emoji gave
+  groups longer than eight bits; the output for any non-ASCII text is different now.
+  `textToBinary(text, { encoding, separator })`, `binaryToText(binary, options?)`; results
+  gain `byteCount`; `unencodable` (text to binary) and `issues` (binary to text) explain
+  input that cannot be converted.
+- `math/bmi-calculator`: the category is taken from the BMI rounded to one decimal, the value
+  `bmi` returns, so 24.96 (shown as 25.0) is `"overweight"`, not `"normal"`.
+
+### Removed
+
+- `utility/password-strength-checker`: the result fields `hasLower`, `hasUpper`, `hasDigit`,
+  `hasSymbol`, `poolSize` and `effectiveEntropyBits` (`entropyBits` now comes from the guess
+  estimate), and the `PasswordFeedback` string union.
+- `dev/xml-formatter`: `validateXML`; use `checkXML`, which returns the full `XmlFormatResult`.
+- `math/body-fat-calculator`: `idealPercent`, `fatToLoseKg` and `idealWeightKg`. The age table
+  behind them, widely credited to Jackson and Pollock, could not be traced to their papers.
+
 ## [0.2.0] - 2026-12-01
 
 Seven exports are removed and a few types changed shape: read **Changed** and **Removed**
@@ -180,6 +263,7 @@ Utilities and device tests
 - First public release: 165 engine modules from belun.app, one subpath export each,
   compiled to ES modules with TypeScript declarations.
 
+[0.3.0]: https://github.com/belun-app/tool-engines/releases/tag/v0.3.0
 [0.2.0]: https://github.com/belun-app/tool-engines/releases/tag/v0.2.0
 [0.1.1]: https://github.com/belun-app/tool-engines/releases/tag/v0.1.1
 [0.1.0]: https://github.com/belun-app/tool-engines/releases/tag/v0.1.0

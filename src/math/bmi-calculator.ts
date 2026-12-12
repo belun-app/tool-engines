@@ -15,7 +15,9 @@ export function calculateBmi(weightKg: number, heightCm: number): BmiResult {
     return { bmi: null, category: "", minHealthyKg: null, maxHealthyKg: null };
   }
   const hm = heightCm / 100;
-  const bmi = weightKg / (hm * hm);
+  // The category is read from the value as shown (one decimal), so 24.96 shows 25.0 and
+  // "overweight", never 25.0 next to "normal".
+  const bmi = Math.round((weightKg / (hm * hm)) * 10) / 10;
 
   let category: "underweight" | "normal" | "overweight" | "obese";
   if (bmi < 18.5) category = "underweight";
@@ -24,7 +26,7 @@ export function calculateBmi(weightKg: number, heightCm: number): BmiResult {
   else category = "obese";
 
   return {
-    bmi: Math.round(bmi * 10) / 10,
+    bmi,
     category,
     minHealthyKg: Math.round(18.5 * hm * hm * 10) / 10,
     maxHealthyKg: Math.round(24.9 * hm * hm * 10) / 10,

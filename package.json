@@ -1,6 +1,6 @@
 {
   "name": "@belun-app/tool-engines",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Dependency-free TypeScript engines for in-browser tools: PDF merge, split and rotate, ZIP, EXIF removal, calculators, converters, text and developer utilities.",
   "keywords": [
     "typescript",
@@ -116,6 +116,10 @@
     "./convert/url-slug-generator": {
       "types": "./dist/convert/url-slug-generator.d.ts",
       "default": "./dist/convert/url-slug-generator.js"
+    },
+    "./dev/html-entities": {
+      "types": "./dist/dev/_html-entities.d.ts",
+      "default": "./dist/dev/_html-entities.js"
     },
     "./dev/base64": {
       "types": "./dist/dev/base64.d.ts",
@@ -669,6 +673,10 @@
       "types": "./dist/system/microphone-test.d.ts",
       "default": "./dist/system/microphone-test.js"
     },
+    "./system/speaker-cleaner": {
+      "types": "./dist/system/speaker-cleaner.d.ts",
+      "default": "./dist/system/speaker-cleaner.js"
+    },
     "./system/webcam-test": {
       "types": "./dist/system/webcam-test.d.ts",
       "default": "./dist/system/webcam-test.js"
@@ -696,6 +704,14 @@
     "./text/length-goal": {
       "types": "./dist/text/_length-goal.d.ts",
       "default": "./dist/text/_length-goal.js"
+    },
+    "./text/markdown-entities": {
+      "types": "./dist/text/_markdown-entities.d.ts",
+      "default": "./dist/text/_markdown-entities.js"
+    },
+    "./text/markdown-inline": {
+      "types": "./dist/text/_markdown-inline.d.ts",
+      "default": "./dist/text/_markdown-inline.js"
     },
     "./text/page-layout": {
       "types": "./dist/text/_page-layout.d.ts",
@@ -880,6 +896,14 @@
     "./utility/barcode-tables": {
       "types": "./dist/utility/_barcode-tables.d.ts",
       "default": "./dist/utility/_barcode-tables.js"
+    },
+    "./utility/password-dict": {
+      "types": "./dist/utility/_password-dict.d.ts",
+      "default": "./dist/utility/_password-dict.js"
+    },
+    "./utility/password-match": {
+      "types": "./dist/utility/_password-match.d.ts",
+      "default": "./dist/utility/_password-match.js"
     },
     "./utility/pomodoro-core": {
       "types": "./dist/utility/_pomodoro-core.d.ts",

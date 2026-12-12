@@ -16,10 +16,20 @@ describe("calculateBmi", () => {
     // height 100 cm -> BMI equals the weight
     expect(calculateBmi(18.4, 100).category).toBe("underweight");
     expect(calculateBmi(18.5, 100).category).toBe("normal");
-    expect(calculateBmi(24.99, 100).category).toBe("normal");
+    expect(calculateBmi(24.94, 100).category).toBe("normal");
     expect(calculateBmi(25, 100).category).toBe("overweight");
-    expect(calculateBmi(29.99, 100).category).toBe("overweight");
+    expect(calculateBmi(29.94, 100).category).toBe("overweight");
     expect(calculateBmi(30, 100).category).toBe("obese");
+  });
+
+  it("classifies the BMI as displayed, to one decimal", () => {
+    // 24.96 is shown as 25.0, so it must read as overweight, not normal.
+    expect(calculateBmi(24.96, 100)).toMatchObject({ bmi: 25, category: "overweight" });
+    expect(calculateBmi(29.96, 100)).toMatchObject({ bmi: 30, category: "obese" });
+    expect(calculateBmi(18.46, 100)).toMatchObject({ bmi: 18.5, category: "normal" });
+    expect(calculateBmi(18.44, 100)).toMatchObject({ bmi: 18.4, category: "underweight" });
+    // 76.5 kg at 175 cm is 24.98 -> 25.0, overweight.
+    expect(calculateBmi(76.5, 175)).toMatchObject({ bmi: 25, category: "overweight" });
   });
 
   it("returns the empty result for zero, negative or non-finite input", () => {

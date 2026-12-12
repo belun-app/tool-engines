@@ -117,7 +117,11 @@ export function findNotes(page: PageContent, pieces: Seg[], body: TextStyle): Pa
     const order = (a: Seg, b: Seg) => a.y - b.y || a.x0 - b.x0;
     const groups = [...byTag].sort((a, b) => order(a[1][0], b[1][0]));
     for (const [tag, list] of groups) {
-      const segs = [...list].sort(order);
+      let segs = [...list].sort(order);
+      // Text far above the note that the tags put into it (a caption, say) stays where it is.
+      const first = segs.findIndex((s) => startOf(s)?.raised);
+      if (first > 0 && segs[first].y - segs[first - 1].y > 3 * segs[first].size)
+        segs = segs.slice(first);
       const start = startOf(segs[0]);
       if (start) {
         // Some producers put all notes of a page into one element.

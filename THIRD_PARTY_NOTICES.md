@@ -38,7 +38,7 @@ or uncopyrightable facts; no third-party file was copied.
   drawn for this package.
 
 Published formulas, constants and format tables (Flesch and Oborneva readability,
-Mifflin-St Jeor, Jackson-Pollock, US Navy body fat, GS1 check digits, ISO/IEC 18004 QR
+Mifflin-St Jeor, US Navy body fat, GS1 check digits, ISO/IEC 18004 QR
 code tables, CRC-32, the PDF and ZIP specifications, and so on) are not listed here.
 
 ## FIGlet standard font

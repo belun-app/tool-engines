@@ -20,7 +20,7 @@ describe("countSyllables", () => {
     expect(countSyllables(word)).toBe(n);
   });
 
-  // Review finding: accented vowels were not vowels, "naïve café résumé" had 3 syllables.
+  // Regression: accented vowels were not vowels, "naïve café résumé" had 3 syllables.
   it.each([
     ["naïve", 2],
     ["café", 2],

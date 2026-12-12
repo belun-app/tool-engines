@@ -42,9 +42,49 @@ describe("calculateMortgage", () => {
     expect(r.monthlyTotal).toBeCloseTo(r.monthlyPrincipalInterest + 700, 2);
   });
 
+  it("ends PMI once the balance is scheduled to reach 78% of the home's value", () => {
+    // Loan 360 000 on a 400 000 home: 78% is 312 000. With 2275.44 a month at 6.5% the
+    // balance first falls to or below it after payment 109 (311 822), so PMI is in 109 payments.
+    const r = calculateMortgage({
+      ...base,
+      downPayment: 40_000,
+      annualPropertyTax: 4800,
+      annualHomeInsurance: 1200,
+      pmiAnnualRatePct: 0.5,
+    });
+    expect(r.pmiMonths).toBe(109);
+    expect(r.pmiEnd).toBe("ltv78");
+    expect(r.schedule[107].balance).toBeGreaterThan(312_000);
+    expect(r.schedule[108].balance).toBeLessThanOrEqual(312_000);
+    expect(r.totalPmi).toBe(16_350); // 150 * 109
+    expect(r.monthlyTotal).toBeCloseTo(r.monthlyPrincipalInterest + 650, 2);
+    expect(r.monthlyTotalAfterPmi).toBeCloseTo(r.monthlyPrincipalInterest + 500, 2);
+  });
+
+  it("ends PMI at the midpoint of the term when 78% comes later", () => {
+    // 3% down at 10%: the balance reaches 78% of 400 000 only after payment 187, so the
+    // midpoint rule stops PMI after payment 180.
+    const r = calculateMortgage({
+      ...base,
+      downPayment: 12_000,
+      annualRatePct: 10,
+      pmiAnnualRatePct: 0.6,
+    });
+    expect(r.schedule[179].balance).toBeGreaterThan(312_000);
+    expect(r.pmiMonths).toBe(180);
+    expect(r.pmiEnd).toBe("midpoint");
+    // 388 000 * 0.6% / 12 = 194
+    expect(r.monthlyPmi).toBe(194);
+    expect(r.totalPmi).toBe(34_920);
+  });
+
   it("drops PMI at exactly 20% down and ignores a negative HOA", () => {
     const r = calculateMortgage({ ...base, pmiAnnualRatePct: 0.5, monthlyHoa: -100 });
     expect(r.monthlyPmi).toBe(0);
+    expect(r.pmiMonths).toBe(0);
+    expect(r.totalPmi).toBe(0);
+    expect(r.pmiEnd).toBe("");
+    expect(r.monthlyTotalAfterPmi).toBe(r.monthlyTotal);
     expect(r.monthlyHoa).toBe(0);
   });
 

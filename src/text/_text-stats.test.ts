@@ -250,7 +250,7 @@ describe("splitSentences", () => {
   });
 });
 
-// Review finding: "in the U.S. now" was two sentences, "3 p.m. today" and "Sec. 3" too.
+// Regression: "in the U.S. now" was two sentences, "3 p.m. today" and "Sec. 3" too.
 describe("splitSentences: abbreviations", () => {
   it.each([
     ["He lives in the U.S. now.", 1],

@@ -267,6 +267,21 @@ describe("headings without tags or bookmarks", () => {
   });
 });
 
+describe("headings named like captions", () => {
+  it("takes Figures and Table of Contents for headings, and Table 1 for a caption", async () => {
+    const pdf = makePdf([
+      T(72, 780, "Figures", "F2", 16) +
+        prose(760) +
+        T(72, 700, "Table of Contents", "F2", 16) +
+        prose(680) +
+        T(72, 620, "Table 1. Costs", "F2", 16) +
+        prose(600),
+    ]);
+    const { heads } = await convert(pdf);
+    expect(heads).toEqual(["H1 Figures", "H1 Table of Contents"]);
+  });
+});
+
 describe("headings from tags", () => {
   const page =
     M(0, T(72, 780, "A report on clocks", "F2", 20)) +
@@ -309,6 +324,36 @@ describe("headings from tags", () => {
       "H3 Where it stands",
     ]);
     expect(xml("word/styles.xml")).toContain('<w:style w:type="paragraph" w:styleId="Title">');
+  });
+
+  it("leaves a table title tagged as a heading, and takes a heading made by hand", async () => {
+    // Word files: headings of the template are tagged; a table title in small type is tagged
+    // H1 by its style; "Disclaimer" on the last page is bold and large but set by hand, so its
+    // tag is P.
+    const at = (s: string, page: number, id: number): El => ({ s, m: [[page, id]] });
+    const pdf = taggedPdf(
+      [
+        M(0, T(72, 780, "First section", "F2", 13)) +
+          M(1, prose(760)) +
+          M(2, T(72, 710, "Table 1. Costs by year", "F2", 8)) +
+          M(3, prose(690)),
+        M(0, T(72, 780, "Second section", "F2", 13)) + M(1, prose(760)),
+        M(0, T(72, 780, "Disclaimer", "F2", 16)) + M(1, prose(760)),
+      ],
+      [
+        at("H2", 0, 0),
+        at("P", 0, 1),
+        at("H1", 0, 2),
+        at("P", 0, 3),
+        at("H2", 1, 0),
+        at("P", 1, 1),
+        at("P", 2, 0),
+        at("P", 2, 1),
+      ],
+    );
+    const { heads } = await convert(pdf);
+    // Larger than the headings the tags name: one level above them.
+    expect(heads).toEqual(["H2 First section", "H2 Second section", "H1 Disclaimer"]);
   });
 
   it("joins a tagged heading over two lines and parts it from the text below", async () => {
@@ -669,6 +714,31 @@ describe("footnotes", () => {
       "The first note of the page.",
       "The second note of the page.",
     ]);
+  });
+
+  it("leaves a line far above the note in the text when the tags put it into the note", async () => {
+    // Word exports have been seen to tag a figure's subtitle as part of the next note.
+    const pdf = taggedPdf(
+      [
+        M(0, body(780, "The figure shows the states.", "1", "More text follows")) +
+          M(1, T(72, 740, "Limits by state")) +
+          M(2, T(72, 103, "1", "F1", 6.5) + T(80, 100, "The note of the page.")),
+      ],
+      [
+        { s: "P", m: [[0, 0]] },
+        {
+          s: "Note",
+          m: [
+            [0, 1],
+            [0, 2],
+          ],
+        },
+      ],
+    );
+    const { notes, texts, body: xml } = await convert(pdf);
+    expect(notes).toEqual(["The note of the page."]);
+    expect(texts).toContain("Limits by state");
+    expect(xml).toContain('<w:footnoteReference w:id="1"/>');
   });
 });
 

@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { decodeHtmlEntities, encodeHtmlEntities } from "./html-entity-encoder.js";
+import {
+  ENTITY_COUNT,
+  decodeHtmlEntities,
+  encodeHtmlEntities,
+  namedEntity,
+} from "./html-entity-encoder.js";
 
 describe("encodeHtmlEntities", () => {
   it("escapes the five markup characters", () => {
@@ -42,14 +47,61 @@ describe("decodeHtmlEntities", () => {
     expect(decodeHtmlEntities("&amp;lt;").result).toBe("&lt;");
   });
 
-  it("leaves unknown, out-of-range and unterminated entities untouched", () => {
-    expect(decodeHtmlEntities("&foo; &#x110000; &amp &#xZZ;").result).toBe(
-      "&foo; &#x110000; &amp &#xZZ;",
-    );
+  it("decodes every named reference of the HTML standard", () => {
+    const input =
+      "caf&eacute; &Eacute; &uuml; &ouml; &ntilde; &ccedil; &szlig; &iquest; &lambda; " +
+      "&theta; &mu; &rArr; &check; &shy; &minus; &asymp; &Alpha;";
+    const shy = String.fromCodePoint(0xad);
+    expect(decodeHtmlEntities(input).result).toBe(`café É ü ö ñ ç ß ¿ λ θ μ ⇒ ✓ ${shy} − ≈ Α`);
+    expect(ENTITY_COUNT).toBe(2231);
+    // Longest name, a two-code-point value and the uppercase legacy aliases.
+    expect(decodeHtmlEntities("&CounterClockwiseContourIntegral;").result).toBe("∳");
+    expect(decodeHtmlEntities("&NotEqualTilde;").result).toBe(String.fromCodePoint(0x2242, 0x338));
+    expect(decodeHtmlEntities("&AMP;&COPY;&LT;").result).toBe("&©<");
   });
 
-  it("is case-sensitive for names (&AMP; is not in the map)", () => {
-    expect(decodeHtmlEntities("&AMP;").result).toBe("&AMP;");
+  it("decodes the legacy names without a semicolon, longest match first", () => {
+    expect(decodeHtmlEntities("&amp").result).toBe("&");
+    expect(decodeHtmlEntities("&copy 2026").result).toBe("© 2026");
+    expect(decodeHtmlEntities("&notin; &notit;").result).toBe("∉ ¬it;");
+    // Names that need the semicolon are not decoded without it.
+    expect(decodeHtmlEntities("&hellip &rarr").result).toBe("&hellip &rarr");
+  });
+
+  it("maps numeric references as browsers do", () => {
+    // C1 range read as Windows-1252.
+    expect(decodeHtmlEntities("&#150;&#x80;&#153;&#x9F;").result).toBe("–€™Ÿ");
+    // Unassigned C1 slots stay as they are.
+    expect(decodeHtmlEntities("&#x81;").result).toBe(String.fromCodePoint(0x81));
+    // NUL, surrogates and values above U+10FFFF become U+FFFD.
+    expect(decodeHtmlEntities("&#0;&#xD800;&#xDFFF;&#x110000;&#99999999999;").result).toBe(
+      String.fromCodePoint(0xfffd).repeat(5),
+    );
+    // The semicolon is optional for numeric references.
+    expect(decodeHtmlEntities("&#38 &#x41b").result).toBe("& Л");
+  });
+
+  it("leaves unknown names and digitless references as typed and lists the unknown names", () => {
+    const r = decodeHtmlEntities("&foo; &#xZZ; &#; &; & x &bogus; &foo;");
+    expect(r.result).toBe("&foo; &#xZZ; &#; &; & x &bogus; &foo;");
+    expect(r.unknown).toEqual(["&foo;", "&bogus;"]);
+    expect(r.decoded).toBe(0);
+  });
+
+  it("is case-sensitive for names (&Amp; is not in the standard)", () => {
+    expect(decodeHtmlEntities("&Amp;").result).toBe("&Amp;");
+  });
+
+  it("counts the references it replaced", () => {
+    expect(decodeHtmlEntities("&lt;b&gt; &#38; &copy").decoded).toBe(4);
+  });
+
+  it("handles a large input in linear time", () => {
+    const big = "&lt;p&gt;caf&eacute; &amp; &#x1F600;&lt;/p&gt;\n".repeat(20000);
+    const t = performance.now();
+    const r = decodeHtmlEntities(big);
+    expect(performance.now() - t).toBeLessThan(2000);
+    expect(r.result.startsWith("<p>café & 😀</p>")).toBe(true);
   });
 
   it("round-trips with the encoder", () => {
@@ -59,7 +111,15 @@ describe("decodeHtmlEntities", () => {
   });
 
   it("returns empty for empty input and never sets error", () => {
-    expect(decodeHtmlEntities("")).toEqual({ result: "", error: null });
+    expect(decodeHtmlEntities("")).toEqual({ result: "", error: null, decoded: 0, unknown: [] });
     expect(decodeHtmlEntities("&#99999999999;").error).toBeNull();
+  });
+});
+
+describe("namedEntity", () => {
+  it("looks up names of the standard, including &apos;", () => {
+    expect(namedEntity("apos")).toBe("'");
+    expect(namedEntity("nbsp")).toBe(String.fromCodePoint(0xa0));
+    expect(namedEntity("bogus")).toBeUndefined();
   });
 });

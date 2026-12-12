@@ -260,7 +260,7 @@ describe("rounding, scales and threshold search", () => {
   });
 });
 
-describe("half-point chart and thresholds (Rewrite-A 2026-11-23)", () => {
+describe("half-point chart and thresholds", () => {
   it("has a row for every half point lost, without float drift", () => {
     const rows = buildGradeChart({ total: 15, step: 0.5 });
     expect(rows).toHaveLength(31);
@@ -417,7 +417,7 @@ describe("parseScore", () => {
   });
 });
 
-describe("Rewrite-A RU 2026-11-24: scores written in Russian, percentages", () => {
+describe("RU: scores written in Russian, percentages", () => {
   it.each([
     ["13 из 20 какая оценка", 20, 7],
     ["13 из 20 - это какая оценка?", 20, 7],

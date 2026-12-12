@@ -168,6 +168,112 @@ describe("convertPdf — paragraphs", () => {
     expect((await convert(compound)).texts[0]).toBe(`${pad} high-level view`);
   });
 
+  it("keeps a hyphen at a line end when the file marks its word breaks with soft hyphens", async () => {
+    const pad = "x".repeat(70);
+    const lines = [
+      `${pad} conver­`,
+      `ters and ${pad.slice(10)} trans­`,
+      `lators of a ${pad.slice(20)} well-`,
+      `known kind ${pad.slice(10)} docu­`,
+      "ments too",
+    ];
+    const pdf = makePdf([lines.map((l, i) => T(72, 760 - i * 14, l)).join("")]);
+    expect((await convert(pdf)).texts).toEqual([
+      `${pad} converters and ${pad.slice(10)} translators of a ${pad.slice(20)} well-known kind ${pad.slice(10)} documents too`,
+    ]);
+  });
+
+  it("still joins plain hyphens when a few lines elsewhere end in soft hyphens", async () => {
+    const pad = "x".repeat(60);
+    const lines = [
+      `${pad} the informa-`,
+      `tion about ${pad.slice(12)} conver­`,
+      `ters and ${pad.slice(10)} trans­`,
+      `lators of ${pad.slice(12)} docu-`,
+      `ments and ${pad.slice(12)} proce-`,
+      "dures of a kind",
+    ];
+    const pdf = makePdf([lines.map((l, i) => T(72, 760 - i * 14, l)).join("")]);
+    expect((await convert(pdf)).texts).toEqual([
+      `${pad} the information about ${pad.slice(12)} converters and ${pad.slice(10)} translators of ${pad.slice(12)} documents and ${pad.slice(12)} procedures of a kind`,
+    ]);
+  });
+
+  it("does not glue the next word of the sentence to an address that ends with a slash", async () => {
+    const pad = "x".repeat(50);
+    for (const head of [
+      "U.S. policy on it",
+      "non-profit groups may",
+      "e.g., the first one",
+      "2026-27 edition",
+      "and/or the other",
+    ]) {
+      const pdf = makePdf([
+        T(72, 760, `${pad} see https://www.example.gov/files/`) + T(72, 746, head),
+      ]);
+      expect((await convert(pdf)).texts).toEqual([
+        `${pad} see https://www.example.gov/files/ ${head}`,
+      ]);
+    }
+  });
+
+  it("joins an address and a soft-hyphenated word that run on into the next column", async () => {
+    const left = wrap(`Left. ${LOREM}`, 215);
+    const right = wrap(`${LOREM} ${LOREM}`, 215);
+    const col = (x: number, lines: string[]) => lines.map((l, i) => T(x, 720 - i * 14, l)).join("");
+    for (const [end, start, joined] of [
+      [
+        "see https://www.example.gov/files/",
+        "fy2025/annual.pdf for the",
+        "see https://www.example.gov/files/fy2025/annual.pdf for the",
+      ],
+      ["the conver­", "ters of the", "the converters of the"],
+    ]) {
+      const c = col(72, [...left, end]) + col(308, [start, ...right]);
+      const { texts } = await convert(makePdf([c]));
+      // One paragraph from the foot of the first column into the second.
+      expect(texts.map((t) => t.trim())).toContain(joined);
+    }
+  });
+
+  it("keeps a web address broken at a hyphen or a slash in one piece", async () => {
+    const full = (a: string, b: string) => T(72, 760, a) + T(72, 746, b);
+    const pad = "x".repeat(50);
+    const hyphen = makePdf([
+      full(`${pad} https://www.example.gov/files/snap-`, "annual-summary.pdf. It"),
+    ]);
+    expect((await convert(hyphen)).texts).toEqual([
+      `${pad} https://www.example.gov/files/snap-annual-summary.pdf. It`,
+    ]);
+    const slash = makePdf([
+      full(`${pad} see www.example.gov/files/reports/`, "fy2025/annual.pdf for"),
+    ]);
+    expect((await convert(slash)).texts).toEqual([
+      `${pad} see www.example.gov/files/reports/fy2025/annual.pdf for`,
+    ]);
+    // A word after an address that ends with a slash is the next word.
+    const after = makePdf([full(`${pad} see https://www.example.gov/files/`, "for more of it")]);
+    expect((await convert(after)).texts).toEqual([
+      `${pad} see https://www.example.gov/files/ for more of it`,
+    ]);
+  });
+
+  it("puts a drop cap back at the start of its word and keeps the paragraph whole", async () => {
+    // A large "T" beside the first three lines, on the baseline of the third.
+    const cap = w("T", 42);
+    const lines = wrap(`he ${LOREM} ${LOREM}`, 451 - cap);
+    const rest = wrap(lines.slice(3).join(" "), 451);
+    const c =
+      T(72, 732, "T", "F1", 42) +
+      lines
+        .slice(0, 3)
+        .map((l, i) => T(72 + cap, 760 - i * 14, l))
+        .join("") +
+      rest.map((l, i) => T(72, 718 - i * 14, l)).join("");
+    const { texts } = await convert(makePdf([c]));
+    expect(texts).toEqual([`The ${LOREM} ${LOREM}`]);
+  });
+
   it("inserts spaces from gaps when the file draws none", async () => {
     let c = "";
     let x = 72;
@@ -345,6 +451,45 @@ describe("convertPdf — headings and lists", () => {
     expect(paras[0]).toContain("<w:numPr>");
   });
 
+  it("keeps a list item whose bold lead-in fills its first line in one piece", async () => {
+    const lead = "Special Nutrition Program for Women, Infants, and Children (WIC).";
+    const rest = wrap(`Between 16,500 and 22,000 recipients would lose eligibility. ${LOREM}`, 380);
+    const c =
+      T(86, 760, "") +
+      T(100, 760, lead, "F2") +
+      rest.map((l, i) => T(100, 746 - i * 14, l)).join("") +
+      T(86, 746 - rest.length * 14 - 10, "") +
+      T(100, 746 - rest.length * 14 - 10, "A second item that is short.");
+    const { texts, result } = await convert(makePdf([c]));
+    expect(texts).toEqual([`${lead} ${rest.join(" ")}`, "A second item that is short."]);
+    expect(result.stats.lists).toBe(1);
+  });
+
+  it("does not start a list at a number in parentheses in the middle of a sentence", async () => {
+    // The typesetter broke the full first line right before "(2)"; the lines line up.
+    const first = wrap(`${LOREM} ${LOREM}`, 451)[0];
+    const lines = [first, ...wrap(`(2) ${LOREM}`, 451)];
+    const c = lines.map((l, i) => T(72, 760 - i * 14, l)).join("");
+    const { texts, result } = await convert(makePdf([c]));
+    expect(texts).toEqual([lines.join(" ")]);
+    expect(result.stats.lists).toBe(0);
+  });
+
+  it("starts a list at (1) after a full line when (2) and (3) follow at the same place", async () => {
+    const first = wrap(`${LOREM} ${LOREM}`, 451)[0];
+    const items = [
+      "a first item of the list",
+      "a second item of the list",
+      "a third item of the list",
+    ];
+    const c = [first, ...items.map((t, i) => `(${i + 1}) ${t}`)]
+      .map((l, i) => T(72, 760 - i * 14, l))
+      .join("");
+    const { texts, result } = await convert(makePdf([c]));
+    expect(texts).toEqual([first, ...items]);
+    expect(result.stats.lists).toBe(1);
+  });
+
   it("does not take a sentence that starts with a year or a dash for a list", async () => {
     const pdf = makePdf([T(72, 760, "1999. ") + T(72, 720, "\x96 Really? he asked.")]);
     const { body } = await convert(pdf);
@@ -406,6 +551,83 @@ describe("convertPdf — tables", () => {
     expect(result.stats.tables).toBe(0);
   });
 
+  // The cell over three columns is known by the short rule under it, or by its words, which
+  // cross the white strips between the columns.
+  it.each([
+    ["Savers", 410],
+    ["Among Taxpayers Who Saved", 372],
+  ])(
+    "rebuilds a table ruled across only, with a head of several lines and a cell over three columns: %s",
+    async (label, at) => {
+      // Rules at the top, under the head and at the bottom, a short rule under the cell that spans
+      // the last three columns; column heads of two and three lines; figures right-aligned.
+      const right = (x: number, y: number, s: string, font = "F1") =>
+        T(x - w(s, 9, font === "F2" ? "Helvetica-Bold" : "Helvetica"), y, s, font, 9);
+      const cols = [240, 310, 380, 450, 520];
+      const head = [
+        ["", "Number of", "Taxpayers", "with Income"],
+        ["", "Taxpayers with", "Deferrals"],
+        ["", "Average", "Deferral"],
+        ["", "Share at", "the Maximum"],
+        ["Average for", "Non-Max", "Contributors"],
+      ];
+      let c = `${line(72, 700, 520, 700)}${line(330, 686, 520, 686)}${line(72, 640, 520, 640)}${line(72, 590, 520, 590)}`;
+      c += T(at, 690, label, "F2", 9);
+      c += T(78, 645, "Age Group", "F2", 9);
+      for (const [k, lines] of head.entries())
+        for (const [i, s] of lines.entries())
+          if (s) c += right(cols[k], 645 + (lines.length - 1 - i) * 10, s, "F2");
+      const data = [
+        ["Under 35", "53,926,514", "21,352,257", "$4,089", "2.1%", "$3,705"],
+        ["35 to 44", "31,156,940", "16,561,250", "$6,927", "6.7%", "$5,770"],
+        ["45 and older", "26,942,077", "14,783,100", "$8,454", "10.5%", "$6,363"],
+      ];
+      for (const [r, row] of data.entries()) {
+        const y = 626 - r * 13;
+        c += T(78, y, row[0], "F1", 9);
+        for (const [k, s] of row.slice(1).entries()) c += right(cols[k], y, s);
+      }
+      c += paragraph(LOREM, 72, 560, 451);
+      const { body, result, texts } = await convert(makePdf([c]));
+      expect(result.stats.tables).toBe(1);
+      const table = body.slice(body.indexOf("<w:tbl>"), body.indexOf("</w:tbl>"));
+      expect(table.match(/<w:tr>|<w:tr /g)).toHaveLength(5);
+      expect(table.match(/<w:tc>/g)).toHaveLength(2 * 6 + 3 * 6 - 2);
+      expect(table).toContain('<w:gridSpan w:val="3"/>');
+      expect(table).toContain('<w:insideV w:val="nil"/>');
+      const cells = table
+        .split("<w:tc>")
+        .slice(1)
+        .map((x) =>
+          [...x.matchAll(/<w:p>(.*?)<\/w:p>/g)]
+            .map((m) => m[1].replace(/<[^>]+>/g, ""))
+            .join(" ")
+            .trim(),
+        );
+      expect(cells.slice(0, 10)).toEqual([
+        "",
+        "",
+        "",
+        label,
+        "Age Group",
+        "Number of Taxpayers with Income",
+        "Taxpayers with Deferrals",
+        "Average Deferral",
+        "Share at the Maximum",
+        "Average for Non-Max Contributors",
+      ]);
+      expect(cells.slice(10, 16)).toEqual(data[0]);
+      expect(texts[texts.length - 1]).toBe(LOREM);
+    },
+  );
+
+  it("leaves text between rules alone when it does not stand in columns", async () => {
+    const c = `${line(72, 760, 523, 760)}${paragraph(LOREM, 72, 745, 451)}${line(72, 700, 523, 700)}`;
+    const { result, texts } = await convert(makePdf([c]));
+    expect(result.stats.tables).toBe(0);
+    expect(texts).toEqual([LOREM]);
+  });
+
   it("ignores a frame around the page and a grid with no text in it", async () => {
     const c =
       ruled([30, 565], [812, 30]) + ruled([100, 150, 200], [400, 380, 360]) + T(72, 760, "Text");
@@ -429,6 +651,32 @@ describe("convertPdf — columns, pages, running lines", () => {
     expect(result.stats.columns).toBe(1);
     expect(texts.slice(0, 3)).toEqual(["Wide title", left, right]);
     expect(body).toContain('<w:cols w:num="2" w:equalWidth="0">');
+  });
+
+  it("reads a column of bullets that hang left of its text as a column", async () => {
+    // The right column is a list: its bullets stand left of where its text starts, fewer of
+    // them than lines of text, and its lines keep their own baselines.
+    const left = `Left. ${LOREM}`;
+    const items = [
+      "first point of the list, long enough to need a second line and then a third one",
+      "second point of the list, also long enough for two lines",
+      "third and last point of the list, which has two lines",
+    ];
+    let c = column(72, left);
+    let y = 713;
+    for (const item of items) {
+      const lines = wrap(item, 190);
+      c += T(318, y, "");
+      for (const l of lines) {
+        c += T(330, y, l);
+        y -= 13;
+      }
+      y -= 5;
+    }
+    const { texts, result } = await convert(makePdf([c]));
+    // The second column starts with a column break.
+    expect(texts.map((t) => t.trim())).toEqual([left, ...items]);
+    expect(result.stats.lists).toBe(1);
   });
 
   const doc = (n: number, body: (i: number) => string) =>
@@ -460,6 +708,29 @@ describe("convertPdf — columns, pages, running lines", () => {
     expect([...gone.files.keys()].some((f) => f.includes("header"))).toBe(false);
   });
 
+  it("finds a header that the title page of three pages leaves out", async () => {
+    const pages = [0, 1, 2].map(
+      (i) =>
+        (i > 0 ? T(330, 810, "Data on elective deferrals") : T(72, 790, "Data", "F2", 20)) +
+        paragraph(`Page ${i} body. ${LOREM}`, 72, 740, 451),
+    );
+    const { texts, xml, result } = await convert(makePdf(pages));
+    expect(result.stats.header).toBe(true);
+    expect(xml("word/header1.xml")).toContain("Data on elective deferrals");
+    expect(texts.join(" ")).not.toContain("Data on elective deferrals");
+  });
+
+  it("finds a header that one page prints a little higher, as its first line", async () => {
+    const pages = [0, 1, 2, 3].map(
+      (i) =>
+        T(72, i === 1 ? 822 : 805, "Annual report") +
+        paragraph(`Page ${i} body. ${LOREM}`, 72, 740, 451),
+    );
+    const { texts, result } = await convert(makePdf(pages));
+    expect(result.stats.header).toBe(true);
+    expect(texts.join(" ")).not.toContain("Annual report");
+  });
+
   it("does not take the only line of every page for a header", async () => {
     const pdf = makePdf([1, 2, 3].map((n) => T(72, 800, `Ticket ${n}`)));
     const { texts, result } = await convert(pdf);
@@ -468,7 +739,7 @@ describe("convertPdf — columns, pages, running lines", () => {
   });
 
   it("keeps the text of pages that share one layout, and real headers still move", async () => {
-    // 300 pages of "BIG n" over one line: the review's file kept 7 of 2,100 words.
+    // 300 pages of "BIG n" over one line: such a file once kept 7 of 2,100 words.
     const same = Array.from(
       { length: 30 },
       (_, i) =>
@@ -668,6 +939,62 @@ describe("convertPdf — columns, pages, running lines", () => {
     const { texts, body } = await convert(pdf);
     expect(texts[0]).toBe("אבג");
     expect(body).toContain("<w:bidi/>");
+  });
+});
+
+describe("convertPdf — rules that frame no table", () => {
+  /** Columns of prose, `n` lines each. */
+  const cols = (xs: number[], width: number, size: number, top: number, n: number) =>
+    xs
+      .map((x, k) =>
+        wrap(`Column ${k}. ${LOREM} ${LOREM} ${LOREM}`, width, size)
+          .slice(0, n)
+          .map((l, i) => T(x, top - i * (size + 2), l, "F1", size))
+          .join(""),
+      )
+      .join("");
+  const starts = (texts: string[]) => texts.filter((t) => t.startsWith("Column")).length;
+
+  it("reads three newsletter columns between a head rule and a foot rule as columns", async () => {
+    const c =
+      T(72, 800, "The Monthly Newsletter", "F2", 14) +
+      line(72, 790, 523, 790) +
+      cols([72, 228, 384], 139, 9, 770, 30) +
+      line(72, 60, 523, 60) +
+      T(72, 45, "Page 1");
+    const { texts, result } = await convert(makePdf([c]));
+    expect(result.stats.tables).toBe(0);
+    expect(starts(texts)).toBe(3);
+  });
+
+  it("reads two columns of 12 pt and of 11 pt between two rules as columns", async () => {
+    for (const [width, size] of [
+      [213, 12],
+      [170, 11],
+    ]) {
+      const c =
+        line(72, 790, 523, 790) + cols([72, 310], width, size, 770, 25) + line(72, 60, 523, 60);
+      const { texts, result } = await convert(makePdf([c]));
+      expect(result.stats.tables).toBe(0);
+      expect(starts(texts)).toBe(2);
+    }
+  });
+
+  it("keeps the label pairs of a ruled form on their lines", async () => {
+    const rows = [
+      ["Name:", "Date of birth:"],
+      ["Address:", "Phone:"],
+      ["Employer:", "Position:"],
+      ["Signature:", "Date:"],
+    ];
+    let c = paragraph(LOREM, 72, 780, 451);
+    for (const [i, [a, b]] of rows.entries()) {
+      const y = 700 - i * 30;
+      c += T(72, y + 4, a) + T(300, y + 4, b) + line(72, y, 523, y);
+    }
+    const { texts, result } = await convert(makePdf([c]));
+    expect(result.stats.tables).toBe(0);
+    expect(texts.slice(1)).toEqual(rows.map(([a, b]) => `${a}\t${b}`));
   });
 });
 

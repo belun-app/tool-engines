@@ -1,7 +1,32 @@
 /**
- * Estimates password strength: character pool and entropy, penalties for common passwords,
- * sequences and repeats, a 0-4 score, crack time and hints.
+ * Estimates how many guesses a password takes to crack, the way cracking tools actually
+ * work: common passwords and words first (with capitals, look-alike symbols, reversals,
+ * Russian words in translit or typed on the English layout), then keyboard runs,
+ * sequences, repeats and dates; letters that read like a word but are on no list are priced
+ * by letter statistics (a Markov cracker), and brute force covers only what is left. The
+ * cheapest way to cover the whole password wins (zxcvbn's model, Wheeler 2016). From the
+ * guesses it derives the bits, a 0–4 score, the crack time at 10 billion guesses a second,
+ * and advice. Word-frequency lists (parseWordList) can be passed in to extend the built-in
+ * lists.
  */
+
+import {
+  COMMON_SET,
+  type Lexicon,
+  type Match,
+  type WordList,
+  dateMatches,
+  dictionaryMatches,
+  lexiconFor,
+  poolSize,
+  repeatMatches,
+  sequenceMatches,
+  spatialMatches,
+  wordlikeMatches,
+} from "./_password-match.js";
+
+export type { Match, WordList } from "./_password-match.js";
+export { DICTIONARY_SIZES, parseWordList } from "./_password-match.js";
 
 export type PasswordScore = 0 | 1 | 2 | 3 | 4;
 
@@ -17,15 +42,30 @@ export type CrackTimeUnit =
   | "year"
   | "century";
 
-export type PasswordFeedback =
+export type FeedbackCode =
   | "common"
+  | "word"
+  | "name"
+  | "wordlike"
+  | "layout"
+  | "reversed"
+  | "l33t"
+  | "capital"
+  | "keyboard"
   | "sequence"
   | "repeats"
+  | "date"
   | "add-length"
-  | "mix-case"
-  | "add-numbers"
-  | "add-symbols"
+  | "add-words"
   | "excellent";
+
+export interface PasswordFeedback {
+  code: FeedbackCode;
+  /** The pieces of the password the advice is about, in order. */
+  tokens: string[];
+  /** For "layout": the Russian word behind each token. */
+  words?: string[];
+}
 
 export interface CrackTime {
   value: number;
@@ -33,93 +73,166 @@ export interface CrackTime {
 }
 
 export interface PasswordStrengthResult {
+  /** Length in characters (code points). */
   length: number;
-  hasLower: boolean;
-  hasUpper: boolean;
-  hasDigit: boolean;
-  hasSymbol: boolean;
-  /** Number of distinct characters the guessing pool would need to cover */
-  poolSize: number;
-  /** Raw Shannon-style entropy: length * log2(poolSize) */
+  /** log10 of the estimated number of guesses. */
+  guessesLog10: number;
+  /** log2 of the estimated number of guesses, rounded; the score is taken from this number. */
   entropyBits: number;
-  /** Entropy after penalising common passwords and obvious patterns */
-  effectiveEntropyBits: number;
   score: PasswordScore;
   label: PasswordLabel;
-  /** Estimated time for an offline attacker at 10 billion guesses/second */
+  /** Seconds for an offline attacker at 10 billion guesses a second (Infinity if huge). */
   crackTimeSeconds: number;
   crackTime: CrackTime;
+  /** The cheapest split of the password into patterns. */
+  sequence: Match[];
   feedback: PasswordFeedback[];
+  /** True when only the first MAX_ANALYSED characters were analysed (a lower bound). */
+  truncated: boolean;
 }
 
-// A short list of the passwords that top every breach corpus. Attackers try
-// these before anything else, so any hit collapses the strength to near zero.
-const COMMON_PASSWORDS = new Set([
-  "password",
-  "password1",
-  "password123",
-  "123456",
-  "1234567",
-  "12345678",
-  "123456789",
-  "1234567890",
-  "12345",
-  "111111",
-  "000000",
-  "123123",
-  "qwerty",
-  "qwerty123",
-  "qwertyuiop",
-  "1q2w3e4r",
-  "zaq12wsx",
-  "abc123",
-  "admin",
-  "letmein",
-  "welcome",
-  "monkey",
-  "dragon",
-  "iloveyou",
-  "sunshine",
-  "princess",
-  "football",
-  "baseball",
-  "superman",
-  "master",
-  "hello",
-  "freedom",
-  "whatever",
-  "trustno1",
-  "starwars",
-]);
+export const GUESSES_PER_SECOND = 1e10;
+/** Score boundaries in bits: below 30 very weak, below 45 weak, 60 fair, 80 strong. */
+export const SCORE_BITS = [30, 45, 60, 80] as const;
+/** Longer inputs are analysed on their first part only. */
+export const MAX_ANALYSED = 64;
 
-// Keyboard rows and ordered runs used to detect predictable sequences.
-const SEQUENCES = [
-  "abcdefghijklmnopqrstuvwxyz",
-  "0123456789",
-  "qwertyuiop",
-  "asdfghjkl",
-  "zxcvbnm",
-];
-
-const GUESSES_PER_SECOND = 1e10;
 const SECONDS_PER_YEAR = 31_557_600;
+const LOG10_2 = Math.log10(2);
+/** zxcvbn's penalty per extra piece: each extra pattern costs at least 10 000 guesses. */
+const LOG10_MIN_GUESSES_PER_PIECE = 4;
+/** Separators people put between words; one after a word is taken into that word's match. */
+const SEPARATORS = " -_.";
 
-function hasSequence(lower: string): boolean {
-  for (const seq of SEQUENCES) {
-    const reversed = [...seq].reverse().join("");
-    for (const line of [seq, reversed]) {
-      for (let i = 0; i + 4 <= line.length; i++) {
-        if (lower.includes(line.slice(i, i + 4))) return true;
+function log10Add(a: number, b: number): number {
+  const hi = Math.max(a, b);
+  const lo = Math.min(a, b);
+  return hi + Math.log10(1 + 10 ** (lo - hi));
+}
+
+const LOG10_FACTORIAL = [0];
+for (let k = 1; k <= MAX_ANALYSED; k++)
+  LOG10_FACTORIAL.push(LOG10_FACTORIAL[k - 1] + Math.log10(k));
+
+interface Analysis {
+  log10: number;
+  sequence: Match[];
+}
+
+function bruteforce(password: string, i: number, j: number, wholeLength: number): Match {
+  const token = password.slice(i, j + 1);
+  let log10 = token.length * Math.log10(poolSize(token));
+  if (token.length < wholeLength) log10 = Math.max(log10, Math.log10(token.length === 1 ? 11 : 51));
+  return { pattern: "bruteforce", i, j, token, log10 };
+}
+
+/** The cheapest sequence of matches covering the whole password (zxcvbn's search). */
+/**
+ * "correct horse battery staple": a single separator between words is one more choice for
+ * the whole phrase (×2), not a separate piece with its own 10 000-guess floor.
+ */
+function withSeparators(password: string, words: Match[]): Match[] {
+  const out: Match[] = [];
+  for (const m of words) {
+    const sep = password[m.j + 1];
+    if (sep === undefined || !SEPARATORS.includes(sep)) continue;
+    if (!/\p{L}/u.test(password[m.j + 2] ?? "")) continue;
+    out.push({ ...m, j: m.j + 1, token: m.token + sep, log10: m.log10 + LOG10_2, separator: sep });
+  }
+  return out;
+}
+
+function mostGuessable(
+  password: string,
+  referenceYear: number,
+  lexicon: Lexicon,
+  depth: number,
+): Analysis {
+  const n = password.length;
+  if (n === 0) return { log10: 0, sequence: [] };
+
+  const words = [...dictionaryMatches(password, lexicon), ...wordlikeMatches(password, lexicon)];
+  const matches: Match[] = [
+    ...words,
+    ...withSeparators(password, words),
+    ...spatialMatches(password),
+    ...sequenceMatches(password),
+    ...dateMatches(password, referenceYear),
+    ...(depth < 2
+      ? repeatMatches(
+          password,
+          (base) => mostGuessable(base, referenceYear, lexicon, depth + 1).log10,
+        )
+      : []),
+  ];
+  // A piece shorter than the whole password costs at least 10 (one char) or 50 guesses.
+  for (const m of matches) {
+    if (m.j - m.i + 1 < n) m.log10 = Math.max(m.log10, Math.log10(m.token.length === 1 ? 10 : 50));
+  }
+
+  const byEnd: Match[][] = Array.from({ length: n }, () => []);
+  for (const m of matches) byEnd[m.j].push(m);
+
+  // For every end position k and piece count l: the best last match, log10 of the product
+  // of the pieces' guesses, and log10 of the total (l! × product + 10000^(l−1)).
+  const best: Map<number, Match>[] = Array.from({ length: n }, () => new Map());
+  const pi: Map<number, number>[] = Array.from({ length: n }, () => new Map());
+  const g: Map<number, number>[] = Array.from({ length: n }, () => new Map());
+
+  const update = (m: Match, l: number) => {
+    const k = m.j;
+    let p = m.log10;
+    if (l > 1) p += pi[m.i - 1].get(l - 1) ?? 0;
+    const total = log10Add(LOG10_FACTORIAL[l] + p, (l - 1) * LOG10_MIN_GUESSES_PER_PIECE);
+    for (const [otherL, otherG] of g[k]) {
+      if (otherL <= l && otherG <= total) return;
+    }
+    best[k].set(l, m);
+    pi[k].set(l, p);
+    g[k].set(l, total);
+  };
+
+  for (let k = 0; k < n; k++) {
+    for (const m of byEnd[k]) {
+      if (m.i > 0) {
+        // best[m.i − 1] is never written while k > m.i − 1, so it can be iterated in place.
+        for (const l of best[m.i - 1].keys()) update(m, l + 1);
+      } else update(m, 1);
+    }
+    update(bruteforce(password, 0, k, n), 1);
+    for (let i = 1; i <= k; i++) {
+      const bf = bruteforce(password, i, k, n);
+      for (const [l, last] of best[i - 1]) {
+        if (last.pattern === "bruteforce") continue;
+        update(bf, l + 1);
       }
     }
   }
-  return false;
+
+  let bestL = 0;
+  let bestG = Number.POSITIVE_INFINITY;
+  for (const [l, total] of g[n - 1]) {
+    if (total < bestG) {
+      bestG = total;
+      bestL = l;
+    }
+  }
+  const sequence: Match[] = [];
+  let k = n - 1;
+  let l = bestL;
+  while (k >= 0 && l > 0) {
+    const m = best[k].get(l);
+    if (!m) break;
+    sequence.unshift(m);
+    k = m.i - 1;
+    l--;
+  }
+  return { log10: bestG, sequence };
 }
 
 function bucketCrackTime(seconds: number): CrackTime {
   if (seconds < 1) return { value: 0, unit: "instant" };
   if (seconds >= SECONDS_PER_YEAR * 100) return { value: 0, unit: "century" };
-
   const units: [number, CrackTimeUnit][] = [
     [SECONDS_PER_YEAR, "year"],
     [2_629_800, "month"],
@@ -128,97 +241,123 @@ function bucketCrackTime(seconds: number): CrackTime {
     [60, "minute"],
     [1, "second"],
   ];
-
   for (const [size, unit] of units) {
     if (seconds >= size) return { value: Math.round(seconds / size), unit };
   }
   return { value: 0, unit: "instant" };
 }
 
-const EMPTY: PasswordStrengthResult = {
-  length: 0,
-  hasLower: false,
-  hasUpper: false,
-  hasDigit: false,
-  hasSymbol: false,
-  poolSize: 0,
-  entropyBits: 0,
-  effectiveEntropyBits: 0,
-  score: 0,
-  label: "very-weak",
-  crackTimeSeconds: 0,
-  crackTime: { value: 0, unit: "instant" },
-  feedback: [],
-};
+export function scoreForBits(bits: number): PasswordScore {
+  let score = 0;
+  for (const boundary of SCORE_BITS) if (bits >= boundary) score++;
+  return score as PasswordScore;
+}
 
-export function checkPasswordStrength(password: string): PasswordStrengthResult {
-  if (!password) return { ...EMPTY, feedback: [] };
+function buildFeedback(
+  password: string,
+  sequence: Match[],
+  score: PasswordScore,
+  length: number,
+): PasswordFeedback[] {
+  if (score === 4) return [{ code: "excellent", tokens: [] }];
+  const out: PasswordFeedback[] = [];
+  const add = (code: FeedbackCode, raw: string, word?: string) => {
+    const token = raw.length > 1 ? raw.replace(/[ ._-]$/, "") : raw;
+    let item = out.find((f) => f.code === code);
+    if (!item) {
+      item = { code, tokens: [], ...(code === "layout" ? { words: [] } : {}) };
+      out.push(item);
+    }
+    if (item.tokens.includes(token)) return;
+    item.tokens.push(token);
+    if (word !== undefined) item.words?.push(word);
+  };
 
-  const length = password.length;
-  // Case is checked in any script, so a mixed-case Russian password is not told to "mix case".
-  // The entropy pool below still counts ASCII letters only; other letters are symbols there.
-  const hasLower = /\p{Ll}/u.test(password);
-  const hasUpper = /\p{Lu}/u.test(password);
-  const hasDigit = /[0-9]/.test(password);
-  // Anything that is not a letter, digit, or whitespace counts as a symbol.
-  const hasSymbol = /[^A-Za-z0-9]/.test(password);
+  if (COMMON_SET.has(password.toLowerCase().replace(/ё/g, "е"))) add("common", password);
+  for (const m of sequence) {
+    switch (m.pattern) {
+      case "dictionary":
+        if (m.layout) add("layout", m.token, m.word);
+        else if (m.dictionary === "passwords") add("common", m.token);
+        else if (m.dictionary === "names") add("name", m.token);
+        else if (!(out[0]?.code === "common" && out[0].tokens[0] === m.token)) add("word", m.token);
+        if (m.reversed) add("reversed", m.token);
+        if (m.l33t) add("l33t", m.token);
+        if (m.plainCaps) add("capital", m.token);
+        break;
+      case "wordlike":
+        add("wordlike", m.token);
+        if (m.plainCaps) add("capital", m.token);
+        break;
+      case "spatial":
+        add("keyboard", m.token);
+        break;
+      case "sequence":
+        add("sequence", m.token);
+        break;
+      case "repeat":
+        add("repeats", m.token);
+        break;
+      case "date":
+      case "year":
+        add("date", m.token);
+        break;
+      default:
+        break;
+    }
+  }
+  if (score <= 2) add(length < 12 ? "add-length" : "add-words", "");
+  for (const f of out) f.tokens = f.tokens.filter(Boolean);
+  return out;
+}
 
-  let poolSize = 0;
-  if (/[a-z]/.test(password)) poolSize += 26;
-  if (/[A-Z]/.test(password)) poolSize += 26;
-  if (hasDigit) poolSize += 10;
-  if (hasSymbol) poolSize += 33;
-  if (poolSize === 0) poolSize = 1;
+/**
+ * @param wordLists word-frequency lists loaded at run time (parseWordList); without them only
+ *   the built-in lists and the letter model are used.
+ */
+export function checkPasswordStrength(
+  password: string,
+  referenceYear: number = new Date().getFullYear(),
+  wordLists: readonly WordList[] = [],
+): PasswordStrengthResult {
+  const length = [...password].length;
+  if (!password) {
+    return {
+      length: 0,
+      guessesLog10: 0,
+      entropyBits: 0,
+      score: 0,
+      label: "very-weak",
+      crackTimeSeconds: 0,
+      crackTime: { value: 0, unit: "instant" },
+      sequence: [],
+      feedback: [],
+      truncated: false,
+    };
+  }
 
-  const entropyBits = length * Math.log2(poolSize);
+  const truncated = password.length > MAX_ANALYSED;
+  const analysed = truncated ? password.slice(0, MAX_ANALYSED) : password;
+  const { log10, sequence } = mostGuessable(analysed, referenceYear, lexiconFor(wordLists), 0);
 
-  const lower = password.toLowerCase();
-  const isCommon = COMMON_PASSWORDS.has(lower);
-  const hasRepeats = /(.)\1{2,}/.test(password);
-  const hasSeq = hasSequence(lower);
-
-  let effectiveEntropyBits = entropyBits;
-  if (isCommon) effectiveEntropyBits = Math.min(effectiveEntropyBits, 8);
-  if (hasRepeats) effectiveEntropyBits -= 8;
-  if (hasSeq) effectiveEntropyBits -= 8;
-  effectiveEntropyBits = Math.max(0, effectiveEntropyBits);
-
-  let score: PasswordScore;
-  if (effectiveEntropyBits < 28) score = 0;
-  else if (effectiveEntropyBits < 36) score = 1;
-  else if (effectiveEntropyBits < 60) score = 2;
-  else if (effectiveEntropyBits < 120) score = 3;
-  else score = 4;
-
+  // The score comes from the bits as shown, so "80 bits" is never labelled "strong".
+  const entropyBits = Math.round(log10 / LOG10_2);
+  const score = scoreForBits(entropyBits);
   const label: PasswordLabel = (["very-weak", "weak", "fair", "strong", "very-strong"] as const)[
     score
   ];
-
-  const crackTimeSeconds = 2 ** effectiveEntropyBits / (2 * GUESSES_PER_SECOND);
-
-  const feedback: PasswordFeedback[] = [];
-  if (isCommon) feedback.push("common");
-  if (hasSeq) feedback.push("sequence");
-  if (hasRepeats) feedback.push("repeats");
-  if (length < 12) feedback.push("add-length");
-  if (!hasLower || !hasUpper) feedback.push("mix-case");
-  if (!hasDigit) feedback.push("add-numbers");
-  if (!hasSymbol) feedback.push("add-symbols");
-  if (feedback.length === 0 && score === 4) feedback.push("excellent");
+  const crackTimeSeconds = 10 ** (log10 - Math.log10(GUESSES_PER_SECOND));
 
   return {
     length,
-    hasLower,
-    hasUpper,
-    hasDigit,
-    hasSymbol,
-    poolSize,
-    entropyBits: Math.round(entropyBits),
-    effectiveEntropyBits: Math.round(effectiveEntropyBits),
+    guessesLog10: log10,
+    entropyBits,
     score,
     label,
     crackTimeSeconds,
     crackTime: bucketCrackTime(crackTimeSeconds),
-    feedback,
+    sequence,
+    feedback: buildFeedback(analysed, sequence, score, length),
+    truncated,
   };
 }

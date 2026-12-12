@@ -32,7 +32,7 @@ describe("guessWindows", () => {
 });
 
 describe("decodeTextBytes", () => {
-  // Review finding: a Windows-1251 file opened as mojibake on the English page.
+  // Regression: a Windows-1251 file opened as mojibake on the English page.
   it("reads Windows-1251 and Windows-1252 whatever the page falls back to", () => {
     for (const fallback of ["windows-1251", "windows-1252"] as const) {
       expect(decodeTextBytes(cp("Привет мир"), fallback)).toBe("Привет мир");

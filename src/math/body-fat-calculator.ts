@@ -31,12 +31,6 @@ export interface BodyFatResult {
   category: BodyFatCategory;
   fatMassKg: number | null;
   leanMassKg: number | null;
-  /** Jackson & Pollock ideal body fat for this age and sex. */
-  idealPercent: number | null;
-  /** Fat to shed to reach idealPercent with lean mass held constant. Negative means already leaner. */
-  fatToLoseKg: number | null;
-  /** Body weight at idealPercent, lean mass held constant. */
-  idealWeightKg: number | null;
 }
 
 const EMPTY: BodyFatResult = {
@@ -46,60 +40,11 @@ const EMPTY: BodyFatResult = {
   category: "",
   fatMassKg: null,
   leanMassKg: null,
-  idealPercent: null,
-  fatToLoseKg: null,
-  idealWeightKg: null,
-};
-
-/**
- * Jackson & Pollock reference body fat by age — the table calculator.net and most
- * fitness sites quote. Values rise with age because lean mass falls; ages between
- * two rows are interpolated, ages outside the table are clamped to the nearest row.
- */
-const IDEAL_BY_AGE: Record<Sex, Array<[number, number]>> = {
-  male: [
-    [20, 8.5],
-    [25, 10.5],
-    [30, 12.7],
-    [35, 13.7],
-    [40, 15.3],
-    [45, 16.4],
-    [50, 18.9],
-    [55, 20.9],
-  ],
-  female: [
-    [20, 17.7],
-    [25, 18.4],
-    [30, 19.3],
-    [35, 21.5],
-    [40, 22.2],
-    [45, 22.9],
-    [50, 25.2],
-    [55, 26.3],
-  ],
 };
 
 const round1 = (n: number) => Math.round(n * 10) / 10;
 
 const log10 = (n: number) => Math.log10(n);
-
-function idealPercentFor(sex: Sex, age: number): number {
-  const table = IDEAL_BY_AGE[sex];
-  const first = table[0];
-  const last = table[table.length - 1];
-  if (age <= first[0]) return first[1];
-  if (age >= last[0]) return last[1];
-
-  for (let i = 1; i < table.length; i++) {
-    const [upperAge, upperValue] = table[i];
-    if (age <= upperAge) {
-      const [lowerAge, lowerValue] = table[i - 1];
-      const t = (age - lowerAge) / (upperAge - lowerAge);
-      return round1(lowerValue + t * (upperValue - lowerValue));
-    }
-  }
-  return last[1];
-}
 
 export function classifyBodyFat(percent: number, sex: Sex): BodyFatCategory {
   if (!Number.isFinite(percent)) return "";
@@ -173,10 +118,6 @@ export function calculateBodyFat(input: BodyFatInput): BodyFatResult {
   const fatMassKg = round1((weightKg * effective) / 100);
   const leanMassKg = round1(weightKg - fatMassKg);
 
-  const idealPercent = idealPercentFor(sex, age);
-  const leanExact = weightKg * (1 - effective / 100);
-  const idealWeightKg = round1(leanExact / (1 - idealPercent / 100));
-
   return {
     navyPercent,
     bmiPercent,
@@ -184,9 +125,6 @@ export function calculateBodyFat(input: BodyFatInput): BodyFatResult {
     category: classifyBodyFat(effective, sex),
     fatMassKg,
     leanMassKg,
-    idealPercent,
-    fatToLoseKg: round1(weightKg - idealWeightKg),
-    idealWeightKg,
   };
 }
 

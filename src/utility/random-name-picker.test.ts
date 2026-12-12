@@ -342,12 +342,13 @@ describe("hatDrawSuccess", () => {
   });
 });
 
-describe("Santa draw speed and link cuts (review fixes)", () => {
+describe("Santa draw speed and link cuts", () => {
   it("teams that give only outside the team: valid and fast", () => {
     const names = Array.from({ length: 30 }, (_, i) => `P${i}`);
     const groups = [names.slice(0, 10), names.slice(10, 20), names.slice(20)];
+    // Seeded: with a random draw, both the result and the time it takes varied run to run.
     const t = performance.now();
-    const r = drawSecretSanta(names, { groups });
+    const r = drawSecretSanta(names, { groups, rng: seededRandom(7) });
     expect(performance.now() - t).toBeLessThan(1000);
     expect(r.error).toBeUndefined();
     for (const p of r.pairs) {

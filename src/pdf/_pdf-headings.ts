@@ -11,8 +11,20 @@ import type { Block, Paragraph } from "./_pdf-blocks.js";
 import type { TextStyle } from "./_pdf-page.js";
 import { ANY_LEVEL, type OutlineItem, TITLE_LEVEL, headingKey } from "./_pdf-tags.js";
 
-const CAPTION =
-  /^(table|figure|fig\.?|chart|box|exhibit|plate|listing|algorithm|equation|source|notes?|рис(унок|\.)?|табл(ица|\.)?|схема|график|источник|примечани[ея]|abb(ildung|\.)?|tab(elle|\.)?|tableau|cuadro|figura|rysunek|tabela)\s*[\d:.№A-Z(]/iu;
+const CAPTION_START =
+  /^(?:table|figure|fig\.?|chart|box|exhibit|plate|listing|algorithm|equation|source|notes?|рис(?:унок|\.)?|табл(?:ица|\.)?|схема|график|источник|примечани[ея]|abb(?:ildung|\.)?|tab(?:elle|\.)?|tableau|cuadro|figura|rysunek|tabela)(?!\p{L})\s*([\d:.№(]|\p{L}+)/iu;
+
+/**
+ * "Table 1.", "Figure A-2", "Source:": the start of a caption. A word after the name is a
+ * letter that numbers it ("Table A"), not the next word of a heading ("Figures", "Table of
+ * Contents").
+ */
+const CAPTION = {
+  test(text: string): boolean {
+    const m = text.match(CAPTION_START);
+    return m !== null && (!/^\p{L}/u.test(m[1]) || /^(?:\p{Lu}|[IVX]{1,4})$/u.test(m[1]));
+  },
+};
 
 const MAX_LEVEL = 6;
 
@@ -176,6 +188,8 @@ export function assignHeadings(input: HeadingInput): HeadingResult {
     const words = t.split(" ").length;
     if (words > 4 && /[:;,]$/.test(t)) continue;
     if (words > 3 && /[^.]\.$/.test(t) && (e.p.source?.bold ?? 0) < 0.5) continue;
+    // A table or figure title that a producer tags as a heading, in the size of the text.
+    if (CAPTION.test(t) && size(e.p) < body.size + 0.6) continue;
     tagged.push(e);
   }
   const trusted = tagged.length > 0 && headed <= 0.3 * chars;
@@ -236,8 +250,20 @@ export function assignHeadings(input: HeadingInput): HeadingResult {
     if (hinted) {
       const title = size(p) === top && top > largest + 0.3 && front.includes(e);
       const own = looks.get(look) ?? 0;
-      // A tagged paragraph that is no heading by its tag is none.
-      if (!title && (own === 0 || (trusted && (p.source?.tag?.block ?? 0) > 0))) continue;
+      // A tagged paragraph that is no heading by its tag is none, unless it is set like a
+      // heading the tags name: short, bold, in the size of one of them or larger, and over text.
+      // Word files whose authors made some headings by hand are tagged that way.
+      const byHand =
+        trusted &&
+        (p.source?.bold ?? 0) > 0.9 &&
+        named.length > 0 &&
+        size(p) >= Math.min(...named.map(size)) - 0.3 &&
+        size(p) >= 1.15 * body.size &&
+        text(p).split(" ").length <= 6 &&
+        !/[.,;:]$/.test(text(p)) &&
+        overText(e, text);
+      if (!title && !byHand && (own === 0 || (trusted && (p.source?.tag?.block ?? 0) > 0)))
+        continue;
       if (p.source?.tag?.toc) continue;
     } else if (!leadsText(list, i, sized, text)) continue;
     add(p, "size", 0);
@@ -318,6 +344,13 @@ export function assignHeadings(input: HeadingInput): HeadingResult {
     headings.push(last ?? { ...body, bold: true });
   }
   return { headings, title: styleOf(byLevel.get(TITLE_LEVEL)) };
+}
+
+/** Text follows: a paragraph of some length, a list or a table. */
+function overText(e: Entry, text: (p: Paragraph) => string): boolean {
+  const next = e.next;
+  if (next?.t === "table") return true;
+  return next?.t === "p" && !next.heading && (next.list !== null || text(next).length >= 60);
 }
 
 /** Large type that can be a heading at all. */
@@ -434,6 +467,9 @@ function setLevels(
       if (same !== undefined) f.level = same;
       else if (front.includes(p) && size(p) === top && size(p) > largest + 0.3)
         f.level = TITLE_LEVEL;
+      else if (levels.length && size(p) > levels[0].size + 0.6)
+        // Larger than the headings named: one level above them.
+        f.level = Math.max(1, levels[0].level - 1);
       else {
         const fit = levels.find((l) => l.size <= size(p) + 0.3);
         f.level = fit

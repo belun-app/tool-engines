@@ -129,9 +129,9 @@ function clampInt(value: number | undefined, min: number, max: number, fallback:
  *
  * Ovulation is placed by counting backwards from the *next* period, not forwards from the
  * last one: the luteal phase is the stable half of the cycle at roughly 14 days, while the
- * follicular half is what stretches and shrinks. So ovulation lands on
- * `cycleLength - lutealPhase`, which is day 14 only for a textbook 28-day cycle. Calculators
- * that hard-code day 14 are wrong by a week for anyone on a 35-day cycle.
+ * follicular half is what stretches and shrinks. So ovulation lands `cycleLength - lutealPhase`
+ * days after the period starts: 14 days (cycle day 15) on a textbook 28-day cycle, the same
+ * two weeks after the LMP that Naegele's 280 days assume, and 21 days on a 35-day cycle.
  *
  * The fertile window is the six days ending on ovulation day (Wilcox et al., NEJM 1995):
  * sperm survive up to five days in fertile cervical mucus, and the egg only 12–24 hours, so

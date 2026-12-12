@@ -4,7 +4,7 @@
  * it the longest matching rule wins, and Allow beats Disallow on a tie.
  */
 
-interface RobotsRule {
+export interface RobotsRule {
   allow: boolean;
   pattern: string;
 }
@@ -131,4 +131,36 @@ export function robotsChecker(text: string): (path: string) => RobotsVerdict {
       bing: allowedBy(bing, normal),
     };
   };
+}
+
+export interface RobotsRuleMatch {
+  allowed: boolean;
+  /** The rule that decided, or null when no rule matches (then the path is allowed). */
+  rule: RobotsRule | null;
+}
+
+/** Product tokens a crawler answers to, most specific first: Googlebot-Image falls back to Googlebot. */
+function agentTokens(agent: string): string[] {
+  const name = agent.trim().toLowerCase();
+  if (name === "yandex" || name === "yandexbot") return ["yandexbot", "yandex"];
+  const tokens = [name];
+  const dash = name.indexOf("-");
+  if (dash > 0 && name.startsWith("googlebot")) tokens.push(name.slice(0, dash));
+  if (name.startsWith("yandex") && name !== "yandex") tokens.push("yandex");
+  return tokens;
+}
+
+/** Same decision as `robotsChecker`, for any user agent, with the rule that decided. */
+export function robotsMatch(robots: RobotsFile, agent: string, path: string): RobotsRuleMatch {
+  const rules = rulesFor(robots, agentTokens(agent));
+  const normal = normalizeRobotsPath(path);
+  let best = -1;
+  let rule: RobotsRule | null = null;
+  for (const candidate of rules) {
+    if (candidate.pattern.length < best) continue;
+    if (!matchesMask(normal, candidate.pattern)) continue;
+    if (candidate.pattern.length > best || candidate.allow) rule = candidate;
+    best = candidate.pattern.length;
+  }
+  return { allowed: rule ? rule.allow : true, rule };
 }

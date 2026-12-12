@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { calculateCalories } from "./calorie-calculator.js";
+import { KCAL_PER_KG, calculateCalories, weeklyChangeKg } from "./calorie-calculator.js";
 
 describe("calculateCalories (Mifflin-St Jeor)", () => {
   it("computes BMR and TDEE for a man", () => {
@@ -44,5 +44,17 @@ describe("calculateCalories (Mifflin-St Jeor)", () => {
     expect(calculateCalories(30, "male", 0, 80, "moderate")).toEqual(zero);
     expect(calculateCalories(30, "male", 180, -1, "moderate")).toEqual(zero);
     expect(calculateCalories(Number.NaN, "male", 180, 80, "moderate")).toEqual(zero);
+  });
+});
+
+describe("weeklyChangeKg", () => {
+  it("turns a daily deficit into kg a week at 7,700 kcal per kg", () => {
+    expect(KCAL_PER_KG).toBe(7700);
+    // 250 * 7 / 7700 = 0.227 ; 500 * 7 / 7700 = 0.4545
+    expect(weeklyChangeKg(250)).toBe(0.23);
+    expect(weeklyChangeKg(500)).toBe(0.45);
+    expect(weeklyChangeKg(-500)).toBe(-0.45);
+    expect(weeklyChangeKg(1100)).toBe(1);
+    expect(weeklyChangeKg(Number.NaN)).toBe(0);
   });
 });

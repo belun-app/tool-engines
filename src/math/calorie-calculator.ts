@@ -24,6 +24,19 @@ const ACTIVITY_MULTIPLIERS: Record<ActivityLevel, number> = {
   "very-active": 1.9,
 };
 
+/**
+ * Energy in a kilogram of lost body weight, the classic 3,500 kcal per pound (Wishnofsky,
+ * 1958) in metric. It holds only for the first weeks of a diet: loss slows as the body
+ * adapts (Hall et al., Lancet, 2011).
+ */
+export const KCAL_PER_KG = 7700;
+
+/** Weight change per week, in kg to two decimals, from a daily surplus or deficit in kcal. */
+export function weeklyChangeKg(dailyKcal: number): number {
+  if (!Number.isFinite(dailyKcal)) return 0;
+  return Math.round(((dailyKcal * 7) / KCAL_PER_KG) * 100) / 100;
+}
+
 export function calculateCalories(
   age: number,
   sex: Sex,

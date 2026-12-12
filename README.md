@@ -6,7 +6,7 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 The logic behind [belun.app](https://belun.app/) — free browser tools that work on your files
-without uploading them. 255 TypeScript modules: a PDF reader and writer, a ZIP
+without uploading them. 261 TypeScript modules: a PDF reader and writer, a ZIP
 writer, EXIF removal, calculators, converters, text and developer utilities.
 
 - **No runtime dependencies.** Every module is plain TypeScript compiled to ES2022 modules,
@@ -16,7 +16,7 @@ writer, EXIF removal, calculators, converters, text and developer utilities.
   audio, reading files from an `<input>`) live in belun.app's UI layer and are not in this
   package; comments in the code call that layer "the mount".
 - **Tree-shakeable.** One subpath export per module, `"sideEffects": false`.
-- **Tested.** 190 test files, run on Node 20, 22, 24, 26 in CI, plus a
+- **Tested.** 191 test files, run on Node 20, 22, 24, 26 in CI, plus a
   check of the PDF outputs with `qpdf --check` and by re-opening them with pdf-lib.
 
 Two engines also ship as standalone packages with a smaller API of their own:
@@ -42,8 +42,8 @@ Every file in `dist/` is a standalone ES module with relative imports, so a CDN 
 
 ```html
 <script type="module">
-  import { arabicToRoman } from "https://cdn.jsdelivr.net/npm/@belun-app/tool-engines@0.2.0/dist/convert/roman-numeral-converter.js";
-  // or: import { arabicToRoman } from "https://esm.sh/@belun-app/tool-engines@0.2.0/convert/roman-numeral-converter";
+  import { arabicToRoman } from "https://cdn.jsdelivr.net/npm/@belun-app/tool-engines@0.3.0/dist/convert/roman-numeral-converter.js";
+  // or: import { arabicToRoman } from "https://esm.sh/@belun-app/tool-engines@0.3.0/convert/roman-numeral-converter";
   console.log(arabicToRoman(1999).roman); // "MCMXCIX"
 </script>
 ```
@@ -229,6 +229,8 @@ comment.
 - [`text/exam-words`](src/text/_exam-words.ts) — Word count by the rules of the Russian school exams, ЕГЭ and ОГЭ, which differ from what a word processor counts.
 - [`text/hunspell`](src/text/_hunspell.ts) — Reads Hunspell .aff/.dic dictionaries and checks words against them, with affix stripping instead of expanding every word form.
 - [`text/length-goal`](src/text/_length-goal.ts) — A length goal as people write it: "650" (no more than), "250-650", "250+" (at least), "2000 ±10%".
+- [`text/markdown-entities`](src/text/_markdown-entities.ts) — HTML character references for the Markdown converter: every HTML 4 named entity plus &apos;, and decimal / hexadecimal references.
+- [`text/markdown-inline`](src/text/_markdown-inline.ts) — Inline half of the Markdown converter: the CommonMark inline rules (code spans, emphasis by the delimiter-run algorithm, links and images with titles, reference links,…
 - [`text/page-layout`](src/text/_page-layout.ts) — How many printed pages a text takes: the text is broken into lines with the real letter widths of the font, the way a word processor does it, instead of dividing the word count…
 - [`text/ru-words`](src/text/_ru-words.ts) — Russian additions to the ru_RU Hunspell dictionary: words that appeared after it was last updated, and the intended spelling of misspellings the edit search gets wrong.
 - [`text/speech-pace`](src/text/_speech-pace.ts) — Paces the words-to-minutes calculator and the word counter share.
@@ -253,13 +255,13 @@ comment.
 - [`text/find-and-replace-text`](src/text/find-and-replace-text.ts) — Find and replace in text by plain string or regular expression, with case-sensitive, whole-word, first-match-only and case-preserving options.
 - [`text/grammar-checker`](src/text/grammar-checker.ts) — Rule-based checks for English text: repeated words, "a" versus "an" by the next word's sound, a lowercase pronoun "i", multiple spaces, and no space after punctuation.
 - [`text/lorem-ipsum-generator`](src/text/lorem-ipsum-generator.ts) — Lorem ipsum placeholder text: a number of paragraphs with an exact word count each, optionally opening with the classic "Lorem ipsum dolor sit amet" sentence.
-- [`text/markdown-to-html`](src/text/markdown-to-html.ts) — Converts a Markdown subset to HTML (headings, paragraphs, fenced code, quotes, flat lists, rules, inline code, emphasis, links, images; no nested lists or tables).
+- [`text/markdown-to-html`](src/text/markdown-to-html.ts) — Markdown to HTML: a CommonMark 0.31 parser (block structure by the reference two-phase algorithm: nested lists and quotes, lazy lines, setext and ATX headings, fenced and…
 - [`text/plagiarism-checker`](src/text/plagiarism-checker.ts) — Similarity between two texts: the share of distinct words they have in common (Jaccard index) and how many sentences of the first text appear in the second.
 - [`text/readability-checker`](src/text/readability-checker.ts) — Readability of English or Russian text: Flesch Reading Ease and grade level (Oborneva's coefficients for Russian), with word, sentence and syllable counts.
 - [`text/remove-line-breaks`](src/text/remove-line-breaks.ts) — Removes line breaks from text, either all of them or only inside paragraphs, joining the lines with a chosen separator.
 - [`text/spell-checker`](src/text/spell-checker.ts) — Spell checking for English and Russian against Hunspell dictionaries that the caller supplies as text; no dictionary is bundled.
 - [`text/text-case-converter`](src/text/text-case-converter.ts) — Converts text to upper, lower, title, sentence, camel, Pascal, snake or kebab case.
-- [`text/text-diff`](src/text/text-diff.ts) — Line-by-line diff of two texts by longest common subsequence, with counts of added, removed and unchanged lines.
+- [`text/text-diff`](src/text/text-diff.ts) — Line diff of two texts (Myers' O(ND) algorithm in linear space), with the changed words marked inside each pair of changed lines, line numbers on both sides, and options to…
 - [`text/text-line-sorter`](src/text/text-line-sorter.ts) — Sorts the lines of a text alphabetically, by length or numerically, or reverses them, with options for case, trimming, empty lines and duplicates.
 - [`text/text-repeater`](src/text/text-repeater.ts) — Repeats a text a given number of times with a separator, optional numbering and escape sequences, within a maximum count and output size.
 - [`text/text-reverser`](src/text/text-reverser.ts) — Reverses text letter by letter, by word order, by line or within each word, mirrors it or turns it upside down (Latin and Cyrillic), reads such text back, and checks for…
@@ -271,6 +273,7 @@ comment.
 
 ### Developer
 
+- [`dev/html-entities`](src/dev/_html-entities.ts) — The WHATWG HTML standard's named character references, compacted for the entity encoder.
 - [`dev/base64`](src/dev/base64.ts) — Base64 encoding and decoding of UTF-8 text.
 - [`dev/chmod-calculator`](src/dev/chmod-calculator.ts) — Parse either a numeric (755) or symbolic (rwxr-xr-x) mode and describe it.
 - [`dev/color-contrast-checker`](src/dev/color-contrast-checker.ts) — WCAG 2 contrast ratio between two colours, with the AA and AAA verdicts for normal and large text.
@@ -299,12 +302,12 @@ comment.
 - [`dev/regex-tester`](src/dev/regex-tester.ts) — Runs a JavaScript regular expression against a text and lists every match with its position and capture groups.
 - [`dev/sql-formatter`](src/dev/sql-formatter.ts) — Client-side SQL formatter and minifier.
 - [`dev/text-encryption`](src/dev/text-encryption.ts) — Password-based text encryption using AES-256-GCM with PBKDF2-HMAC-SHA256 key derivation, built on the Web Crypto API. *Uses Web Crypto.*
-- [`dev/text-to-binary`](src/dev/text-to-binary.ts) — Converts text to binary, one group of at least eight bits per Unicode code point, and binary back to text.
+- [`dev/text-to-binary`](src/dev/text-to-binary.ts) — Converts text to binary and back, byte by byte.
 - [`dev/text-to-hex-converter`](src/dev/text-to-hex-converter.ts) — Encode text to space-separated, lowercase, two-digit UTF-8 hex bytes.
 - [`dev/timestamp-converter`](src/dev/timestamp-converter.ts) — Converts between Unix timestamps (seconds or milliseconds) and dates, giving ISO, UTC, local and relative forms.
 - [`dev/url-encoder`](src/dev/url-encoder.ts) — Percent-encoding and decoding of URL components (encodeURIComponent rules), with lone surrogates encoded as U+FFFD instead of throwing.
 - [`dev/uuid-generator`](src/dev/uuid-generator.ts) — Version-4 UUIDs (RFC 9562) from cryptographically random bytes, in batches of up to MAX_UUIDS. *Uses Web Crypto.*
-- [`dev/xml-formatter`](src/dev/xml-formatter.ts) — Pretty-prints, minifies and checks the well-formedness of XML with a small tokenizer (declarations, doctypes, comments, CDATA sections, elements and text).
+- [`dev/xml-formatter`](src/dev/xml-formatter.ts) — XML formatter: a well-formedness checker for XML 1.0 (with the namespace prefix check as a warning), a pretty-printer and a minifier built on the same parse, and the byte-level…
 
 ### Math and calculators
 
@@ -369,6 +372,8 @@ comment.
 - [`utility/barcode-draw`](src/utility/_barcode-draw.ts) — Draws an encoded barcode: bars and text on a grid of whole dots (screen pixels or printer dots), as SVG, with the print sizes GS1 asks for and an estimate of how a red-light…
 - [`utility/barcode-gs1`](src/utility/_barcode-gs1.ts) — GS1 numbers: check digits, the GTIN family (EAN, UPC, ISBN), prefixes, random-weight labels and GS1-128 element strings.
 - [`utility/barcode-tables`](src/utility/_barcode-tables.ts) — Bar patterns of the symbologies, as data.
+- [`utility/password-dict`](src/utility/_password-dict.ts) — Built-in word lists for the password strength estimator, hand-picked and small enough to ship with the page.
+- [`utility/password-match`](src/utility/_password-match.ts) — Pattern matchers for the password strength estimator, after the zxcvbn model (Wheeler, USENIX Security 2016): every substring that looks like something an attacker would try…
 - [`utility/pomodoro-core`](src/utility/_pomodoro-core.ts) — Pomodoro timer state machine: phase lengths, the move from work to a short or long break after a set number of sessions, and a run that is settled from the system clock, so a…
 - [`utility/pomodoro-log`](src/utility/_pomodoro-log.ts) — What the Pomodoro timer keeps between visits: settings, the task list and a log with one record per day.
 - [`utility/pomodoro-plan`](src/utility/_pomodoro-plan.ts) — Pomodoro timetables: which session and which break falls at what time, for a number of sessions or up to a deadline, plus the calendar file of such a timetable.
@@ -398,7 +403,7 @@ comment.
 - [`utility/coin-flip`](src/utility/coin-flip.ts) — Fair coin flips and statistics (percentages, current streak) over a flip history.
 - [`utility/dice-roller`](src/utility/dice-roller.ts) — Fair dice rolls (d4 to d20 or any number of sides) and statistics over a roll history.
 - [`utility/emoji-picker`](src/utility/emoji-picker.ts) — Searchable emoji catalogue with English and Russian names and keywords, grouped like the Unicode emoji list, with skin-tone variants.
-- [`utility/password-strength-checker`](src/utility/password-strength-checker.ts) — Estimates password strength: character pool and entropy, penalties for common passwords, sequences and repeats, a 0-4 score, crack time and hints.
+- [`utility/password-strength-checker`](src/utility/password-strength-checker.ts) — Estimates how many guesses a password takes to crack, the way cracking tools actually work: common passwords and words first (with capitals, look-alike symbols, reversals,…
 - [`utility/pomodoro-timer`](src/utility/pomodoro-timer.ts) — Pomodoro timer engine: the state machine of a run (`_pomodoro-core.ts`), timetables and calendar files (`_pomodoro-plan.ts`), settings, tasks and the daily log…
 - [`utility/qr-code-generator`](src/utility/qr-code-generator.ts) — QR code encoder (ISO/IEC 18004): chooses the version, adds Reed-Solomon error correction, places and masks the modules, and returns the module matrix.
 - [`utility/random-name-picker`](src/utility/random-name-picker.ts) — Fair random draws from a list of names: winners (no repeats), giveaway clean-up (one entry per person) and a Secret Santa draw with private per-person links.
@@ -428,7 +433,7 @@ comment.
 - [`seo/utm-sources`](src/seo/_utm-sources.ts) — Google's list of sources and source categories, copied entry by entry: the sites GA4 counts as search, social, video and shopping when it picks a default channel group.
 - [`seo/keyword-density-checker`](src/seo/keyword-density-checker.ts) — Keyword density of a text: the most frequent one-, two- and three-word phrases with their share of the text, and how often given target keywords occur.
 - [`seo/meta-tag-generator`](src/seo/meta-tag-generator.ts) — Builds the HTML meta tags of a page (title, description, Open Graph and Twitter Card) and checks the title and description lengths.
-- [`seo/robots-txt-generator`](src/seo/robots-txt-generator.ts) — Builds a robots.txt file from allow and disallow rules, a crawl delay, sitemap URLs and bots to block (AI crawlers among them), and reports problems with the rules.
+- [`seo/robots-txt-generator`](src/seo/robots-txt-generator.ts) — Builds a robots.txt file from allow and disallow rules, a crawl delay, Yandex Clean-param rules, groups for single crawlers, sitemap URLs and bots to block (AI crawlers among…
 - [`seo/serp-snippet-preview`](src/seo/serp-snippet-preview.ts) — SERP snippet preview.
 - [`seo/utm-campaign-url-builder`](src/seo/utm-campaign-url-builder.ts) — Adds UTM campaign parameters to a URL without breaking ad-platform placeholders, predicts the GA4 default channel group of the result, checks finished links and tags lists of…
 - [`seo/xml-sitemap-generator`](src/seo/xml-sitemap-generator.ts) — Builds an XML sitemap (sitemaps.org protocol) from a list of URLs with optional lastmod, changefreq and priority, escaping and checking every URL.
@@ -450,6 +455,7 @@ comment.
 - [`system/gamepad-tester`](src/system/gamepad-tester.ts) — Gamepad test logic: the W3C Standard Gamepad layout, stick dead zones and drift, controller style detection and test progress.
 - [`system/keyboard-tester`](src/system/keyboard-tester.ts) — Keyboard test logic: layouts from full size to 60 % keyed by KeyboardEvent.code, key names, key-event descriptions, test progress and AltGr handling.
 - [`system/microphone-test`](src/system/microphone-test.ts) — Audio level of microphone samples (RMS, peak, dBFS, clipping, activity) and a summary of a microphone test session.
+- [`system/speaker-cleaner`](src/system/speaker-cleaner.ts) — Speaker cleaner maths.
 - [`system/webcam-test`](src/system/webcam-test.ts) — Describes a camera stream from its settings: resolution name, aspect ratio, megapixels, and the frame rate measured from frame timestamps.
 
 ## Not included
