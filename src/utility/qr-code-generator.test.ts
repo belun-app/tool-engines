@@ -1,10 +1,25 @@
 import { describe, expect, it } from "vitest";
-import { generateQrCode, rsEncode } from "./qr-code-generator.js";
+import {
+  QR_MAX_BYTES,
+  type QrEcLevel,
+  alignmentPositions,
+  buildMailtoPayload,
+  buildVcardPayload,
+  buildWifiPayload,
+  colourIssues,
+  contrastRatio,
+  generateQrCode,
+  printedSideMm,
+  qrCapacity,
+  qrLogoPad,
+  rsEncode,
+} from "./qr-code-generator.js";
 
 /*
  * The engine is checked by an independent mini-decoder written from ISO/IEC 18004:
  * function-pattern map, format info, zig-zag codeword placement, the 8 data masks,
- * block de-interleaving, a Reed–Solomon syndrome check and byte-mode parsing.
+ * block de-interleaving, a Reed–Solomon syndrome check and byte-mode parsing, for all
+ * 40 versions and the four error correction levels.
  * If the engine's output decodes here, a real scanner reads it too.
  */
 
@@ -23,32 +38,190 @@ const LOG = new Array<number>(256).fill(0);
 }
 const mul = (a: number, b: number) => (a === 0 || b === 0 ? 0 : EXP[LOG[a] + LOG[b]]);
 
-// ISO 18004 table 9, error correction level M: EC codewords per block and data codewords per block.
-const LEVEL_M: Record<number, { ec: number; blocks: number[] }> = {
-  1: { ec: 10, blocks: [16] },
-  2: { ec: 16, blocks: [28] },
-  3: { ec: 26, blocks: [44] },
-  4: { ec: 18, blocks: [32, 32] },
-  5: { ec: 24, blocks: [43, 43] },
-  6: { ec: 16, blocks: [27, 27, 27, 27] },
-  7: { ec: 18, blocks: [31, 31, 31, 31] },
-  8: { ec: 22, blocks: [38, 38, 39, 39] },
-  9: { ec: 22, blocks: [36, 36, 36, 37, 37] },
-  10: { ec: 26, blocks: [43, 43, 43, 43, 44] },
+// ISO 18004 table 9, typed separately from the engine: [EC codewords per block, blocks].
+// Data codewords per block follow from the module count of the test's own function map.
+const T9: Record<string, Array<[number, number]>> = {
+  L: [
+    [7, 1],
+    [10, 1],
+    [15, 1],
+    [20, 1],
+    [26, 1],
+    [18, 2],
+    [20, 2],
+    [24, 2],
+    [30, 2],
+    [18, 4],
+    [20, 4],
+    [24, 4],
+    [26, 4],
+    [30, 4],
+    [22, 6],
+    [24, 6],
+    [28, 6],
+    [30, 6],
+    [28, 7],
+    [28, 8],
+    [28, 8],
+    [28, 9],
+    [30, 9],
+    [30, 10],
+    [26, 12],
+    [28, 12],
+    [30, 12],
+    [30, 13],
+    [30, 14],
+    [30, 15],
+    [30, 16],
+    [30, 17],
+    [30, 18],
+    [30, 19],
+    [30, 19],
+    [30, 20],
+    [30, 21],
+    [30, 22],
+    [30, 24],
+    [30, 25],
+  ],
+  M: [
+    [10, 1],
+    [16, 1],
+    [26, 1],
+    [18, 2],
+    [24, 2],
+    [16, 4],
+    [18, 4],
+    [22, 4],
+    [22, 5],
+    [26, 5],
+    [30, 5],
+    [22, 8],
+    [22, 9],
+    [24, 9],
+    [24, 10],
+    [28, 10],
+    [28, 11],
+    [26, 13],
+    [26, 14],
+    [26, 16],
+    [26, 17],
+    [28, 17],
+    [28, 18],
+    [28, 20],
+    [28, 21],
+    [28, 23],
+    [28, 25],
+    [28, 26],
+    [28, 28],
+    [28, 29],
+    [28, 31],
+    [28, 33],
+    [28, 35],
+    [28, 37],
+    [28, 38],
+    [28, 40],
+    [28, 43],
+    [28, 45],
+    [28, 47],
+    [28, 49],
+  ],
+  Q: [
+    [13, 1],
+    [22, 1],
+    [18, 2],
+    [26, 2],
+    [18, 4],
+    [24, 4],
+    [18, 6],
+    [22, 6],
+    [20, 8],
+    [24, 8],
+    [28, 8],
+    [26, 10],
+    [24, 12],
+    [20, 16],
+    [30, 12],
+    [24, 17],
+    [28, 16],
+    [28, 18],
+    [26, 21],
+    [30, 20],
+    [28, 23],
+    [30, 23],
+    [30, 25],
+    [30, 27],
+    [30, 29],
+    [28, 34],
+    [30, 34],
+    [30, 35],
+    [30, 38],
+    [30, 40],
+    [30, 43],
+    [30, 45],
+    [30, 48],
+    [30, 51],
+    [30, 53],
+    [30, 56],
+    [30, 59],
+    [30, 62],
+    [30, 65],
+    [30, 68],
+  ],
+  H: [
+    [17, 1],
+    [28, 1],
+    [22, 2],
+    [16, 4],
+    [22, 4],
+    [28, 4],
+    [26, 5],
+    [26, 6],
+    [24, 8],
+    [28, 8],
+    [24, 11],
+    [28, 11],
+    [22, 16],
+    [24, 16],
+    [24, 18],
+    [30, 16],
+    [28, 19],
+    [28, 21],
+    [26, 25],
+    [28, 25],
+    [30, 25],
+    [24, 34],
+    [30, 30],
+    [30, 32],
+    [30, 35],
+    [30, 37],
+    [30, 40],
+    [30, 42],
+    [30, 45],
+    [30, 48],
+    [30, 51],
+    [30, 54],
+    [30, 57],
+    [30, 60],
+    [30, 63],
+    [30, 66],
+    [30, 70],
+    [30, 74],
+    [30, 77],
+    [30, 81],
+  ],
 };
-// ISO 18004 annex E: alignment pattern centre coordinates.
-const ALIGN: Record<number, number[]> = {
-  1: [],
-  2: [6, 18],
-  3: [6, 22],
-  4: [6, 26],
-  5: [6, 30],
-  6: [6, 34],
-  7: [6, 22, 38],
-  8: [6, 24, 42],
-  9: [6, 26, 46],
-  10: [6, 28, 50],
-};
+const LEVEL_OF_BITS = ["M", "L", "H", "Q"]; // format bits 00, 01, 10, 11
+
+/** Alignment centres, the older closed form (ISO 18004 annex E). */
+function alignAt(version: number): number[] {
+  if (version === 1) return [];
+  const n = Math.floor(version / 7) + 2;
+  const size = 17 + 4 * version;
+  const step = version === 32 ? 26 : Math.floor((version * 4 + n * 2 + 1) / (n * 2 - 2)) * 2;
+  const out = [6];
+  for (let pos = size - 7; out.length < n; pos -= step) out.splice(1, 0, pos);
+  return out;
+}
 
 function functionMap(size: number, version: number): boolean[][] {
   const f = Array.from({ length: size }, () => new Array<boolean>(size).fill(false));
@@ -62,7 +235,7 @@ function functionMap(size: number, version: number): boolean[][] {
     mark(6, i);
     mark(i, 6);
   }
-  const pos = ALIGN[version];
+  const pos = alignAt(version);
   const n = pos.length;
   for (let a = 0; a < n; a++) {
     for (let b = 0; b < n; b++) {
@@ -126,19 +299,19 @@ function readFormat(m: boolean[][]): { copy1: number; copy2: number } {
 }
 
 /**
- * Decode a level-M byte-mode QR matrix; throws on any structural error, and on a
- * Reed–Solomon checksum error unless `checkRs` is false.
+ * Decode a byte-mode QR matrix of any version and level; throws on any structural error, and
+ * on a Reed–Solomon checksum error unless `checkRs` is false.
  */
-function decode(m: boolean[][], checkRs = true): string {
+function decodeFull(m: boolean[][], checkRs = true): { text: string; level: string; mask: number } {
   const size = m.length;
   const version = (size - 17) / 4;
-  if (!Number.isInteger(version) || !LEVEL_M[version]) throw new Error(`bad size ${size}`);
+  if (!Number.isInteger(version) || version < 1 || version > 40)
+    throw new Error(`bad size ${size}`);
 
   const fmt = readFormat(m).copy1;
   const data5 = (fmt ^ 0x5412) >>> 10;
   if (bchFormat(data5) !== fmt) throw new Error("format BCH mismatch");
-  const ecl = data5 >>> 3;
-  if (ecl !== 0) throw new Error(`expected level M (00), got ${ecl}`);
+  const level = LEVEL_OF_BITS[data5 >>> 3];
   const mask = data5 & 7;
 
   const fn = functionMap(size, version);
@@ -156,10 +329,13 @@ function decode(m: boolean[][], checkRs = true): string {
     }
   }
 
-  const { ec, blocks } = LEVEL_M[version];
-  const total = blocks.reduce((a, b) => a + b, 0) + ec * blocks.length;
+  const [ec, nBlocks] = T9[level][version - 1];
+  const raw = Math.floor(bits.length / 8);
+  const shortLen = Math.floor(raw / nBlocks) - ec;
+  const nShort = nBlocks - (raw % nBlocks);
+  const blocks = Array.from({ length: nBlocks }, (_, b) => shortLen + (b < nShort ? 0 : 1));
   const codewords: number[] = [];
-  for (let i = 0; i < total; i++) {
+  for (let i = 0; i < raw; i++) {
     let b = 0;
     for (let k = 0; k < 8; k++) b = (b << 1) | bits[i * 8 + k];
     codewords.push(b);
@@ -199,14 +375,57 @@ function decode(m: boolean[][], checkRs = true): string {
   const count = read(version <= 9 ? 8 : 16);
   const out = new Uint8Array(count);
   for (let i = 0; i < count; i++) out[i] = read(8);
-  return new TextDecoder("utf-8", { fatal: true }).decode(out);
+  return { text: new TextDecoder("utf-8", { fatal: true }).decode(out), level, mask };
+}
+
+const decode = (m: boolean[][], checkRs = true) => decodeFull(m, checkRs).text;
+
+/** Codeword blocks (data + EC) of a matrix, read with the mask and level of its format info. */
+function blocksOf(m: boolean[][], fmtFrom: boolean[][] = m): { blocks: number[][]; ec: number } {
+  const size = m.length;
+  const version = (size - 17) / 4;
+  const data5 = (readFormat(fmtFrom).copy1 ^ 0x5412) >>> 10;
+  const level = LEVEL_OF_BITS[data5 >>> 3];
+  const mask = data5 & 7;
+  const fn = functionMap(size, version);
+  const bits: number[] = [];
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    const upward = ((right + 1) & 2) === 0;
+    for (let vert = 0; vert < size; vert++) {
+      for (let j = 0; j < 2; j++) {
+        const x = right - j;
+        const y = upward ? size - 1 - vert : vert;
+        if (!fn[y][x]) bits.push((m[y][x] ? 1 : 0) ^ (maskHit(mask, y, x) ? 1 : 0));
+      }
+    }
+  }
+  const [ec, n] = T9[level][version - 1];
+  const raw = Math.floor(bits.length / 8);
+  const shortLen = Math.floor(raw / n) - ec;
+  const nShort = n - (raw % n);
+  const lens = Array.from({ length: n }, (_, b) => shortLen + (b < nShort ? 0 : 1));
+  const cw: number[] = [];
+  for (let i = 0; i < raw; i++) {
+    let b = 0;
+    for (let k = 0; k < 8; k++) b = (b << 1) | bits[i * 8 + k];
+    cw.push(b);
+  }
+  const blocks = lens.map(() => [] as number[]);
+  let p = 0;
+  for (let i = 0; i < Math.max(...lens); i++)
+    for (let b = 0; b < n; b++) if (i < lens[b]) blocks[b].push(cw[p++]);
+  for (let i = 0; i < ec; i++) for (let b = 0; b < n; b++) blocks[b].push(cw[p++]);
+  return { blocks, ec };
 }
 
 const utf8Length = (s: string) => new TextEncoder().encode(s).length;
+const LEVELS: QrEcLevel[] = ["L", "M", "Q", "H"];
 
 describe("generateQrCode — result shape", () => {
   it("returns an empty, error-free result for empty text", () => {
-    expect(generateQrCode("")).toEqual({ matrix: [], version: 0, size: 0, error: null });
+    const r = generateQrCode("");
+    expect(r).toMatchObject({ matrix: [], version: 0, size: 0, error: null, errorCode: null });
   });
 
   it("picks the smallest version that fits (byte mode, level M capacities)", () => {
@@ -219,10 +438,45 @@ describe("generateQrCode — result shape", () => {
     expect(generateQrCode("абвгдежз").version).toBe(2);
   });
 
-  it("reports an error past 213 bytes", () => {
+  // Regression: everything over 213 bytes was refused (the encoder stopped at v10-M)
+  it("takes texts past 213 bytes, up to version 40", () => {
     const r = generateQrCode("a".repeat(214));
-    expect(r.matrix).toEqual([]);
-    expect(r.error).toMatch(/too long/);
+    expect(r.error).toBeNull();
+    expect(r.version).toBe(11);
+    expect(decode(r.matrix)).toBe("a".repeat(214));
+    const ru = "я".repeat(107); // 214 bytes
+    expect(decode(generateQrCode(ru).matrix)).toBe(ru);
+  });
+
+  it("decodes a 245-character Google Maps link", () => {
+    const url = `https://www.google.com/maps/place/Pa%C5%82ac+Kultury+i+Nauki/@52.2317641,21.0056748,17z/data=!3m1!4b1!4m6!3m5!1s0x471ecc8c92692e49:0xc2e97ae5311f2dc2!8m2!3d52.2317641!4d21.0058497!16zL20vMDE2NjRq?entry=ttu&g_ep=EgoyMDI0${"x".repeat(10)}`;
+    const r = generateQrCode(url);
+    expect(r.error).toBeNull();
+    expect(decode(r.matrix)).toBe(url);
+  });
+
+  // Regression: the message named characters and a wrong limit for non-Latin text
+  it("reports the byte count and the level's limit when the text is too long", () => {
+    const r = generateQrCode("a".repeat(2332));
+    expect(r).toMatchObject({ errorCode: "too-long", bytes: 2332, maxBytes: 2331, matrix: [] });
+    expect(r.error).toMatch(/2332 bytes.*2331 bytes/);
+    const ru = generateQrCode("я".repeat(1166)); // 2332 bytes
+    expect(ru).toMatchObject({ errorCode: "too-long", bytes: 2332 });
+    expect(generateQrCode("a".repeat(2953), { ecLevel: "L" }).error).toBeNull();
+    expect(generateQrCode("a".repeat(2954), { ecLevel: "L" }).errorCode).toBe("too-long");
+    expect(QR_MAX_BYTES).toBe(2953);
+  });
+
+  it("minVersion keeps a short text out of version 1", () => {
+    const r = generateQrCode("hi", { minVersion: 2, ecLevel: "H" });
+    expect([r.version, r.ecLevel]).toEqual([2, "H"]);
+    expect(decode(r.matrix)).toBe("hi");
+    expect(generateQrCode("hi", { minVersion: 99 }).version).toBe(40);
+  });
+
+  it("reports bytes and capacity of a code", () => {
+    const r = generateQrCode("Привет", { boost: false });
+    expect(r).toMatchObject({ bytes: 12, capacity: 14, version: 1, ecLevel: "M" });
   });
 
   it("draws the three finder patterns and timing patterns", () => {
@@ -248,26 +502,40 @@ describe("generateQrCode — result shape", () => {
   });
 });
 
-describe("generateQrCode — data placement decodes back to the input (versions 1–10)", () => {
+describe("capacities match ISO/IEC 18004 table 7 (byte mode)", () => {
+  const table: Record<number, number[]> = {
+    1: [17, 14, 11, 7],
+    2: [32, 26, 20, 14],
+    5: [106, 84, 60, 44],
+    10: [271, 213, 151, 119],
+    20: [858, 666, 482, 382],
+    40: [2953, 2331, 1663, 1273],
+  };
+  for (const [v, caps] of Object.entries(table)) {
+    it(`version ${v}`, () => {
+      expect(LEVELS.map((l) => qrCapacity(Number(v), l))).toEqual(caps);
+    });
+  }
+
+  it("alignment positions agree with the annex E closed form and known rows", () => {
+    for (let v = 1; v <= 40; v++) expect(alignmentPositions(v)).toEqual(alignAt(v));
+    expect(alignmentPositions(7)).toEqual([6, 22, 38]);
+    expect(alignmentPositions(32)).toEqual([6, 34, 60, 86, 112, 138]);
+    expect(alignmentPositions(40)).toEqual([6, 30, 58, 86, 114, 142, 170]);
+  });
+});
+
+describe("generateQrCode — data placement decodes back to the input", () => {
   const samples = [
     "a",
     "Hello, World!",
     "https://belun.app/",
     "Привет, мир! 👋",
     "WIFI:T:WPA;S:MyNet;P:secret;;",
+    "line one\nline two\r\nline three",
     "x".repeat(14),
     "y".repeat(15),
-    "The quick brown fox jumps over the lazy dog. 0123456789 ".repeat(1).trim(),
-    "z".repeat(62),
-    "q".repeat(84),
-    "w".repeat(106),
     "v".repeat(107),
-    "v".repeat(122),
-    "8".repeat(123),
-    "8".repeat(152),
-    "9".repeat(153),
-    "9".repeat(180),
-    "t".repeat(181),
     "t".repeat(213),
     "Привет, мир! ".repeat(8),
   ];
@@ -279,6 +547,58 @@ describe("generateQrCode — data placement decodes back to the input (versions 
       expect(decode(r.matrix)).toBe(text);
     });
   }
+
+  it("round-trips a full code of every version 1-40 at every level", () => {
+    for (let v = 1; v <= 40; v++) {
+      for (const level of LEVELS) {
+        const cap = qrCapacity(v, level);
+        const text = "Qz9".repeat(Math.ceil(cap / 3)).slice(0, cap);
+        const r = generateQrCode(text, { ecLevel: level, boost: false });
+        expect([r.version, r.ecLevel, r.size]).toEqual([v, level, 17 + 4 * v]);
+        const d = decodeFull(r.matrix);
+        expect(d.text).toBe(text);
+        expect(d.level).toBe(level);
+        expect(d.mask).toBe(r.mask);
+      }
+    }
+  }, 60_000);
+
+  it("one byte over a version's capacity moves to the next version", () => {
+    for (const v of [1, 9, 10, 26, 39]) {
+      for (const level of LEVELS) {
+        const r = generateQrCode("k".repeat(qrCapacity(v, level) + 1), {
+          ecLevel: level,
+          boost: false,
+        });
+        expect(r.version).toBe(v + 1);
+      }
+    }
+  });
+});
+
+describe("generateQrCode — error correction level", () => {
+  it("writes the requested level into the format information", () => {
+    for (const level of LEVELS) {
+      const r = generateQrCode("https://example.com/menu", { ecLevel: level, boost: false });
+      expect(decodeFull(r.matrix).level).toBe(level);
+    }
+  });
+
+  it("raises the level for free while the version stays the same", () => {
+    // 10 bytes fit v1 at L, M and Q (11): the boost goes to Q, not H (7)
+    const r = generateQrCode("0123456789", { ecLevel: "L" });
+    expect([r.version, r.ecLevel]).toEqual([1, "Q"]);
+    expect(decodeFull(r.matrix).level).toBe("Q");
+    // never lowers a requested level
+    expect(generateQrCode("0123456789", { ecLevel: "H" }).ecLevel).toBe("H");
+  });
+
+  it("a stronger level makes a bigger code for the same text", () => {
+    const text = "https://belun.app/utility/qr-code-generator/";
+    const sizes = LEVELS.map((l) => generateQrCode(text, { ecLevel: l, boost: false }).size);
+    expect(sizes).toEqual([...sizes].sort((a, b) => a - b));
+    expect(sizes[3]).toBeGreaterThan(sizes[0]);
+  });
 });
 
 describe("generateQrCode — spec details", () => {
@@ -295,17 +615,24 @@ describe("generateQrCode — spec details", () => {
     expect([...rsEncode(data, 10)]).toEqual([196, 35, 39, 119, 235, 215, 231, 226, 93, 23]);
   });
 
-  // Regression: versions 7–10 used to omit the version-information blocks and skip the alignment patterns at (6, x)/(x, 6)
-  it("round-trips a 107-byte payload (version 7)", () => {
-    const text = "v".repeat(107);
-    expect(decode(generateQrCode(text).matrix, false)).toBe(text);
-  });
-
-  it("writes both version-information blocks on versions 7–10 (ISO 18004 annex D)", () => {
-    const expected: Record<number, number> = { 7: 0x07c94, 8: 0x085bc, 9: 0x09a99, 10: 0x0a4d3 };
-    const lengths: Record<number, number> = { 7: 107, 8: 123, 9: 153, 10: 181 };
-    for (const v of [7, 8, 9, 10]) {
-      const { matrix: m, version, size } = generateQrCode("a".repeat(lengths[v]));
+  it("writes both version-information blocks (ISO 18004 annex D)", () => {
+    const expected: Record<number, number> = {
+      7: 0x07c94,
+      8: 0x085bc,
+      9: 0x09a99,
+      10: 0x0a4d3,
+      21: 0x15683,
+      40: 0x28c69,
+    };
+    for (const [vs, info] of Object.entries(expected)) {
+      const v = Number(vs);
+      const {
+        matrix: m,
+        version,
+        size,
+      } = generateQrCode("a".repeat(qrCapacity(v, "M")), {
+        boost: false,
+      });
       expect(version).toBe(v);
       let topRight = 0;
       let bottomLeft = 0;
@@ -315,8 +642,8 @@ describe("generateQrCode — spec details", () => {
         topRight |= (m[b][a] ? 1 : 0) << i;
         bottomLeft |= (m[a][b] ? 1 : 0) << i;
       }
-      expect(topRight).toBe(expected[v]);
-      expect(bottomLeft).toBe(expected[v]);
+      expect(topRight).toBe(info);
+      expect(bottomLeft).toBe(info);
     }
   });
 
@@ -332,7 +659,160 @@ describe("generateQrCode — spec details", () => {
 
   // Regression: the bottom-left copy of the format information used to hold bits 0–6 instead of bits 8–14 (ISO 18004 fig. 25)
   it("writes both copies of the format information identically", () => {
-    const { copy1, copy2 } = readFormat(generateQrCode("format copies").matrix);
-    expect(copy2).toBe(copy1);
+    for (const level of LEVELS) {
+      const { copy1, copy2 } = readFormat(
+        generateQrCode("format copies", { ecLevel: level }).matrix,
+      );
+      expect(copy2).toBe(copy1);
+    }
+  });
+
+  it("encodes a lone surrogate as U+FFFD instead of corrupting the bytes", () => {
+    expect(decode(generateQrCode("a\ud800b").matrix)).toBe("a\ufffdb");
+  });
+
+  it("builds a version 40 code quickly enough for live typing", () => {
+    const t = performance.now();
+    generateQrCode("a".repeat(2900), { ecLevel: "L" });
+    expect(performance.now() - t).toBeLessThan(1500);
+  });
+});
+
+describe("centre logo", () => {
+  // A logo pad blanks the centre. Reed-Solomon restores up to ec/2 wrong codewords per block,
+  // so every block must stay within that, with the pad drawn in the background colour.
+  it("at level H, version 2-40, no block loses more codewords than it can restore", () => {
+    for (let v = 2; v <= 40; v++) {
+      const cap = qrCapacity(v, "H");
+      const text = "Logo".repeat(Math.ceil(cap / 4)).slice(0, cap);
+      const { matrix, size } = generateQrCode(text, { ecLevel: "H", minVersion: 2 });
+      expect(size).toBe(17 + 4 * v);
+      const pad = qrLogoPad(size);
+      const covered = matrix.map((row, r) =>
+        row.map((dark, c) => {
+          const inside =
+            r >= pad.start &&
+            r < pad.start + pad.width &&
+            c >= pad.start &&
+            c < pad.start + pad.width;
+          return inside ? false : dark;
+        }),
+      );
+      const before = blocksOf(matrix);
+      const after = blocksOf(covered, matrix);
+      before.blocks.forEach((blk, b) => {
+        const wrong = blk.filter((x, i) => x !== after.blocks[b][i]).length;
+        expect(wrong, `version ${v}, block ${b}`).toBeLessThanOrEqual(Math.floor(before.ec / 2));
+      });
+    }
+  });
+
+  it("the pad is an odd number of modules, centred, about 22% of the side", () => {
+    expect(qrLogoPad(25)).toEqual({ start: 10, width: 5 });
+    expect(qrLogoPad(177)).toEqual({ start: 69, width: 39 });
+  });
+});
+
+describe("payloads", () => {
+  it("Wi-Fi: escapes the special characters of the WIFI: format", () => {
+    expect(
+      buildWifiPayload({ ssid: 'Cafe;"5G"', password: "a:b,c\\d;e1", security: "WPA" }),
+    ).toEqual({
+      text: 'WIFI:T:WPA;S:Cafe\\;\\"5G\\";P:a\\:b\\,c\\\\d\\;e1;;',
+      issues: [],
+    });
+  });
+
+  it("Wi-Fi: open network has no password field, hidden adds H:true", () => {
+    expect(
+      buildWifiPayload({ ssid: "Guest", password: "ignored", security: "nopass", hidden: true })
+        .text,
+    ).toBe("WIFI:T:nopass;S:Guest;H:true;;");
+  });
+
+  it("Wi-Fi: flags an empty name and a WPA password outside 8-63 characters", () => {
+    expect(buildWifiPayload({ ssid: "", password: "12345678" }).issues).toEqual(["ssid-empty"]);
+    expect(buildWifiPayload({ ssid: "Home", password: "1234567" }).issues).toEqual(["wpa-length"]);
+    expect(buildWifiPayload({ ssid: "Home", password: "x".repeat(64) }).issues).toEqual([
+      "wpa-length",
+    ]);
+    expect(buildWifiPayload({ ssid: "Home", password: "" }).issues).toEqual(["password-empty"]);
+    expect(buildWifiPayload({ ssid: "Home", password: "abcde", security: "WEP" }).issues).toEqual(
+      [],
+    );
+    expect(buildWifiPayload({ ssid: "Home", password: "abcdef", security: "WEP" }).issues).toEqual([
+      "wep-length",
+    ]);
+  });
+
+  it("vCard 3.0: escapes values, leaves out empty fields, CRLF lines", () => {
+    const { text, issues } = buildVcardPayload({
+      firstName: "Anna",
+      lastName: "Kowalska",
+      org: "Smith, Jones; Co",
+      phone: "+48 600 100 200",
+      email: "anna@example.com",
+    });
+    expect(issues).toEqual([]);
+    expect(text.split("\r\n")).toEqual([
+      "BEGIN:VCARD",
+      "VERSION:3.0",
+      "N:Kowalska;Anna;;;",
+      "FN:Anna Kowalska",
+      "ORG:Smith\\, Jones\\; Co",
+      "TEL;TYPE=CELL:+48 600 100 200",
+      "EMAIL:anna@example.com",
+      "END:VCARD",
+    ]);
+    // a full contact still fits and survives the encoder with Cyrillic text
+    const ru = buildVcardPayload({
+      firstName: "Иван",
+      lastName: "Петров",
+      phone: "+7 900 000-00-00",
+    });
+    expect(decode(generateQrCode(ru.text).matrix)).toBe(ru.text);
+  });
+
+  it("vCard: flags a card with no name, company, phone or e-mail, and a bad e-mail", () => {
+    expect(buildVcardPayload({ title: "CEO" }).issues).toEqual(["contact-empty"]);
+    expect(buildVcardPayload({ firstName: "A", email: "nope" }).issues).toEqual(["email-invalid"]);
+  });
+
+  it("mailto: percent-encodes subject and body, CRLF line breaks", () => {
+    expect(
+      buildMailtoPayload({
+        to: "hi@example.com",
+        subject: "Order #12 & more",
+        body: "Line 1\nLine 2",
+      }),
+    ).toEqual({
+      text: "mailto:hi@example.com?subject=Order%20%2312%20%26%20more&body=Line%201%0D%0ALine%202",
+      issues: [],
+    });
+    expect(buildMailtoPayload({ to: "" }).issues).toEqual(["email-empty"]);
+    expect(buildMailtoPayload({ to: "x@y" }).issues).toEqual(["email-invalid"]);
+  });
+});
+
+describe("colours and size", () => {
+  it("contrast ratio follows WCAG 2", () => {
+    expect(contrastRatio("#000000", "#ffffff")).toBeCloseTo(21, 5);
+    expect(contrastRatio("#fff", "#fff")).toBeCloseTo(1, 5);
+    expect(contrastRatio("#777777", "#888888")).toBeLessThan(1.5);
+  });
+
+  // Regression: unreadable colour pairs generated silently
+  it("flags unreadable pairs and passes dark on light", () => {
+    expect(colourIssues("#ffff00", "#ffffff")).toContain("low-contrast");
+    expect(colourIssues("#777777", "#888888")).toContain("low-contrast");
+    expect(colourIssues("#ffffff", "#ffffff")).toContain("low-contrast");
+    expect(colourIssues("#ffffff", "#000000")).toEqual(["inverted"]);
+    expect(colourIssues("#000000", "#ffffff")).toEqual([]);
+    expect(colourIssues("#1e3a8a", "#fef3c7")).toEqual([]);
+  });
+
+  it("printed side counts the quiet zone on both sides", () => {
+    // GS1 UK: a 29-module code at 0.396 mm is about 14.6 mm with its 4-module quiet zone
+    expect(printedSideMm(29, 4, 0.396)).toBeCloseTo(14.65, 2);
   });
 });

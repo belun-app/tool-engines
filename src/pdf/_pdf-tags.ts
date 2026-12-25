@@ -19,8 +19,18 @@ export interface Tag {
   reference: boolean;
   table: number;
   row: number;
+  /** The cell (`TD`, `TH`) the text belongs to, by its block id; absent or 0 outside one. */
+  cell?: number;
+  /** Of that cell, the columns it spans (its `ColSpan` attribute, 1 when it has none). */
+  colSpan?: number;
   headerCell: boolean;
   toc: boolean;
+  /** The contents item (`TOCI`) the text belongs to, by its block id; absent outside one. */
+  item?: number;
+  /** The Caption element the text belongs to (its block id), 0 for none. */
+  caption: number;
+  /** The Figure element the text belongs to (its block id), 0 for none. */
+  figure: number;
 }
 
 export const TITLE_LEVEL = 7;
@@ -68,6 +78,8 @@ const NO_TAG: Tag = {
   row: 0,
   headerCell: false,
   toc: false,
+  caption: 0,
+  figure: 0,
 };
 
 function reader(doc: PdfDocument) {
@@ -124,6 +136,15 @@ export function readTags(doc: PdfDocument): Map<number, PageTags> | null {
   };
   const pageOf = (v: PVal | undefined, fallback: number | undefined) =>
     v?.k === "ref" ? (pageAt.get(v.n) ?? fallback) : fallback;
+  /** The `ColSpan` of a table cell's attributes (`/A`: a dictionary, or an array of them with revision numbers). */
+  const colSpanOf = (el: PDict): number => {
+    const a = resolve(el.v.get("A"));
+    for (const v of a?.k === "arr" ? a.v : [a]) {
+      const span = resolve(dict(v)?.v.get("ColSpan"));
+      if (span?.k === "num" && span.v >= 1) return Math.min(Math.floor(span.v), 1000);
+    }
+    return 1;
+  };
 
   interface Place {
     page: number | undefined;
@@ -180,14 +201,23 @@ export function readTags(doc: PdfDocument): Map<number, PageTags> | null {
           if (named) tag.heading = named[1] ? Number(named[1]) : ANY_LEVEL;
         }
       }
-      if (type === "TD" || type === "TH") tag.headerCell = type === "TH";
-      if (type === "TOCI") tag.toc = true;
+      if (type === "TD" || type === "TH") {
+        tag.headerCell = type === "TH";
+        tag.cell = tag.block;
+        tag.colSpan = colSpanOf(kid);
+      }
+      if (type === "TOCI") {
+        tag.toc = true;
+        tag.item = tag.block;
+      }
+      if (type === "Caption") tag.caption = tag.block;
+      if (type === "Figure") tag.figure = tag.block;
       if (/^(LI|Lbl|LBody|TD|TH|Caption|TOCI|Figure|Formula)$/.test(type)) next.closed = true;
       next.tag = tag;
     } else if (type === "Table") {
-      next.tag = { ...at.tag, table: ++ids, row: 0, heading: 0 };
+      next.tag = { ...at.tag, table: ++ids, row: 0, cell: 0, heading: 0 };
       next.closed = true;
-    } else if (type === "TR") next.tag = { ...at.tag, row: ++ids };
+    } else if (type === "TR") next.tag = { ...at.tag, row: ++ids, cell: 0 };
     else if (type === "TOC") {
       next.tag = { ...at.tag, toc: true, heading: 0 };
       next.closed = true;
@@ -200,12 +230,12 @@ export function readTags(doc: PdfDocument): Map<number, PageTags> | null {
   return out.size > 0 ? out : null;
 }
 
-/** The bookmarks, in order. */
-export function readOutline(doc: PdfDocument): OutlineItem[] {
+/**
+ * The page a destination leads to (0-based, -1 for none): an explicit destination (`[page /Fit]`),
+ * a dictionary with one under `/D`, or a name of the catalog's `/Dests` or of its tree of names.
+ */
+export function destinationPages(doc: PdfDocument): (dest: PVal | undefined) => number {
   const { resolve, dict, catalog, pageAt } = reader(doc);
-  const root = dict(catalog?.v.get("Outlines"));
-  if (!root) return [];
-
   const names = new Map<string, PVal>();
   for (const [key, v] of dict(catalog?.v.get("Dests"))?.v ?? []) names.set(key, v);
   const visited = new Set<number>();
@@ -239,6 +269,15 @@ export function readOutline(doc: PdfDocument): OutlineItem[] {
     const key = dest.k === "str" ? textOf(dest.v) : dest.k === "name" ? dest.v : "";
     return key ? pageOf(names.get(key), depth + 1) : -1;
   };
+  return (dest) => pageOf(dest);
+}
+
+/** The bookmarks, in order. */
+export function readOutline(doc: PdfDocument): OutlineItem[] {
+  const { resolve, dict, catalog } = reader(doc);
+  const root = dict(catalog?.v.get("Outlines"));
+  if (!root) return [];
+  const pageOf = destinationPages(doc);
 
   const out: OutlineItem[] = [];
   const seen = new Set<number>();

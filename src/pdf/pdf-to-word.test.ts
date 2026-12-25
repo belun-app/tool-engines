@@ -511,6 +511,50 @@ describe("extractPdfText — /Differences glyph names", () => {
     expect(text).toBe("abc");
   });
 
+  it("reads a bitmap font's numbered names as codes when its digits are figures, and STIX's capitals", async () => {
+    const codes = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 101];
+    const bitmap = (digit: number) =>
+      `<< /Type /Font /Subtype /Type3 /FontMatrix [0.01 0 0 0.01 0 0] /FirstChar 48 /Widths [${Array.from(
+        { length: 54 },
+        (_, i) => (i < 10 ? digit + i * (digit === 53 ? 0 : 7) : 50),
+      ).join(
+        " ",
+      )}] /Encoding << /Differences [${codes.map((c) => `${c} /a${c}`).join(" ")}] >> /CharProcs << >> >>`;
+    const read = (font: string) =>
+      textOf("BT /F2 12 Tf (2026 bae) Tj ET", "<< /Font << /F2 6 0 R >> >>", { 6: font });
+    // Ten digits of one advance, 0.53 em: a text face's figures.
+    expect(await read(bitmap(53))).toBe("2026 bae");
+    // Digits of many advances: no evidence, nothing read.
+    expect((await read(bitmap(30))).replace(/\s/g, "")).toBe("");
+    const cmap =
+      "begincodespacerange <00> <FF> endcodespacerange 1 beginbfrange <41> <5A> <E22D> endbfrange";
+    const text = await textOf("BT /F2 12 Tf (AL) Tj ET", "<< /Font << /F2 6 0 R >> >>", {
+      6: "<< /Type /Font /Subtype /Type1 /BaseFont /ZXAFCH+STIXMathCalligraphy-Regular /ToUnicode 7 0 R >>",
+      7: streamObj(cmap),
+    });
+    expect(text).toBe("𝒜ℒ");
+  });
+
+  it("reads MathTime's math italic by its family's table, not by the map of its glyph names", async () => {
+    const cmap =
+      "begincodespacerange <00> <FF> endcodespacerange 2 beginbfchar <0B> <02DB> <3D> <003D> endbfchar";
+    const text = await textOf("BT /F2 12 Tf <0B3D> Tj ET", "<< /Font << /F2 6 0 R >> >>", {
+      6: "<< /Type /Font /Subtype /Type1 /BaseFont /YMKGSB+MT2MIT /ToUnicode 7 0 R >>",
+      7: streamObj(cmap),
+    });
+    expect(text).toBe("α/");
+  });
+
+  it("reads a map that echoes its codes by the glyph names it contradicts", async () => {
+    const cmap =
+      "begincodespacerange <00> <FF> endcodespacerange 2 beginbfchar <A1> <00A1> <41> <0041> endbfchar";
+    const text = await textOf("BT /F2 12 Tf (\\241A) Tj ET", "<< /Font << /F2 6 0 R >> >>", {
+      6: "<< /Type /Font /Subtype /Type3 /BaseFont /Cmsy10 /FontMatrix [0.001 0 0 0.001 0 0] /Encoding << /Differences [161 /minus] >> /CharProcs << >> /ToUnicode 7 0 R >>",
+      7: streamObj(cmap),
+    });
+    expect(text).toBe("−A");
+  });
+
   it("names glyphs the way the Adobe Glyph List does", () => {
     const cases: Array<[string, string | null]> = [
       ["A", "A"],

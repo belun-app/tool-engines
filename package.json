@@ -1,6 +1,6 @@
 {
   "name": "@belun-app/tool-engines",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Dependency-free TypeScript engines for in-browser tools: PDF merge, split and rotate, ZIP, EXIF removal, calculators, converters, text and developer utilities.",
   "keywords": [
     "typescript",
@@ -177,6 +177,10 @@
       "types": "./dist/dev/cubic-bezier-easing-generator.d.ts",
       "default": "./dist/dev/cubic-bezier-easing-generator.js"
     },
+    "./dev/dns-lookup": {
+      "types": "./dist/dev/dns-lookup.d.ts",
+      "default": "./dist/dev/dns-lookup.js"
+    },
     "./dev/favicon-generator": {
       "types": "./dist/dev/favicon-generator.d.ts",
       "default": "./dist/dev/favicon-generator.js"
@@ -268,6 +272,22 @@
     "./file/pdf-merger": {
       "types": "./dist/file/pdf-merger.d.ts",
       "default": "./dist/file/pdf-merger.js"
+    },
+    "./image/exif-tiff": {
+      "types": "./dist/image/_exif-tiff.d.ts",
+      "default": "./dist/image/_exif-tiff.js"
+    },
+    "./image/hevc": {
+      "types": "./dist/image/_hevc.d.ts",
+      "default": "./dist/image/_hevc.js"
+    },
+    "./image/jpeg-encoder": {
+      "types": "./dist/image/_jpeg-encoder.d.ts",
+      "default": "./dist/image/_jpeg-encoder.js"
+    },
+    "./image/png-encoder": {
+      "types": "./dist/image/_png-encoder.d.ts",
+      "default": "./dist/image/_png-encoder.js"
     },
     "./image/exif-metadata-remover": {
       "types": "./dist/image/exif-metadata-remover.d.ts",
@@ -485,25 +505,177 @@
       "types": "./dist/pdf/_docx.d.ts",
       "default": "./dist/pdf/_docx.js"
     },
+    "./pdf/jpeg-encoder": {
+      "types": "./dist/pdf/_jpeg-encoder.d.ts",
+      "default": "./dist/pdf/_jpeg-encoder.js"
+    },
+    "./pdf/math-linear": {
+      "types": "./dist/pdf/_math-linear.d.ts",
+      "default": "./dist/pdf/_math-linear.js"
+    },
+    "./pdf/pdf-agl": {
+      "types": "./dist/pdf/_pdf-agl.d.ts",
+      "default": "./dist/pdf/_pdf-agl.js"
+    },
+    "./pdf/pdf-arabic": {
+      "types": "./dist/pdf/_pdf-arabic.d.ts",
+      "default": "./dist/pdf/_pdf-arabic.js"
+    },
+    "./pdf/pdf-asides": {
+      "types": "./dist/pdf/_pdf-asides.d.ts",
+      "default": "./dist/pdf/_pdf-asides.js"
+    },
+    "./pdf/pdf-bidi": {
+      "types": "./dist/pdf/_pdf-bidi.d.ts",
+      "default": "./dist/pdf/_pdf-bidi.js"
+    },
     "./pdf/pdf-blocks": {
       "types": "./dist/pdf/_pdf-blocks.d.ts",
       "default": "./dist/pdf/_pdf-blocks.js"
+    },
+    "./pdf/pdf-ccitt": {
+      "types": "./dist/pdf/_pdf-ccitt.d.ts",
+      "default": "./dist/pdf/_pdf-ccitt.js"
+    },
+    "./pdf/pdf-cid-collection": {
+      "types": "./dist/pdf/_pdf-cid-collection.d.ts",
+      "default": "./dist/pdf/_pdf-cid-collection.js"
+    },
+    "./pdf/pdf-cmap": {
+      "types": "./dist/pdf/_pdf-cmap.d.ts",
+      "default": "./dist/pdf/_pdf-cmap.js"
+    },
+    "./pdf/pdf-cns1": {
+      "types": "./dist/pdf/_pdf-cns1.d.ts",
+      "default": "./dist/pdf/_pdf-cns1.js"
+    },
+    "./pdf/pdf-contents": {
+      "types": "./dist/pdf/_pdf-contents.d.ts",
+      "default": "./dist/pdf/_pdf-contents.js"
     },
     "./pdf/pdf-convert": {
       "types": "./dist/pdf/_pdf-convert.d.ts",
       "default": "./dist/pdf/_pdf-convert.js"
     },
+    "./pdf/pdf-figures": {
+      "types": "./dist/pdf/_pdf-figures.d.ts",
+      "default": "./dist/pdf/_pdf-figures.js"
+    },
     "./pdf/pdf-filters": {
       "types": "./dist/pdf/_pdf-filters.d.ts",
       "default": "./dist/pdf/_pdf-filters.js"
+    },
+    "./pdf/pdf-font-decode": {
+      "types": "./dist/pdf/_pdf-font-decode.d.ts",
+      "default": "./dist/pdf/_pdf-font-decode.js"
+    },
+    "./pdf/pdf-font-family": {
+      "types": "./dist/pdf/_pdf-font-family.d.ts",
+      "default": "./dist/pdf/_pdf-font-family.js"
+    },
+    "./pdf/pdf-font-ink": {
+      "types": "./dist/pdf/_pdf-font-ink.d.ts",
+      "default": "./dist/pdf/_pdf-font-ink.js"
+    },
+    "./pdf/pdf-font-names": {
+      "types": "./dist/pdf/_pdf-font-names.d.ts",
+      "default": "./dist/pdf/_pdf-font-names.js"
+    },
+    "./pdf/pdf-font-program": {
+      "types": "./dist/pdf/_pdf-font-program.d.ts",
+      "default": "./dist/pdf/_pdf-font-program.js"
+    },
+    "./pdf/pdf-font-pua": {
+      "types": "./dist/pdf/_pdf-font-pua.d.ts",
+      "default": "./dist/pdf/_pdf-font-pua.js"
+    },
+    "./pdf/pdf-front": {
+      "types": "./dist/pdf/_pdf-front.d.ts",
+      "default": "./dist/pdf/_pdf-front.js"
+    },
+    "./pdf/pdf-gb1": {
+      "types": "./dist/pdf/_pdf-gb1.d.ts",
+      "default": "./dist/pdf/_pdf-gb1.js"
+    },
+    "./pdf/pdf-geom": {
+      "types": "./dist/pdf/_pdf-geom.d.ts",
+      "default": "./dist/pdf/_pdf-geom.js"
     },
     "./pdf/pdf-headings": {
       "types": "./dist/pdf/_pdf-headings.d.ts",
       "default": "./dist/pdf/_pdf-headings.js"
     },
+    "./pdf/pdf-ids": {
+      "types": "./dist/pdf/_pdf-ids.d.ts",
+      "default": "./dist/pdf/_pdf-ids.js"
+    },
+    "./pdf/pdf-inflate": {
+      "types": "./dist/pdf/_pdf-inflate.d.ts",
+      "default": "./dist/pdf/_pdf-inflate.js"
+    },
+    "./pdf/pdf-invariants": {
+      "types": "./dist/pdf/_pdf-invariants.d.ts",
+      "default": "./dist/pdf/_pdf-invariants.js"
+    },
+    "./pdf/pdf-japan1": {
+      "types": "./dist/pdf/_pdf-japan1.d.ts",
+      "default": "./dist/pdf/_pdf-japan1.js"
+    },
+    "./pdf/pdf-jpx": {
+      "types": "./dist/pdf/_pdf-jpx.d.ts",
+      "default": "./dist/pdf/_pdf-jpx.js"
+    },
+    "./pdf/pdf-korea1": {
+      "types": "./dist/pdf/_pdf-korea1.d.ts",
+      "default": "./dist/pdf/_pdf-korea1.js"
+    },
+    "./pdf/pdf-lattice": {
+      "types": "./dist/pdf/_pdf-lattice.d.ts",
+      "default": "./dist/pdf/_pdf-lattice.js"
+    },
     "./pdf/pdf-lib": {
       "types": "./dist/pdf/_pdf-lib.d.ts",
       "default": "./dist/pdf/_pdf-lib.js"
+    },
+    "./pdf/pdf-line-numbers": {
+      "types": "./dist/pdf/_pdf-line-numbers.d.ts",
+      "default": "./dist/pdf/_pdf-line-numbers.js"
+    },
+    "./pdf/pdf-lines": {
+      "types": "./dist/pdf/_pdf-lines.d.ts",
+      "default": "./dist/pdf/_pdf-lines.js"
+    },
+    "./pdf/pdf-math-lines": {
+      "types": "./dist/pdf/_pdf-math-lines.d.ts",
+      "default": "./dist/pdf/_pdf-math-lines.js"
+    },
+    "./pdf/pdf-math-parse": {
+      "types": "./dist/pdf/_pdf-math-parse.d.ts",
+      "default": "./dist/pdf/_pdf-math-parse.js"
+    },
+    "./pdf/pdf-math-write": {
+      "types": "./dist/pdf/_pdf-math-write.d.ts",
+      "default": "./dist/pdf/_pdf-math-write.js"
+    },
+    "./pdf/pdf-math-zones": {
+      "types": "./dist/pdf/_pdf-math-zones.d.ts",
+      "default": "./dist/pdf/_pdf-math-zones.js"
+    },
+    "./pdf/pdf-math": {
+      "types": "./dist/pdf/_pdf-math.d.ts",
+      "default": "./dist/pdf/_pdf-math.js"
+    },
+    "./pdf/pdf-metrics": {
+      "types": "./dist/pdf/_pdf-metrics.d.ts",
+      "default": "./dist/pdf/_pdf-metrics.js"
+    },
+    "./pdf/pdf-model": {
+      "types": "./dist/pdf/_pdf-model.d.ts",
+      "default": "./dist/pdf/_pdf-model.js"
+    },
+    "./pdf/pdf-mtpro2": {
+      "types": "./dist/pdf/_pdf-mtpro2.d.ts",
+      "default": "./dist/pdf/_pdf-mtpro2.js"
     },
     "./pdf/pdf-notes": {
       "types": "./dist/pdf/_pdf-notes.d.ts",
@@ -513,6 +685,14 @@
       "types": "./dist/pdf/_pdf-ocr.d.ts",
       "default": "./dist/pdf/_pdf-ocr.js"
     },
+    "./pdf/pdf-order": {
+      "types": "./dist/pdf/_pdf-order.d.ts",
+      "default": "./dist/pdf/_pdf-order.js"
+    },
+    "./pdf/pdf-page-numbers": {
+      "types": "./dist/pdf/_pdf-page-numbers.d.ts",
+      "default": "./dist/pdf/_pdf-page-numbers.js"
+    },
     "./pdf/pdf-page": {
       "types": "./dist/pdf/_pdf-page.d.ts",
       "default": "./dist/pdf/_pdf-page.js"
@@ -520,6 +700,14 @@
     "./pdf/pdf-sample": {
       "types": "./dist/pdf/_pdf-sample.d.ts",
       "default": "./dist/pdf/_pdf-sample.js"
+    },
+    "./pdf/pdf-scripts": {
+      "types": "./dist/pdf/_pdf-scripts.d.ts",
+      "default": "./dist/pdf/_pdf-scripts.js"
+    },
+    "./pdf/pdf-segment": {
+      "types": "./dist/pdf/_pdf-segment.d.ts",
+      "default": "./dist/pdf/_pdf-segment.js"
     },
     "./pdf/pdf-tables": {
       "types": "./dist/pdf/_pdf-tables.d.ts",
@@ -529,6 +717,18 @@
       "types": "./dist/pdf/_pdf-tags.d.ts",
       "default": "./dist/pdf/_pdf-tags.js"
     },
+    "./pdf/pdf-walk": {
+      "types": "./dist/pdf/_pdf-walk.d.ts",
+      "default": "./dist/pdf/_pdf-walk.js"
+    },
+    "./pdf/pdf-words": {
+      "types": "./dist/pdf/_pdf-words.d.ts",
+      "default": "./dist/pdf/_pdf-words.js"
+    },
+    "./pdf/pdf-zones": {
+      "types": "./dist/pdf/_pdf-zones.d.ts",
+      "default": "./dist/pdf/_pdf-zones.js"
+    },
     "./pdf/sfnt": {
       "types": "./dist/pdf/_sfnt.d.ts",
       "default": "./dist/pdf/_sfnt.js"
@@ -536,6 +736,10 @@
     "./pdf/tex-encodings": {
       "types": "./dist/pdf/_tex-encodings.d.ts",
       "default": "./dist/pdf/_tex-encodings.js"
+    },
+    "./pdf/tex-metrics": {
+      "types": "./dist/pdf/_tex-metrics.d.ts",
+      "default": "./dist/pdf/_tex-metrics.js"
     },
     "./pdf/xml": {
       "types": "./dist/pdf/_xml.d.ts",
@@ -580,6 +784,10 @@
     "./pdf/word-to-pdf": {
       "types": "./dist/pdf/word-to-pdf.d.ts",
       "default": "./dist/pdf/word-to-pdf.js"
+    },
+    "./seo/punycode": {
+      "types": "./dist/seo/_punycode.d.ts",
+      "default": "./dist/seo/_punycode.js"
     },
     "./seo/robots-match": {
       "types": "./dist/seo/_robots-match.d.ts",
@@ -696,6 +904,10 @@
     "./text/exam-words": {
       "types": "./dist/text/_exam-words.d.ts",
       "default": "./dist/text/_exam-words.js"
+    },
+    "./text/figlet-fonts": {
+      "types": "./dist/text/_figlet-fonts.d.ts",
+      "default": "./dist/text/_figlet-fonts.js"
     },
     "./text/hunspell": {
       "types": "./dist/text/_hunspell.d.ts",
@@ -921,6 +1133,10 @@
       "types": "./dist/utility/_screen-data.d.ts",
       "default": "./dist/utility/_screen-data.js"
     },
+    "./utility/timezone-cities": {
+      "types": "./dist/utility/_timezone-cities.d.ts",
+      "default": "./dist/utility/_timezone-cities.js"
+    },
     "./utility/typing-norms": {
       "types": "./dist/utility/_typing-norms.d.ts",
       "default": "./dist/utility/_typing-norms.js"
@@ -1087,6 +1303,8 @@
     "dist",
     "src",
     "!src/**/*.test.ts",
+    "!src/**/*.fixture.ts",
+    "!src/**/fixtures",
     "README.md",
     "CHANGELOG.md",
     "LICENSE",

@@ -1,6 +1,6 @@
 /**
- * Evaluates calculator expressions with its own parser (no eval): arithmetic, powers,
- * factorials, constants, trigonometry in degrees or radians, logarithms and roots.
+ * Evaluates calculator expressions with its own parser (no eval): arithmetic, percent,
+ * powers, factorials, constants, trigonometry in degrees or radians, logarithms and roots.
  */
 
 export type AngleMode = "deg" | "rad";
@@ -11,7 +11,12 @@ export type CalculatorErrorCode =
   | "unknown-function"
   | "division-by-zero"
   | "domain"
-  | "overflow";
+  | "undefined"
+  | "factorial"
+  | "overflow"
+  | "number-format"
+  | "ambiguous-comma"
+  | "arguments";
 
 export interface CalculatorResult {
   /** Numeric value, or null when the expression is empty or invalid */
@@ -24,13 +29,32 @@ export interface CalculatorResult {
   error: string | null;
 }
 
+export interface EvaluateOptions {
+  /**
+   * Russian convention: a comma between digits is the decimal separator (12 345,67) and
+   * function arguments are separated by ";" or by a comma followed by a space. Without it a
+   * comma groups thousands (1,000) and separates log arguments (log(100, 10)). The result is
+   * then formatted with a decimal comma too (0,5).
+   */
+  decimalComma?: boolean;
+  /** Value of `ans`, the previous result. 0 when not given, as on a handheld calculator. */
+  ans?: number;
+}
+
 const ERROR_MESSAGES: Record<CalculatorErrorCode, string> = {
   empty: "Enter an expression",
   syntax: "Invalid expression",
   "unknown-function": "Unknown function or constant",
   "division-by-zero": "Division by zero",
   domain: "Result is not a real number",
+  undefined: "Undefined at this value",
+  factorial: "Factorial needs a whole number 0 or above",
   overflow: "Result is too large to display",
+  "number-format":
+    "Check the number: group digits in threes (1,000 or 1 000), decimals after a point",
+  "ambiguous-comma":
+    "Ambiguous comma: write log(100, 10) with a space, or the number without commas",
+  arguments: "Wrong number of arguments: only log(x, base) takes two",
 };
 
 class CalcError extends Error {
@@ -46,6 +70,7 @@ type Token =
   | { type: "num"; value: number }
   | { type: "name"; value: string }
   | { type: "op"; value: string }
+  | { type: "sep" }
   | { type: "lparen" }
   | { type: "rparen" };
 
@@ -58,6 +83,15 @@ const CONSTANTS: Record<string, number> = {
 
 const ANGLE_INPUT_FUNCTIONS = new Set(["sin", "cos", "tan", "sec", "csc", "cot"]);
 const ANGLE_OUTPUT_FUNCTIONS = new Set(["asin", "acos", "atan"]);
+/** Logarithms: 0 is undefined (-∞), a negative number is not real. */
+const LOG_FUNCTIONS = new Set(["ln", "log", "log2"]);
+/** Functions that accept a second argument: log(x, base). */
+const TWO_ARGUMENT_FUNCTIONS = new Set(["log"]);
+
+/** Round half away from zero, as Excel ROUND and school maths do: round(-2.5) = -3. */
+function roundHalfAway(x: number): number {
+  return Math.sign(x) * Math.round(Math.abs(x));
+}
 
 const FUNCTIONS: Record<string, (x: number) => number> = {
   sin: Math.sin,
@@ -80,10 +114,14 @@ const FUNCTIONS: Record<string, (x: number) => number> = {
   cbrt: Math.cbrt,
   abs: Math.abs,
   sign: Math.sign,
-  round: Math.round,
+  round: roundHalfAway,
   floor: Math.floor,
   ceil: Math.ceil,
 };
+
+/** Spaces that may group digits: plain, non-breaking, narrow non-breaking, thin. */
+const GROUP_SPACE = /[ \u00A0\u202F\u2009]/;
+const DIGIT = /[0-9]/;
 
 /** Normalise the pretty symbols a calculator keypad produces into parser-friendly ASCII. */
 function normalise(input: string): string {
@@ -96,14 +134,83 @@ function normalise(input: string): string {
       .replace(/π/g, "pi")
       // the space ends the name, so "√16" reads as sqrt 16 rather than an unknown "sqrt16"
       .replace(/√/g, "sqrt ")
-      .replace(/,/g, ".")
-      .replace(/\bmod\b/gi, "%")
   );
 }
 
-function tokenize(input: string): Token[] {
+function tokenize(input: string, decimalComma: boolean): Token[] {
   const tokens: Token[] = [];
+  // For each open bracket: does it hold the arguments of a two-argument function?
+  const brackets: boolean[] = [];
+  const inTwoArgumentCall = () => brackets[brackets.length - 1] === true;
   let i = 0;
+
+  /** Read a number starting at `i`, with digit groups, a decimal part and an exponent. */
+  function readNumber(): number {
+    let j = i;
+    let integer = "";
+    while (j < input.length && DIGIT.test(input[j])) integer += input[j++];
+    const leadingGroup = integer.length;
+    let groupSeparator: "comma" | "space" | null = null;
+
+    // Digit groups: 1 000 000, 1,000,000 (comma only when it is not the decimal mark)
+    for (;;) {
+      const char = input[j];
+      const isSpace = char !== undefined && GROUP_SPACE.test(char);
+      const isComma = char === "," && !decimalComma;
+      if (!(isSpace || isComma) || !DIGIT.test(input[j + 1] ?? "")) break;
+
+      const digits = /^\d+/.exec(input.slice(j + 1))?.[0] ?? "";
+      const kind = isSpace ? "space" : "comma";
+      const validGroup =
+        integer.length > 0 &&
+        leadingGroup <= 3 &&
+        digits.length === 3 &&
+        (groupSeparator === null || groupSeparator === kind);
+
+      if (isComma && inTwoArgumentCall()) {
+        // log(100,100): log of 100100 or log base 100? Refuse to guess.
+        if (validGroup) throw new CalcError("ambiguous-comma");
+        break; // log(100,10), log(1000,2): the comma separates the arguments
+      }
+      if (!validGroup) throw new CalcError("number-format");
+      groupSeparator = kind;
+      integer += digits;
+      j += 1 + digits.length;
+    }
+
+    // Decimal part: always after a point, after a comma in the Russian convention
+    let fraction = "";
+    const mark = input[j];
+    // With decimalComma a comma between two digits is always the decimal mark, inside log()
+    // too: log(0,5) is the log of 0.5, and the base goes after ";" or ", " (log(2,5; 2)).
+    const isDecimalComma = decimalComma && mark === "," && DIGIT.test(input[j + 1] ?? "");
+    if (mark === "." || isDecimalComma) {
+      j++;
+      while (j < input.length && DIGIT.test(input[j])) fraction += input[j++];
+      if (!fraction) throw new CalcError("syntax");
+      // a space-grouped fraction (3,141 59) is not supported: say so instead of multiplying
+      if (GROUP_SPACE.test(input[j] ?? "") && DIGIT.test(input[j + 1] ?? "")) {
+        throw new CalcError("number-format");
+      }
+    }
+    if (!integer && !fraction) throw new CalcError("syntax");
+
+    // "1.2.3" and "1,2,3" are typos, not 1.2 × .3
+    if (input[j] === ".") throw new CalcError("syntax");
+    if (decimalComma && input[j] === "," && DIGIT.test(input[j + 1] ?? "")) {
+      throw new CalcError("number-format");
+    }
+
+    let exponent = "";
+    const exp = /^[eE][+-]?\d+/.exec(input.slice(j));
+    if (exp) {
+      exponent = exp[0];
+      j += exp[0].length;
+    }
+
+    i = j;
+    return Number.parseFloat(`${integer || "0"}.${fraction || "0"}${exponent}`);
+  }
 
   while (i < input.length) {
     const char = input[i];
@@ -113,37 +220,57 @@ function tokenize(input: string): Token[] {
       continue;
     }
 
-    if (/[0-9.]/.test(char)) {
-      const match = /^\d*\.?\d+(?:[eE][+-]?\d+)?/.exec(input.slice(i));
-      if (!match) throw new CalcError("syntax");
-      i += match[0].length;
-      // "1.2.3" is a typo, not 1.2 × .3
-      if (input[i] === ".") throw new CalcError("syntax");
-      tokens.push({ type: "num", value: Number.parseFloat(match[0]) });
+    if (DIGIT.test(char) || char === ".") {
+      tokens.push({ type: "num", value: readNumber() });
+      // "2 3" or "1.5 2" — never silently multiply two numbers separated by a space
+      let k = i;
+      while (k < input.length && /\s/.test(input[k])) k++;
+      if (k > i && DIGIT.test(input[k] ?? "")) throw new CalcError("number-format");
       continue;
     }
 
     if (/[a-zA-Z]/.test(char)) {
       const match = /^[a-zA-Z][a-zA-Z0-9]*/.exec(input.slice(i));
       if (!match) throw new CalcError("syntax");
-      tokens.push({ type: "name", value: match[0].toLowerCase() });
+      const name = match[0].toLowerCase();
+      tokens.push(name === "mod" ? { type: "op", value: "mod" } : { type: "name", value: name });
       i += match[0].length;
       continue;
     }
 
     if (char === "(") {
+      const previous = tokens[tokens.length - 1];
+      brackets.push(previous?.type === "name" && TWO_ARGUMENT_FUNCTIONS.has(previous.value));
       tokens.push({ type: "lparen" });
       i++;
       continue;
     }
 
     if (char === ")") {
+      brackets.pop();
       tokens.push({ type: "rparen" });
       i++;
       continue;
     }
 
-    if ("+-*/^%!".includes(char)) {
+    if (char === ";" || char === ",") {
+      tokens.push({ type: "sep" });
+      i++;
+      continue;
+    }
+
+    if (char === "%") {
+      // "10 % 3" is a remainder, as in Google; "50%", "200 + 10%" and "20%(50+50)" (percent
+      // of the bracket) are percent
+      let k = i + 1;
+      while (k < input.length && /\s/.test(input[k])) k++;
+      const operandFollows = /[0-9.a-zA-Z]/.test(input[k] ?? "");
+      tokens.push({ type: "op", value: operandFollows ? "mod" : "pct" });
+      i++;
+      continue;
+    }
+
+    if ("+-*/^!".includes(char)) {
       tokens.push({ type: "op", value: char });
       i++;
       continue;
@@ -156,24 +283,34 @@ function tokenize(input: string): Token[] {
 }
 
 function factorial(n: number): number {
-  if (!Number.isInteger(n) || n < 0) throw new CalcError("domain");
+  if (!Number.isInteger(n) || n < 0) throw new CalcError("factorial");
   if (n > 170) throw new CalcError("overflow");
   let result = 1;
   for (let k = 2; k <= n; k++) result *= k;
   return result;
 }
 
+/** Remainder with the sign of the divisor (floored), as in maths texts and Google: -7 mod 3 = 2. */
+function floorMod(a: number, b: number): number {
+  const r = a % b;
+  return r !== 0 && r < 0 !== b < 0 ? r + b : r;
+}
+
 /**
- * Exact trig values at whole multiples of a right angle (90°, 180°, π/2, π, …), where the
+ * Exact trig values at whole multiples of a right angle (0°, 90°, 180°, π/2, π, …), where the
  * floating-point result would otherwise show noise (cos 90° = 6e-17) or a huge number for
- * an undefined value (tan 90° = 1.6e16). Undefined results are NaN, reported as a domain
- * error. Returns null for every other angle (and for 0, which Math already gets exactly).
+ * an undefined value (tan 90° = 1.6e16). Undefined results are NaN. Returns null for every
+ * other angle.
  */
 function exactTrig(name: string, argument: number, angleMode: AngleMode): number | null {
   if (!Number.isFinite(argument)) return null;
   const quarter = angleMode === "deg" ? argument / 90 : argument / (Math.PI / 2);
   const q = Math.round(quarter);
-  if (q === 0 || Math.abs(quarter - q) > 1e-12 * Math.abs(q)) return null;
+  // Degrees snap within 1e-12 (asin(1) = 90.00000000000001). Radians snap only within a few
+  // float steps of a multiple of pi/2, so a typed 3.14159265359 keeps its real sine, -2.07e-13.
+  const tolerance = angleMode === "deg" ? 1e-12 : 1e-14;
+  // Past 2^20 quarter turns every float looks like a whole multiple; leave those to Math.
+  if (Math.abs(q) > 2 ** 20 || Math.abs(quarter - q) > tolerance * Math.abs(q)) return null;
   const m = ((q % 4) + 4) % 4;
   const s = [0, 1, 0, -1][m];
   const c = [1, 0, -1, 0][m];
@@ -199,10 +336,16 @@ class Parser {
   private tokens: Token[];
   private pos = 0;
   private angleMode: AngleMode;
+  private ans: number;
+  /** Set by parsePostfix: the factor just parsed ended with a percent sign. */
+  private endedWithPercent = false;
+  /** Set by parseTerm: the term just parsed was a single percent factor (10%). */
+  private termIsPercent = false;
 
-  constructor(tokens: Token[], angleMode: AngleMode) {
+  constructor(tokens: Token[], angleMode: AngleMode, ans: number) {
     this.tokens = tokens;
     this.angleMode = angleMode;
+    this.ans = ans;
   }
 
   parse(): number {
@@ -220,6 +363,16 @@ class Parser {
     return token?.type === "op" && token.value === value;
   }
 
+  /** A closing bracket, or the end of input: open brackets close themselves there. */
+  private closeBracket(): void {
+    const closing = this.peek();
+    if (closing?.type === "rparen") {
+      this.pos++;
+      return;
+    }
+    if (closing) throw new CalcError("syntax");
+  }
+
   private parseExpression(): number {
     let left = this.parseTerm();
 
@@ -227,7 +380,9 @@ class Parser {
       const op = (this.tokens[this.pos] as { type: "op"; value: string }).value;
       this.pos++;
       const right = this.parseTerm();
-      left = op === "+" ? left + right : left - right;
+      // Calculator percent: 200 + 10% = 220, 200 − 10% = 180
+      const delta = this.termIsPercent ? left * right : right;
+      left = op === "+" ? left + delta : left - delta;
     }
 
     return left;
@@ -235,16 +390,18 @@ class Parser {
 
   private parseTerm(): number {
     let left = this.parseUnary();
+    let single = true;
 
     for (;;) {
-      if (this.isOp("*") || this.isOp("/") || this.isOp("%")) {
+      if (this.isOp("*") || this.isOp("/") || this.isOp("mod")) {
         const op = (this.tokens[this.pos] as { type: "op"; value: string }).value;
         this.pos++;
         const right = this.parseUnary();
-        if ((op === "/" || op === "%") && right === 0) throw new CalcError("division-by-zero");
+        single = false;
+        if ((op === "/" || op === "mod") && right === 0) throw new CalcError("division-by-zero");
         if (op === "*") left *= right;
         else if (op === "/") left /= right;
-        else left %= right;
+        else left = floorMod(left, right);
         continue;
       }
 
@@ -252,9 +409,11 @@ class Parser {
       const next = this.peek();
       if (next && (next.type === "num" || next.type === "name" || next.type === "lparen")) {
         left *= this.parseUnary();
+        single = false;
         continue;
       }
 
+      this.termIsPercent = single && this.endedWithPercent;
       return left;
     }
   }
@@ -277,6 +436,8 @@ class Parser {
       this.pos++;
       // Right-associative, and the exponent may itself be signed: 2^-3, 2^2^3
       const exponent = this.parseUnary();
+      this.endedWithPercent = false;
+      if (base === 0 && exponent < 0) throw new CalcError("division-by-zero");
       return base ** exponent;
     }
     return base;
@@ -284,28 +445,71 @@ class Parser {
 
   private parsePostfix(): number {
     let value = this.parsePrimary();
-    while (this.isOp("!")) {
+    let percent = false;
+    while (this.isOp("!") || this.isOp("pct")) {
+      percent = this.isOp("pct");
       this.pos++;
-      value = factorial(value);
+      value = percent ? value / 100 : factorial(value);
     }
+    this.endedWithPercent = percent;
     return value;
   }
 
   /**
-   * A function argument. When the call is parenthesised the group is the whole
+   * Function arguments. When the call is parenthesised the group is the whole
    * argument, so `sin(30)^2` squares the sine instead of the angle. Bare
    * arguments (`sqrt 16`, `ln e`) fall back to unary precedence.
    */
-  private parseArgument(): number {
+  private parseArguments(): number[] {
     const next = this.peek();
-    if (!next || next.type !== "lparen") return this.parseUnary();
+    if (!next || next.type !== "lparen") return [this.parseUnary()];
 
     this.pos++;
-    const value = this.parseExpression();
-    const closing = this.peek();
-    if (!closing || closing.type !== "rparen") throw new CalcError("syntax");
-    this.pos++;
-    return value;
+    const values = [this.parseExpression()];
+    while (this.peek()?.type === "sep") {
+      this.pos++;
+      values.push(this.parseExpression());
+    }
+    this.closeBracket();
+    return values;
+  }
+
+  private callFunction(name: string, args: number[]): number {
+    if (args.length > (TWO_ARGUMENT_FUNCTIONS.has(name) ? 2 : 1)) {
+      throw new CalcError("arguments");
+    }
+    const [argument, base] = args;
+
+    if (LOG_FUNCTIONS.has(name)) {
+      if (argument === 0) throw new CalcError("undefined");
+      if (argument < 0) throw new CalcError("domain");
+    }
+
+    if (base !== undefined) {
+      if (base <= 0) throw new CalcError("domain");
+      if (base === 1) throw new CalcError("undefined");
+      if (base === 10) return Math.log10(argument);
+      if (base === 2) return Math.log2(argument);
+      return Math.log(argument) / Math.log(base);
+    }
+
+    const fn = FUNCTIONS[name];
+    if (ANGLE_INPUT_FUNCTIONS.has(name)) {
+      // Reduce degrees exactly (fmod is exact) before converting, so sin(1e15) and
+      // sin(3600030) are as accurate as sin(280) and sin(30).
+      const angle = this.angleMode === "deg" ? argument % 360 : argument;
+      const exact = exactTrig(name, angle, this.angleMode);
+      if (exact !== null) {
+        if (Number.isNaN(exact)) throw new CalcError("undefined");
+        return exact;
+      }
+      return fn(this.angleMode === "deg" ? (angle * Math.PI) / 180 : angle);
+    }
+
+    const output = fn(argument);
+    return ANGLE_OUTPUT_FUNCTIONS.has(name) && this.angleMode === "deg"
+      ? (output * 180) / Math.PI
+      : output;
   }
 
   private parsePrimary(): number {
@@ -320,9 +524,8 @@ class Parser {
     if (token.type === "lparen") {
       this.pos++;
       const value = this.parseExpression();
-      const closing = this.peek();
-      if (!closing || closing.type !== "rparen") throw new CalcError("syntax");
-      this.pos++;
+      if (this.peek()?.type === "sep") throw new CalcError("arguments");
+      this.closeBracket();
       return value;
     }
 
@@ -330,61 +533,71 @@ class Parser {
       this.pos++;
       const name = token.value;
 
+      if (name === "ans") return this.ans;
       if (name in CONSTANTS) return CONSTANTS[name];
+      if (!FUNCTIONS[name]) throw new CalcError("unknown-function");
 
-      const fn = FUNCTIONS[name];
-      if (!fn) throw new CalcError("unknown-function");
-
-      const argument = this.parseArgument();
-      if (ANGLE_INPUT_FUNCTIONS.has(name)) {
-        const exact = exactTrig(name, argument, this.angleMode);
-        if (exact !== null) return exact;
-      }
-      const input =
-        ANGLE_INPUT_FUNCTIONS.has(name) && this.angleMode === "deg"
-          ? (argument * Math.PI) / 180
-          : argument;
-      const output = fn(input);
-      return ANGLE_OUTPUT_FUNCTIONS.has(name) && this.angleMode === "deg"
-        ? (output * 180) / Math.PI
-        : output;
+      return this.callFunction(name, this.parseArguments());
     }
 
     throw new CalcError("syntax");
   }
 }
 
+/** Significant digits shown, in plain and in exponent form. */
+export const DISPLAY_DIGITS = 12;
+
 /**
  * Render a number the way a calculator display would: no trailing float noise,
- * exponential notation only when the plain form would be unreadable.
+ * whole numbers below 2^53 in full, exponent form only when the plain form would be
+ * unreadable. Always at most 12 significant digits otherwise. With `decimalComma` the
+ * decimal mark is a comma (0,5), which the parser reads back in the same mode.
  */
-export function formatNumber(value: number): string {
+export function formatNumber(value: number, decimalComma = false): string {
+  const text = formatPlain(value);
+  return decimalComma ? text.replace(".", ",") : text;
+}
+
+function formatPlain(value: number): string {
   if (!Number.isFinite(value)) return "";
   if (value === 0) return "0";
+  if (Number.isSafeInteger(value)) return String(value);
 
   const magnitude = Math.abs(value);
-  if (magnitude >= 1e15 || magnitude < 1e-9) {
+  if (magnitude >= 1e12 || magnitude < 1e-9) {
     return value
-      .toExponential(9)
+      .toExponential(DISPLAY_DIGITS - 1)
       .replace(/\.?0+e/, "e")
       .replace("e+", "e");
   }
 
   // 12 significant digits keeps 0.1 + 0.2 at 0.3 without hiding real precision.
-  return String(Number.parseFloat(value.toPrecision(12)));
+  return String(Number.parseFloat(value.toPrecision(DISPLAY_DIGITS)));
+}
+
+/** Append the closing brackets an expression is missing: "sin(30" → "sin(30)". */
+export function closeBrackets(expression: string): string {
+  let depth = 0;
+  for (const char of expression) {
+    if (char === "(") depth++;
+    else if (char === ")" && depth > 0) depth--;
+  }
+  return expression + ")".repeat(depth);
 }
 
 /**
  * Evaluate a scientific calculator expression.
  *
- * Supports + - * / % ^ ! with correct precedence, parentheses, implicit
- * multiplication (2pi), trigonometric, hyperbolic, logarithmic and rounding
- * functions, and the constants pi, e, tau and phi. Angles are read and returned
- * in degrees or radians depending on the angle mode.
+ * Supports + - * / ^ ! % and mod with correct precedence, parentheses (closed
+ * automatically at the end), implicit multiplication (2pi), digit grouping (1 000,
+ * 1,000), trigonometric, hyperbolic, logarithmic and rounding functions, log(x, base),
+ * `ans` and the constants pi, e, tau and phi. Angles are read and returned in degrees
+ * or radians depending on the angle mode.
  */
 export function evaluateExpression(
   expression: string,
   angleMode: AngleMode = "deg",
+  options: EvaluateOptions = {},
 ): CalculatorResult {
   const trimmed = expression.trim();
   if (!trimmed) {
@@ -392,15 +605,21 @@ export function evaluateExpression(
   }
 
   try {
-    const tokens = tokenize(normalise(trimmed));
+    const tokens = tokenize(normalise(trimmed), options.decimalComma === true);
     if (tokens.length === 0) throw new CalcError("empty");
 
-    const value = new Parser(tokens, angleMode).parse();
+    const ans = Number.isFinite(options.ans) ? (options.ans as number) : 0;
+    const value = new Parser(tokens, angleMode, ans).parse();
 
     if (Number.isNaN(value)) throw new CalcError("domain");
     if (!Number.isFinite(value)) throw new CalcError("overflow");
 
-    return { value, formatted: formatNumber(value), errorCode: null, error: null };
+    return {
+      value,
+      formatted: formatNumber(value, options.decimalComma === true),
+      errorCode: null,
+      error: null,
+    };
   } catch (err) {
     const code = err instanceof CalcError ? err.code : "syntax";
     return { value: null, formatted: "", errorCode: code, error: ERROR_MESSAGES[code] };

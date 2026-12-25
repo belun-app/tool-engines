@@ -2,33 +2,42 @@
  * Client-side PDF page numberer.
  *
  * Stamps a page number onto every chosen page of a PDF and writes a new file. The number is
- * drawn as real text with one of the 14 built-in PDF fonts, so it stays selectable, searchable,
- * and sharp at any zoom — no rasterising, no watermark, and nothing is re-encoded.
+ * drawn as real text, so it stays selectable, searchable, and sharp at any zoom — no
+ * rasterising, no watermark, and the original page content is not re-encoded.
  *
- * Two details most online stampers get wrong are handled here. Pages that carry a /Rotate flag
- * get a matching transform, so the number lands at the visual bottom of a landscape scan rather
- * than sideways along an edge. And the stamp is written into its own content stream after a
- * restore, which keeps it in place when the original page leaves an unbalanced `q` behind.
+ * A label in Latin letters uses one of the 14 built-in PDF fonts. A label with letters outside
+ * WinAnsi (Cyrillic «Страница 3 из 12», Greek) needs a font the caller passes in
+ * (`unicodeFont`, a TrueType file): the glyphs the labels use are embedded as a subset.
+ * A character the font has no glyph for stops the run with an error naming it — nothing is
+ * dropped silently.
  *
- * The built-in fonts only cover Latin-1, so a Cyrillic or Greek label cannot be drawn; such
- * characters are dropped and reported back as a warning rather than silently mangled.
+ * Placement works in the viewer's frame: pages with a /Rotate flag get a matching transform,
+ * and the visible area is the CropBox, not the MediaBox, so a cropped page keeps its number
+ * on the page. The stamp is written into its own content stream after a restore, which keeps
+ * it in place when the original page leaves an unbalanced `q` behind. Bookmarks, links, form
+ * fields, page labels and the title are carried into the new file.
  */
 
 import {
+  type OverlayTrueType,
+  PASSWORD_REQUIRED,
   type PageSelection,
   type PdfDocument,
   type PdfInflate,
+  UNSUPPORTED_ENCRYPTION,
+  WRONG_PASSWORD,
   buildPdf,
-  formatFileSize,
-  pageBox,
+  findEncryption,
   pageRotation,
   parseDocument,
   parsePageRanges,
   sanitizeWinAnsi,
   standardTextWidth,
   viewTransform,
+  visibleBox,
   winAnsiHex,
 } from "./_pdf-lib.js";
+import { type SfntFont, parseFont, subsetTtf } from "./_sfnt.js";
 
 export type { PdfInflate } from "./_pdf-lib.js";
 export { formatFileSize, parsePageRanges } from "./_pdf-lib.js";
@@ -49,6 +58,26 @@ export type NumberPosition =
 
 export type NumberFont = "helvetica" | "helvetica-bold" | "times" | "times-bold" | "courier";
 
+/**
+ * File names (without .ttf) of the bundled Belun Sans / Serif / Mono faces that stand in for
+ * each built-in font when a label needs letters outside Latin-1. They are subsets of Arimo,
+ * Tinos and Cousine (SIL OFL), whose letters are as wide as Helvetica, Times and Courier.
+ */
+export const UNICODE_FACES: Record<NumberFont, string> = {
+  helvetica: "sans-r",
+  "helvetica-bold": "sans-b",
+  times: "serif-r",
+  "times-bold": "serif-b",
+  courier: "mono-r",
+};
+
+/** Lowest and highest values the engine accepts; the page shows the clamped value. */
+export const LIMITS = {
+  fontSize: { min: 4, max: 72 },
+  margin: { min: 0, max: 200 },
+  startNumber: { min: 0, max: 99999 },
+} as const;
+
 export interface PageNumberOptions {
   /** Template for the stamp. `{n}` is the page number, `{total}` the last number used. */
   format?: string;
@@ -63,19 +92,50 @@ export interface PageNumberOptions {
   margin?: number;
   /** Which pages get a number, e.g. "2-". Empty or omitted means every page. */
   ranges?: string;
+  /**
+   * A TrueType font for labels with letters the built-in fonts lack (see `needsUnicodeFont`),
+   * normally the `UNICODE_FACES` face of `font`. Not used for Latin labels.
+   */
+  unicodeFont?: Uint8Array;
+}
+
+/** Why a file could not be read or numbered; the page turns the code into words. */
+export type NumberError =
+  | "empty"
+  | "not_pdf"
+  | "damaged"
+  | "password"
+  | "encryption"
+  | "no_pages"
+  | "no_n"
+  | "format_empty"
+  | "bad_range"
+  | "out_of_range"
+  | "glyphs"
+  | "font"
+  | "failed";
+
+/** Size of a page as the reader sees it (after /Rotate), in points. */
+export interface PageSize {
+  width: number;
+  height: number;
 }
 
 export interface PdfInfo {
   ok: boolean;
-  error?: string;
+  error?: NumberError;
   pageCount: number;
+  /** Visible size of every page, for a preview of where the number goes. */
+  pages: PageSize[];
+  /** Opens without a password but carries an owner password (print or copy restrictions). */
+  restricted: boolean;
 }
 
 export interface AddPageNumbersResult {
   ok: boolean;
-  error?: string;
-  /** Set when part of the label could not be drawn with a built-in font. */
-  warning?: string;
+  error?: NumberError;
+  /** The offending part of the input: a range token, or the characters without a glyph. */
+  errorToken?: string;
   bytes: Uint8Array;
   pageCount: number;
   numberedCount: number;
@@ -84,6 +144,8 @@ export interface AddPageNumbersResult {
   /** What was stamped on the last numbered page. */
   lastLabel: string;
   sizeBytes: number;
+  /** True when the labels were set in the embedded `unicodeFont`. */
+  embeddedFont: boolean;
 }
 
 const DEFAULTS = {
@@ -170,11 +232,30 @@ function renderNumber(value: number, style: NumberStyle): string {
 }
 
 /**
+ * The template as it will be drawn: tabs become spaces, other control characters go, and it is
+ * cut to 80 characters.
+ */
+function cleanFormat(format: string | undefined): string {
+  return Array.from((format ?? DEFAULTS.format).replace(/\t/g, " "))
+    .filter((ch) => {
+      const c = ch.codePointAt(0) ?? 0;
+      return c >= 32 && !(c >= 0x7f && c <= 0x9f);
+    })
+    .slice(0, 80)
+    .join("");
+}
+
+/**
  * Fills `{n}` and `{total}` in the template. Anything else in the template is kept verbatim,
- * which is what lets people write "Page 3 of 12", "3 / 12", "— 3 —", or a section prefix.
+ * which is what lets people write "Page 3 of 12", «Стр. 3», "— 3 —", or a section prefix.
  */
 function fillTemplate(format: string, value: string, total: string): string {
   return format.replace(/\{n\}/g, value).replace(/\{total\}/g, total);
+}
+
+/** True when the format has characters the built-in PDF fonts cannot draw (Cyrillic, Greek…). */
+export function needsUnicodeFont(format: string): boolean {
+  return sanitizeWinAnsi(cleanFormat(format)).dropped;
 }
 
 /** The label this configuration stamps on the nth numbered page (0-based). For UI previews. */
@@ -183,16 +264,44 @@ export function pageNumberLabel(
   offset: number,
   numberedCount: number,
 ): string {
-  const start = normalizeStart(options.startNumber);
+  const start = clampInt(options.startNumber, DEFAULTS.startNumber, LIMITS.startNumber);
   const style = options.style ?? DEFAULTS.style;
-  const format = options.format ?? DEFAULTS.format;
   const total = renderNumber(start + Math.max(1, numberedCount) - 1, style);
-  return sanitizeWinAnsi(fillTemplate(format, renderNumber(start + offset, style), total)).text;
+  return fillTemplate(cleanFormat(options.format), renderNumber(start + offset, style), total);
 }
 
-function normalizeStart(value: number | undefined): number {
-  if (value === undefined || !Number.isFinite(value)) return DEFAULTS.startNumber;
-  return Math.max(0, Math.min(99999, Math.round(value)));
+function clampInt(
+  value: number | undefined,
+  fallback: number,
+  range: { min: number; max: number },
+): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.max(range.min, Math.min(range.max, Math.round(value)));
+}
+
+function clamp(
+  value: number | undefined,
+  fallback: number,
+  range: { min: number; max: number },
+): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.max(range.min, Math.min(range.max, value));
+}
+
+/**
+ * The values the engine will really use for size, margin and first number, for the page to
+ * show in its fields instead of a number it silently ignores.
+ */
+export function clampedValues(options: PageNumberOptions): {
+  fontSize: number;
+  margin: number;
+  startNumber: number;
+} {
+  return {
+    fontSize: clamp(options.fontSize, DEFAULTS.fontSize, LIMITS.fontSize),
+    margin: clamp(options.margin, DEFAULTS.margin, LIMITS.margin),
+    startNumber: clampInt(options.startNumber, DEFAULTS.startNumber, LIMITS.startNumber),
+  };
 }
 
 function fmt(n: number): string {
@@ -205,16 +314,15 @@ function fmt(n: number): string {
  * Stamp placement
  * ------------------------------------------------------------------ */
 
-function stampContent(
-  label: string,
-  options: Required<Pick<PageNumberOptions, "position" | "font" | "fontSize" | "margin">>,
-  rotation: number,
-  box: { x0: number; y0: number; width: number; height: number },
-): string {
-  const { matrix, viewWidth, viewHeight } = viewTransform(rotation, box);
-  const { fontSize, margin, position, font } = options;
-  const width = standardTextWidth(label, BASE_FONTS[font], fontSize);
-
+/** Where a label of `width` points goes on a page of the given visible size, in view space. */
+export function stampPosition(
+  position: NumberPosition,
+  width: number,
+  fontSize: number,
+  margin: number,
+  viewWidth: number,
+  viewHeight: number,
+): { x: number; y: number } {
   let x: number;
   if (position.endsWith("-left")) x = margin;
   else if (position.endsWith("-right")) x = viewWidth - margin - width;
@@ -223,8 +331,27 @@ function stampContent(
   // A tall type size at the top edge would otherwise sit with its ascenders off the paper.
   const y = position.startsWith("top-") ? viewHeight - margin - fontSize : margin;
 
-  const clampedX = Math.max(0, Math.min(x, Math.max(0, viewWidth - width)));
-  const clampedY = Math.max(0, Math.min(y, Math.max(0, viewHeight - fontSize)));
+  return {
+    x: Math.max(0, Math.min(x, Math.max(0, viewWidth - width))),
+    y: Math.max(0, Math.min(y, Math.max(0, viewHeight - fontSize))),
+  };
+}
+
+/** How one label is drawn: its width in points and the hex body of the `Tj` string. */
+interface Shaped {
+  width: number;
+  hex: string;
+}
+
+function stampContent(
+  shaped: Shaped,
+  placement: { position: NumberPosition; fontSize: number; margin: number },
+  rotation: number,
+  box: { x0: number; y0: number; width: number; height: number },
+): string {
+  const { matrix, viewWidth, viewHeight } = viewTransform(rotation, box);
+  const { fontSize, margin, position } = placement;
+  const { x, y } = stampPosition(position, shaped.width, fontSize, margin, viewWidth, viewHeight);
 
   return [
     "q",
@@ -232,35 +359,100 @@ function stampContent(
     "BT",
     `/${FONT_RESOURCE} ${fmt(fontSize)} Tf`,
     "0 g",
-    `${fmt(clampedX)} ${fmt(clampedY)} Td`,
-    `<${winAnsiHex(label)}> Tj`,
+    `${fmt(x)} ${fmt(y)} Td`,
+    `<${shaped.hex}> Tj`,
     "ET",
     "Q",
     "",
   ].join("\n");
 }
 
+/** Six capital letters marking a font subset, derived from the glyphs it holds. */
+function subsetTag(gids: number[]): string {
+  let h = 2166136261;
+  for (const g of gids) h = Math.imul(h ^ g, 16777619) >>> 0;
+  let tag = "";
+  for (let i = 0; i < 6; i++) {
+    tag += String.fromCharCode(65 + (h % 26));
+    h = Math.floor(h / 26) + i * 7919;
+  }
+  return tag;
+}
+
+function embeddedFont(font: SfntFont, used: Map<number, string>): OverlayTrueType {
+  const gids = [...used.keys()].sort((a, b) => a - b);
+  const k = 1000 / font.unitsPerEm;
+  const widths = new Map<number, number>();
+  for (const g of gids) widths.set(g, font.advance(g) * 1000);
+  const clean = font.postScriptName.replace(/[^A-Za-z0-9-]/g, "") || "Font";
+  return {
+    baseFont: `${subsetTag(gids)}+${clean}`,
+    program: subsetTtf(font, gids),
+    widths,
+    unicode: used,
+    bbox: font.bbox.map((v) => Math.round(v * k)) as [number, number, number, number],
+    ascent: Math.round(font.ascent * 1000),
+    descent: Math.round(-font.descent * 1000),
+    capHeight: Math.round(font.capHeight * 1000),
+    italicAngle: font.italicAngle,
+    flags: (font.fixedPitch ? 1 : 0) | 4,
+    stemV: font.bold ? 140 : 80,
+  };
+}
+
 /* ------------------------------------------------------------------ *
  * Public API
  * ------------------------------------------------------------------ */
 
-/** Reads a single PDF and reports how many pages it has. */
-export async function readPdfInfo(data: Uint8Array, inflate: PdfInflate): Promise<PdfInfo> {
-  if (!data || data.length === 0) return { ok: false, error: "empty file", pageCount: 0 };
+function errorCode(message: string | undefined): NumberError {
+  if (message === "not a PDF file") return "not_pdf";
+  if (message === PASSWORD_REQUIRED || message === WRONG_PASSWORD) return "password";
+  if (message === UNSUPPORTED_ENCRYPTION) return "encryption";
+  if (message === "no pages found") return "no_pages";
+  return "damaged";
+}
 
+/** Opens a PDF, trying the empty user password that restriction-only files carry. */
+async function open(
+  data: Uint8Array,
+  inflate: PdfInflate,
+): Promise<{ doc: PdfDocument | null; error?: NumberError }> {
   try {
-    const { doc, error } = await parseDocument(data, inflate);
-    if (!doc) return { ok: false, error: error ?? "could not read this PDF", pageCount: 0 };
-    return { ok: true, pageCount: doc.pages.length };
+    const { doc, error } = await parseDocument(data, inflate, { password: "" });
+    return doc ? { doc } : { doc: null, error: errorCode(error) };
   } catch {
-    return { ok: false, error: "could not read this PDF", pageCount: 0 };
+    return { doc: null, error: "damaged" };
   }
+}
+
+/** Reads a single PDF and reports its pages. */
+export async function readPdfInfo(data: Uint8Array, inflate: PdfInflate): Promise<PdfInfo> {
+  const fail = (error: NumberError): PdfInfo => ({
+    ok: false,
+    error,
+    pageCount: 0,
+    pages: [],
+    restricted: false,
+  });
+  if (!data || data.length === 0) return fail("empty");
+  const { doc, error } = await open(data, inflate);
+  if (!doc) return fail(error ?? "damaged");
+  const pages = doc.pages.map((page) => {
+    const { viewWidth, viewHeight } = viewTransform(pageRotation(page), visibleBox(doc, page));
+    return { width: viewWidth, height: viewHeight };
+  });
+  return {
+    ok: true,
+    pageCount: doc.pages.length,
+    pages,
+    restricted: findEncryption(data, doc.objects).encrypt !== null,
+  };
 }
 
 /**
  * Stamps page numbers onto a PDF and returns the new file. Pages outside the selection are
- * copied through untouched. Bookmarks, annotations on the page tree, and form fields are not
- * carried over — the output is a clean document containing the same pages plus the numbers.
+ * copied through untouched; bookmarks, internal links, form fields, page labels and the
+ * document's title and author are kept.
  */
 export async function addPageNumbers(
   data: Uint8Array,
@@ -275,31 +467,21 @@ export async function addPageNumbers(
     firstLabel: "",
     lastLabel: "",
     sizeBytes: 0,
+    embeddedFont: false,
   };
 
-  if (!data || data.length === 0) return { ...empty, error: "add a PDF first" };
+  if (!data || data.length === 0) return { ...empty, error: "empty" };
 
   const style = options.style ?? DEFAULTS.style;
-  const format = (options.format ?? DEFAULTS.format).slice(0, 80);
-  const start = normalizeStart(options.startNumber);
-  const placement = {
-    position: options.position ?? DEFAULTS.position,
-    font: options.font ?? DEFAULTS.font,
-    fontSize: clamp(options.fontSize, DEFAULTS.fontSize, 4, 72),
-    margin: clamp(options.margin, DEFAULTS.margin, 0, 200),
-  };
+  const format = cleanFormat(options.format);
+  const { fontSize, margin, startNumber: start } = clampedValues(options);
+  const font = options.font ?? DEFAULTS.font;
+  const placement = { position: options.position ?? DEFAULTS.position, fontSize, margin };
 
-  if (!format.includes("{n}")) {
-    return { ...empty, error: "the format needs {n} somewhere — that is the page number" };
-  }
+  if (!format.includes("{n}")) return { ...empty, error: "no_n" };
 
-  let parsed: { doc: PdfDocument | null; error?: string };
-  try {
-    parsed = await parseDocument(data, inflate);
-  } catch {
-    parsed = { doc: null, error: "could not read this PDF" };
-  }
-  if (!parsed.doc) return { ...empty, error: parsed.error ?? "could not read this PDF" };
+  const parsed = await open(data, inflate);
+  if (!parsed.doc) return { ...empty, error: parsed.error ?? "damaged" };
 
   const doc = parsed.doc;
   const pageCount = doc.pages.length;
@@ -308,7 +490,12 @@ export async function addPageNumbers(
   const spec = (options.ranges ?? "").trim();
   if (spec) {
     const ranges = parsePageRanges(spec, pageCount);
-    if (!ranges.ok) return { ...empty, error: ranges.error, pageCount };
+    if (!ranges.ok) {
+      const token = /^"(.*)" is not/.exec(ranges.error ?? "")?.[1];
+      return token !== undefined
+        ? { ...empty, pageCount, error: "bad_range", errorToken: token }
+        : { ...empty, pageCount, error: "out_of_range" };
+    }
     targets = ranges.pages;
   } else {
     targets = Array.from({ length: pageCount }, (_, i) => i + 1);
@@ -320,57 +507,87 @@ export async function addPageNumbers(
   const lastPage = targets[targets.length - 1];
   const totalLabel = renderNumber(start + (lastPage - firstPage), style);
 
-  const wanted = new Map<number, string>();
-  let dropped = false;
+  const labels = new Map<number, string>();
   for (const page of targets) {
-    const raw = fillTemplate(format, renderNumber(start + (page - firstPage), style), totalLabel);
-    const clean = sanitizeWinAnsi(raw);
-    if (clean.dropped) dropped = true;
-    if (clean.text.trim()) wanted.set(page, clean.text);
+    labels.set(
+      page,
+      fillTemplate(format, renderNumber(start + (page - firstPage), style), totalLabel),
+    );
+  }
+  if (![...labels.values()].some((label) => label.trim())) {
+    return { ...empty, pageCount, error: "format_empty" };
   }
 
-  if (wanted.size === 0) {
-    return {
-      ...empty,
-      pageCount,
-      error: dropped
-        ? "the built-in PDF fonts have no glyphs for those characters — use Latin letters and digits"
-        : "the format is empty once trimmed",
+  // Latin labels use the built-in font; anything else is set in the embedded font.
+  const unicode = needsUnicodeFont(format);
+  let shape: (label: string) => Shaped;
+  let trueType: OverlayTrueType | undefined;
+  if (unicode) {
+    const ttf = options.unicodeFont ? parseFont(options.unicodeFont) : null;
+    if (!ttf || ttf.kind !== "ttf" || !ttf.embeddable)
+      return { ...empty, pageCount, error: "font" };
+    const used = new Map<number, string>();
+    const missing = new Set<string>();
+    for (const label of labels.values()) {
+      for (const ch of label) {
+        const gid = ttf.glyphOf(ch.codePointAt(0) ?? 0);
+        if (gid === 0) missing.add(ch);
+        else if (!used.has(gid)) used.set(gid, ch);
+      }
+    }
+    if (missing.size > 0) {
+      return { ...empty, pageCount, error: "glyphs", errorToken: [...missing].join("") };
+    }
+    try {
+      trueType = embeddedFont(ttf, used);
+    } catch {
+      return { ...empty, pageCount, error: "font" };
+    }
+    shape = (label) => {
+      let width = 0;
+      let hex = "";
+      for (const ch of label) {
+        const gid = ttf.glyphOf(ch.codePointAt(0) ?? 0);
+        width += ttf.advance(gid) * fontSize;
+        hex += gid.toString(16).padStart(4, "0");
+      }
+      return { width, hex };
     };
+  } else {
+    shape = (label) => ({
+      width: standardTextWidth(label, BASE_FONTS[font], fontSize),
+      hex: winAnsiHex(label),
+    });
   }
 
+  const overlayFont = { name: FONT_RESOURCE, baseFont: BASE_FONTS[font], trueType };
   const selections: PageSelection[] = doc.pages.map((page, i) => {
-    const label = wanted.get(i + 1);
-    if (label === undefined) return { index: i };
-    const content = stampContent(label, placement, pageRotation(page), pageBox(doc, page));
-    return {
-      index: i,
-      overlay: { content, fonts: [{ name: FONT_RESOURCE, baseFont: BASE_FONTS[placement.font] }] },
-    };
+    const label = labels.get(i + 1);
+    if (label === undefined || !label.trim()) return { index: i };
+    const content = stampContent(
+      shape(label),
+      placement,
+      pageRotation(page),
+      visibleBox(doc, page),
+    );
+    return { index: i, overlay: { content, fonts: [overlayFont] } };
   });
 
   let bytes: Uint8Array;
   try {
-    bytes = buildPdf(doc, selections);
+    bytes = buildPdf(doc, selections, { keepDocument: true });
   } catch {
-    return { ...empty, pageCount, error: "numbering failed — the file may be malformed" };
+    return { ...empty, pageCount, error: "failed" };
   }
 
   return {
     ok: true,
     bytes,
     pageCount,
-    numberedCount: wanted.size,
-    firstLabel: wanted.get(firstPage) ?? "",
-    lastLabel: wanted.get(lastPage) ?? "",
+    numberedCount: [...labels.values()].filter((label) => label.trim()).length,
+    firstLabel: labels.get(firstPage) ?? "",
+    lastLabel: labels.get(lastPage) ?? "",
     sizeBytes: bytes.length,
-    warning: dropped
-      ? "some characters were skipped — the built-in PDF fonts only cover the Latin alphabet"
-      : undefined,
+    embeddedFont: unicode,
   };
-}
-
-function clamp(value: number | undefined, fallback: number, lo: number, hi: number): number {
-  if (value === undefined || !Number.isFinite(value)) return fallback;
-  return Math.max(lo, Math.min(hi, value));
 }

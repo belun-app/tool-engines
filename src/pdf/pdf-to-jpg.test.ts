@@ -3,10 +3,13 @@
 // mount (browser-only) and are not tested here.
 import { deflateSync, inflateSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
+import { packSfnt } from "./_sfnt.js";
 import {
+  ImageMemo,
   type PdfDocument,
   type RenderOp,
   type RenderedPage,
+  monospaced,
   openPdf,
   pageFileName,
   pageViewport,
@@ -100,6 +103,22 @@ describe("pageViewport", () => {
     v = pageViewport(page(270), 1);
     expect(apply(v.transform, 10, 20)).toEqual([100, 200]);
     expect(apply(v.transform, 210, 120)).toEqual([0, 0]);
+  });
+});
+
+describe("monospaced", () => {
+  const widths = (ws: number[]) => new Map(ws.map((w, i) => [0x30 + i, w]));
+  it("takes the FixedPitch flag, one advance for many codes, or a Standard 14 Courier", () => {
+    expect(monospaced("Anything", 1, widths([500, 600]))).toBe(true);
+    expect(monospaced("CMTT10", 0, widths(new Array(27).fill(525)))).toBe(true);
+    expect(monospaced("Courier-Bold", 0, new Map())).toBe(true);
+  });
+
+  it("does not take a proportional font's ten digits, or its name", () => {
+    expect(monospaced("CMR8", 0, widths(new Array(10).fill(531.3)))).toBe(false);
+    expect(monospaced("CMR8", 0, widths([...new Array(10).fill(531.3), 0, 0]))).toBe(false);
+    expect(monospaced("MonotypeCorsiva", 0, widths([400, 520, 610]))).toBe(false);
+    expect(monospaced("Courier", 0, widths([600, 600, 400]))).toBe(false);
   });
 });
 
@@ -343,6 +362,247 @@ describe("text", () => {
   });
 });
 
+describe("glyphs with no character", () => {
+  const res = "<< /Font << /F1 10 0 R >> >>";
+  const read = async (content: string, extra: Record<number, Body>) => {
+    const opened = await openPdf(makePdf(content, res, extra), inflate);
+    if (!opened.doc) throw new Error(opened.error);
+    const page = await renderPage(opened.doc, 0, inflate, { text: true });
+    if (!page) throw new Error("no page");
+    return {
+      text: only(page, "text")
+        .flatMap((t) => t.glyphs.map((g) => g.c))
+        .join(""),
+      page,
+    };
+  };
+  /** A Type 3 font of pdfTeX's bitmap kind: every glyph named by its code ("a49"), no map. */
+  const bitmapFont = (digit: (code: number) => number) => {
+    const codes = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 101];
+    const widths = Array.from({ length: 101 - 48 + 1 }, (_, i) =>
+      i + 48 <= 57 ? digit(i + 48) : codes.includes(i + 48) ? 50 : 0,
+    );
+    return {
+      10: `<< /Type /Font /Subtype /Type3 /FontMatrix [0.01 0 0 0.01 0 0] /FontBBox [0 0 100 100] /FirstChar 48 /LastChar 101 /Widths [${widths.join(" ")}] /Encoding << /Type /Encoding /Differences [${codes.map((c) => `${c} /a${c}`).join(" ")}] >> /CharProcs << >> /Resources << >> >>`,
+    };
+  };
+
+  it("reads a bitmap font's numbered names as their codes when its digits are a text face's figures", async () => {
+    const { text, page } = await read(
+      "BT /F1 10 Tf (2026 bae) Tj ET",
+      bitmapFont(() => 53),
+    );
+    expect(text).toBe("2026 bae");
+    expect(page.lostGlyphs).toBe(0);
+    expect(page.lostBy).toEqual([]);
+  });
+
+  it("loses the glyphs of a bitmap font whose codes nothing explains, with the reason", async () => {
+    // The advances of CMSY's codes 48-57 (′ ∞ ∈ ∋ △ ▽ …): no text face's figures.
+    const cmsy = [27.5, 100, 66.7, 66.7, 88.9, 88.9, 0, 0, 55.6, 55.6];
+    const { text, page } = await read(
+      "BT /F1 10 Tf (12) Tj ET",
+      bitmapFont((code) => cmsy[code - 48]),
+    );
+    expect(text).toBe("\uFFFD\uFFFD");
+    // A Type 3 font has no name of its own.
+    expect(page.lostBy).toEqual([{ font: "", reason: "numbered", glyphs: 2 }]);
+    // The six bracket pieces of CMEX at 50-55 share one advance, wider than a text face's figures.
+    const cmex = await read(
+      "BT /F1 10 Tf (2345) Tj ET",
+      bitmapFont((code) => (code >= 50 && code <= 55 ? 66.7 : 0)),
+    );
+    expect(cmex.page.lostBy).toEqual([{ font: "", reason: "numbered", glyphs: 4 }]);
+  });
+
+  it("names what a ToUnicode map gives as U+FFFD lost for that reason, by font", async () => {
+    const extra = {
+      10: "<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+CambriaMath /Encoding /Identity-H /DescendantFonts [11 0 R] /ToUnicode 12 0 R >>",
+      11: "<< /Type /Font /Subtype /CIDFontType2 /DW 500 >>",
+      12: stream(
+        "begincodespacerange <0000> <FFFF> endcodespacerange 2 beginbfchar <0001> <0031> <0002> <FFFD> endbfchar",
+      ),
+    };
+    const { text, page } = await read("BT /F1 10 Tf <0002000100020003> Tj ET", extra);
+    expect(text).toBe("\uFFFD1\uFFFD\uFFFD");
+    expect(page.lostGlyphs).toBe(3);
+    expect(page.lostBy).toEqual([
+      { font: "CambriaMath", reason: "unknown", glyphs: 2 },
+      { font: "CambriaMath", reason: "unnamed", glyphs: 1 },
+    ]);
+  });
+
+  it("reads the calligraphic capitals of STIX 1 that its map gives as private-use values", async () => {
+    const font = (name: string) => ({
+      10: `<< /Type /Font /Subtype /Type1 /BaseFont /ZXAFCH+${name} /FirstChar 65 /LastChar 78 /Widths [800 800 0 0 0 0 0 0 0 0 0 700 0 900] /ToUnicode 12 0 R >>`,
+      12: stream(
+        "begincodespacerange <00> <FF> endcodespacerange 1 beginbfrange <41> <5A> <E22D> endbfrange",
+      ),
+    });
+    const stix = await read("BT /F1 10 Tf (ABLN) Tj ET", font("STIXMathCalligraphy-Regular"));
+    expect(stix.text).toBe("𝒜ℬℒ𝒩");
+    expect(stix.page.lostGlyphs).toBe(0);
+    // The same values in another font name no character.
+    const other = await read("BT /F1 10 Tf (AB) Tj ET", font("SomeMath-Regular"));
+    expect(other.page.lostBy).toEqual([
+      { font: "SomeMath-Regular", reason: "private-use", glyphs: 2 },
+    ]);
+  });
+
+  /** A TrueType program of `glyphs` glyphs, named in a `post` table when `names` are given. */
+  const trueType = (glyphs: number, names?: string[]) => {
+    const u16 = (...values: number[]) => values.flatMap((v) => [v >> 8, v & 0xff]);
+    const tables: Array<[string, Uint8Array]> = [["maxp", Uint8Array.from(u16(0, 0x5000, glyphs))]];
+    if (names) {
+      const strings = names.flatMap((n) => [n.length, ...[...n].map((c) => c.charCodeAt(0))]);
+      const index = u16(names.length + 1, 0, ...names.map((_, i) => 258 + i));
+      tables.push([
+        "post",
+        Uint8Array.from([0, 2, 0, 0, ...Array(28).fill(0), ...index, ...strings]),
+      ]);
+    }
+    return packSfnt(tables);
+  };
+  /** A composite font under Identity-H: its CIDFont (11), descriptor (13) and program (14). */
+  const composite = (name: string, cidFont: string, program: Uint8Array, more = "") => ({
+    10: `<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+${name} /Encoding /Identity-H /DescendantFonts [11 0 R] ${more} >>`,
+    11: `<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+${name} /DW 1000 /FontDescriptor 13 0 R ${cidFont} >>`,
+    13: `<< /Type /FontDescriptor /FontName /ABCDEF+${name} /Flags 4 /FontBBox [0 0 1000 1000] /FontFile2 14 0 R >>`,
+    14: stream(program),
+  });
+  const IDENTITY = "/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>";
+
+  it("names the glyphs of a composite font whose codes are glyph numbers that nothing names", async () => {
+    // Distiller's MS Mincho: Identity ordering, no ToUnicode map, a program with no cmap or names.
+    const font = composite(
+      "MS-Mincho-90ms-RKSJ-H",
+      `${IDENTITY} /CIDToGIDMap /Identity`,
+      trueType(9),
+    );
+    const { text, page } = await read("BT /F1 10 Tf <00050006> Tj ET", font);
+    expect(text).toBe("\uFFFD\uFFFD");
+    expect(page.lostBy).toEqual([
+      { font: "MS-Mincho-90ms-RKSJ-H", reason: "glyph-ids", glyphs: 2 },
+    ]);
+    // CIDs of a character collection are no glyph numbers: those of a collection no table here
+    // reads (Adobe-KR) are lost as unnamed.
+    const korean = composite(
+      "Batang",
+      "/CIDSystemInfo << /Registry (Adobe) /Ordering (KR) /Supplement 0 >>",
+      trueType(9),
+    );
+    expect((await read("BT /F1 10 Tf <0005> Tj ET", korean)).page.lostBy).toEqual([
+      { font: "Batang", reason: "unnamed", glyphs: 1 },
+    ]);
+  });
+
+  it("keeps a symbol font's pictures at the private-use values its map gives", async () => {
+    // Word's Wingdings circled digits and check boxes (tw-gov-179444-0): F081 and F0FE, not U+FFFD.
+    const wingdings = {
+      10: "<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEE+Wingdings-Regular /Encoding /Identity-H /DescendantFonts [11 0 R] /ToUnicode 12 0 R >>",
+      11: "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEE+Wingdings-Regular /DW 1000 >>",
+      12: stream(
+        "begincodespacerange <0000> <FFFF> endcodespacerange 2 beginbfchar <0063> <F081> <0064> <F0FE> endbfchar",
+      ),
+    };
+    const { text, page } = await read("BT /F1 10 Tf <00630064> Tj ET", wingdings);
+    expect(text).toBe("\uf081\uf0fe");
+    expect([page.lostGlyphs, page.symbolGlyphs]).toEqual([0, 2]);
+    // Marlett's too; drawn as a picture, the value is not drawn by a stand-in face.
+    const marlett = {
+      ...wingdings,
+      10: wingdings[10].replace("Wingdings-Regular", "Marlett"),
+      11: wingdings[11].replace("Wingdings-Regular", "Marlett"),
+    };
+    expect((await read("BT /F1 10 Tf <0063> Tj ET", marlett)).text).toBe("\uf081");
+    const opened = await openPdf(makePdf("BT /F1 10 Tf <00630064> Tj ET", res, marlett), inflate);
+    if (!opened.doc) throw new Error(opened.error);
+    const drawn = await renderPage(opened.doc, 0, inflate);
+    expect(only(drawn as RenderedPage, "text").flatMap((t) => t.glyphs)).toEqual([]);
+  });
+
+  it("reads a font flagged nonsymbolic by the encoding it names, whatever its name", async () => {
+    // Word's subset of Segoe UI Symbol under WinAnsiEncoding (egusphere-2026-5299): its "." is one.
+    const segoe = {
+      10: "<< /Type /Font /Subtype /TrueType /BaseFont /BCDNEE+SegoeUISymbol /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 46 /Widths [300 0 0 0 0 0 0 0 0 0 0 0 0 0 300] /FontDescriptor 13 0 R >>",
+      13: "<< /Type /FontDescriptor /FontName /BCDNEE+SegoeUISymbol /Flags 32 /FontBBox [0 0 1000 1000] >>",
+    };
+    const { text, page } = await read("BT /F1 10 Tf (.) Tj ET", segoe);
+    expect(text).toBe(".");
+    expect(page.lostGlyphs).toBe(0);
+    // Flagged symbolic, its codes are pictures of its own.
+    const symbolic = { ...segoe, 13: segoe[13].replace("/Flags 32", "/Flags 4") };
+    expect((await read("BT /F1 10 Tf (.) Tj ET", symbolic)).page.lostGlyphs).toBe(1);
+  });
+
+  it("reads a map that echoes its codes by the glyph names it contradicts", async () => {
+    // matplotlib's Type 3 Cmsy10: code 161 mapped to "¡", its glyph named "minus".
+    const type3 = {
+      10: "<< /Type /Font /Subtype /Type3 /BaseFont /CRQXES+Cmsy10 /FontMatrix [0.001 0 0 0.001 0 0] /FontBBox [0 0 1000 1000] /FirstChar 161 /LastChar 163 /Widths [778 0 778] /Encoding << /Type /Encoding /Differences [161 /minus 163 /multiply] >> /CharProcs << >> /Resources << >> /ToUnicode 12 0 R >>",
+      12: stream(
+        "begincodespacerange <0000> <FFFF> endcodespacerange 2 beginbfrange <A1> <A1> [<00A1>] <A3> <A3> [<00A3>] endbfrange",
+      ),
+    };
+    expect((await read("BT /F1 10 Tf (\\241\\243) Tj ET", type3)).text).toBe("−×");
+    // Its composite Cmmi10: CIDs are the BaKoMa codes, named in the program's post table.
+    const cidToGid = Array.from({ length: 2 * 0xb1 }, () => 0);
+    cidToGid[2 * 0xb0 + 1] = 1;
+    cidToGid[2 * 0x3d + 1] = 2;
+    const cmmi = {
+      ...composite(
+        "Cmmi10",
+        `${IDENTITY} /CIDToGIDMap 15 0 R`,
+        trueType(3, ["gamma", "slash"]),
+        "/ToUnicode 12 0 R",
+      ),
+      12: stream(
+        "begincodespacerange <0000> <FFFF> endcodespacerange 2 beginbfchar <00B0> <00B0> <003D> <003D> endbfchar",
+      ),
+      15: stream(cidToGid),
+    };
+    expect((await read("BT /F1 10 Tf <00B0003D> Tj ET", cmmi)).text).toBe("γ/");
+  });
+
+  /** A Type 1 font of pdfTeX's: no /Encoding, a ToUnicode map written from its glyph names. */
+  const texFont = (name: string, map: string) => ({
+    10: `<< /Type /Font /Subtype /Type1 /BaseFont /YMKGSB+${name} /FirstChar 0 /LastChar 127 /Widths [${Array(128).fill(500).join(" ")}] /ToUnicode 12 0 R >>`,
+    12: stream(`begincodespacerange <00> <FF> endcodespacerange ${map}`),
+  });
+
+  it("reads MathTime's fonts by their family's table, not by the map of their glyph names", async () => {
+    // MT2MIT names α "ogonek" (˛) and "/" "equal"; MT2SYT names "−" NUL, which has no entry.
+    const mi = await read(
+      "BT /F1 10 Tf <0B3D78> Tj ET",
+      texFont("MT2MIT", "3 beginbfchar <0B> <02DB> <3D> <003D> <78> <0078> endbfchar"),
+    );
+    expect(mi.text).toBe("α/x");
+    const sy = await read(
+      "BT /F1 10 Tf <0044000E> Tj ET",
+      texFont("MT2SYT", "1 beginbfrange <20> <7E> <0020> endbfrange"),
+    );
+    expect(sy.text).toBe("−=−∘");
+    expect(sy.page.lostGlyphs).toBe(0);
+  });
+
+  it("reads esint's integral signs and lasy's box, which their maps give as accents and a digit", async () => {
+    const esint = await read(
+      "BT /F1 10 Tf <0102040E> Tj ET",
+      texFont("esint10", "4 beginbfchar <01> <00B4> <02> <02C6> <04> <00A8> <0E> <2039> endbfchar"),
+    );
+    expect(esint.text).toBe("∫∫∬∯");
+    const lasy = await read("BT /F1 10 Tf (2) Tj ET", texFont("LASY10", "0 beginbfchar endbfchar"));
+    expect(lasy.text).toBe("□");
+  });
+
+  it("reads CMEX's sizes whose map adds a variation selector as their signs", async () => {
+    const cmex = await read(
+      "BT /F1 10 Tf <58A1> Tj ET",
+      texFont("CMEX10", "2 beginbfchar <58> <2211FE02> <A1> <0028FE03> endbfchar"),
+    );
+    expect(cmex.text).toBe("∑(");
+  });
+});
+
 describe("images", () => {
   const XO = "<< /XObject << /Im0 10 0 R >> >>";
   const img = async (
@@ -458,11 +718,113 @@ describe("images", () => {
     ]);
   });
 
-  it("skips formats the browser cannot get from us (JPX, JBIG2)", async () => {
+  it("skips pictures whose data cannot be decoded, and empty ones", async () => {
     expect(await img("/Width 1 /Height 1 /Filter /JPXDecode", [0])).toHaveLength(0);
     expect(
       await img("/Width 0 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", [0]),
     ).toHaveLength(0);
+  });
+
+  it("decodes a picture drawn many times once a document, and refuses Flate over JBIG2 unread", async () => {
+    let calls = 0;
+    const counted = async (d: Uint8Array) => {
+      calls++;
+      return inflate(d);
+    };
+    const mask = deflateSync(Buffer.alloc(32, 0x0f));
+    const jbig2 = deflateSync(Buffer.alloc(64, 0xff));
+    const draws = "q 16 0 0 16 0 0 cm /Im0 Do /Im1 Do Q\n".repeat(50);
+    const pdf = makePdf(draws, "<< /XObject << /Im0 10 0 R /Im1 11 0 R >> >>", {
+      10: stream(
+        mask,
+        "/Type /XObject /Subtype /Image /Width 16 /Height 16 /ImageMask true /BitsPerComponent 1 /Filter /FlateDecode",
+      ),
+      11: stream(
+        jbig2,
+        "/Type /XObject /Subtype /Image /Width 16 /Height 16 /ImageMask true /BitsPerComponent 1 /Filter [/FlateDecode /JBIG2Decode]",
+      ),
+    });
+    const opened = await openPdf(pdf, counted);
+    if (!opened.doc) throw new Error(opened.error);
+    const images = new ImageMemo();
+    calls = 0;
+    // Read twice, as the converter reads a page for its text and again for its figures.
+    for (let k = 0; k < 2; k++) {
+      const page = await renderPage(opened.doc, 0, counted, { text: true, imageMemo: images });
+      if (!page) throw new Error("no page");
+      expect(only(page, "image")).toHaveLength(50);
+      expect(page.skippedImages).toBe(50);
+    }
+    expect(calls).toBe(1);
+    // Without a memo of the document each reading decodes the mask once, and the JBIG2 picture never.
+    calls = 0;
+    await renderPage(opened.doc, 0, counted, { text: true });
+    expect(calls).toBe(1);
+  });
+
+  it("keeps the bytes of small pictures only, and every refusal", () => {
+    const memo = new ImageMemo();
+    const small = { raw: new Uint8Array(4) };
+    const large = { raw: new Uint8Array(4) };
+    const broken = { raw: new Uint8Array(4) };
+    memo.set(small, { data: new Uint8Array(16), jpeg: false });
+    memo.set(large, { data: new Uint8Array(ImageMemo.ITEM_BYTES + 1), jpeg: false });
+    memo.set(broken, null);
+    expect(memo.get(small)?.data.byteLength).toBe(16);
+    expect(memo.get(large)).toBeUndefined();
+    expect(memo.get(broken)).toBeNull();
+  });
+
+  it("keeps a stream's own bytes at no cost to the budget", () => {
+    const memo = new ImageMemo();
+    const piece = 64 * 1024;
+    const count = ImageMemo.BUDGET_BYTES / piece + 8;
+    const own = Array.from({ length: count }, () => ({ raw: new Uint8Array(piece) }));
+    for (const stream of own) memo.set(stream, { data: stream.raw, jpeg: false });
+    // A view of the same data (a JPEG's file within it) is the stream's own too.
+    const jpeg = { raw: new Uint8Array(ImageMemo.ITEM_BYTES * 4) };
+    memo.set(jpeg, { data: jpeg.raw.subarray(16), jpeg: true });
+    expect(own.every((stream) => memo.get(stream)?.data === stream.raw)).toBe(true);
+    expect(memo.get(jpeg)?.jpeg).toBe(true);
+    const decoded = { raw: new Uint8Array(4) };
+    memo.set(decoded, { data: new Uint8Array(piece), jpeg: false });
+    expect(memo.get(decoded)?.data.byteLength).toBe(piece);
+  });
+
+  it("keeps inline images out of the memo, so a picture drawn after many of them is decoded once", async () => {
+    let calls = 0;
+    const counted = async (d: Uint8Array) => {
+      calls++;
+      return inflate(d);
+    };
+    // Each inline mask inflates to 64 KB: together they are more than the memo's budget.
+    const inline = deflateSync(Buffer.alloc(ImageMemo.ITEM_BYTES, 0));
+    const inlineCount = ImageMemo.BUDGET_BYTES / ImageMemo.ITEM_BYTES + 44;
+    const draw = [
+      ...latin1("q 1 0 0 1 0 0 cm BI /W 1 /H 1 /IM true /F /Fl ID "),
+      ...inline,
+      ...latin1(" EI Q\n"),
+    ];
+    const content = Uint8Array.from([
+      ...Array.from({ length: inlineCount }, () => draw).flat(),
+      ...latin1("q 16 0 0 16 0 0 cm /Im0 Do Q\n".repeat(50)),
+    ]);
+    const pdf = makePdf(content, "<< /XObject << /Im0 10 0 R >> >>", {
+      10: stream(
+        deflateSync(Buffer.alloc(32, 0x0f)),
+        "/Type /XObject /Subtype /Image /Width 16 /Height 16 /ImageMask true /BitsPerComponent 1 /Filter /FlateDecode",
+      ),
+    });
+    const opened = await openPdf(pdf, counted);
+    if (!opened.doc) throw new Error(opened.error);
+    calls = 0;
+    const page = await renderPage(opened.doc, 0, counted, {
+      text: true,
+      imageMemo: new ImageMemo(),
+    });
+    if (!page) throw new Error("no page");
+    expect(only(page, "image")).toHaveLength(inlineCount + 50);
+    expect(calls).toBe(inlineCount + 1);
   });
 
   it("paints stencil masks in the fill colour and applies soft masks", async () => {

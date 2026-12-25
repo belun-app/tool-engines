@@ -99,10 +99,10 @@ describe("countWords", () => {
   });
 
   it("drops a silent trailing e in English syllables but keeps one syllable minimum", () => {
-    // make = 1 (a-e, trailing e dropped), the = 1 (minimum one), rhythm = 1 (y)
+    // make = 1 (a-e, trailing e dropped), the = 1 (minimum one), rhy-thm = 2 (y, then "thm")
     expect(countWords("make").syllables).toBe(1);
     expect(countWords("the").syllables).toBe(1);
-    expect(countWords("rhythm").syllables).toBe(1);
+    expect(countWords("rhythm").syllables).toBe(2);
     // A token without letters has no syllables.
     expect(countWords("123").syllables).toBe(0);
   });

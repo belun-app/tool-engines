@@ -229,7 +229,7 @@ describe("grade scales, excluded rows and credits", () => {
   });
 });
 
-describe("weighting rules (rewrite 2026-11-24)", () => {
+describe("weighting rules", () => {
   it("gives no honors/AP bonus to an F, but does to a D", () => {
     expect(weightedPoints(0, "ap")).toBe(0);
     expect(weightedPoints(0, "honors")).toBe(0);

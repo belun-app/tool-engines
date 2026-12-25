@@ -20,6 +20,25 @@
  */
 
 import {
+  UNICODE_TEXT,
+  collectionCodes,
+  collectionText,
+  loadCollection,
+  unicodeCMap,
+} from "./_pdf-cid-collection.js";
+import { parseToUnicode } from "./_pdf-cmap.js";
+import {
+  type BaseEncoding,
+  type FontDecoding,
+  NO_DECODING,
+  echoReadByNames,
+  namesAreCodes,
+  resolveGlyph,
+} from "./_pdf-font-decode.js";
+import { familyTable } from "./_pdf-font-family.js";
+import { fontPua } from "./_pdf-font-pua.js";
+
+import {
   type DecryptOptions,
   type PDict,
   type PVal,
@@ -27,6 +46,7 @@ import {
   type PdfInflate,
   PdfParser,
   UNREADABLE_PARTS,
+  decodeContent,
   decodeStream,
   dictOf,
   indexOfSeq,
@@ -58,6 +78,7 @@ export {
   xHeightOf,
 } from "./_pdf-ocr.js";
 export { type SamplePdf, buildSamplePdf } from "./_pdf-sample.js";
+export { glyphNameToUnicode } from "./_pdf-font-decode.js";
 
 export type { DecryptOptions, PdfInflate };
 
@@ -82,293 +103,7 @@ export interface PdfToWordResult {
  * Encoding + font decoding
  * ================================================================== */
 
-// WinAnsiEncoding (CP1252) code → Unicode. Codes 0x20-0x7E and 0xA0-0xFF map to
-// the identical Unicode value; only the 0x80-0x9F band needs an explicit table.
-const CP1252_HIGH: Record<number, number> = {
-  128: 0x20ac,
-  130: 0x201a,
-  131: 0x0192,
-  132: 0x201e,
-  133: 0x2026,
-  134: 0x2020,
-  135: 0x2021,
-  136: 0x02c6,
-  137: 0x2030,
-  138: 0x0160,
-  139: 0x2039,
-  140: 0x0152,
-  142: 0x017d,
-  145: 0x2018,
-  146: 0x2019,
-  147: 0x201c,
-  148: 0x201d,
-  149: 0x2022,
-  150: 0x2013,
-  151: 0x2014,
-  152: 0x02dc,
-  153: 0x2122,
-  154: 0x0161,
-  155: 0x203a,
-  156: 0x0153,
-  158: 0x017e,
-  159: 0x0178,
-};
-
-function winAnsiChar(code: number): string {
-  if (code === 0) return "";
-  if (code >= 0x20 && code <= 0x7e) return String.fromCharCode(code);
-  if (code >= 0x80 && code <= 0x9f) {
-    const u = CP1252_HIGH[code];
-    return u ? String.fromCharCode(u) : "";
-  }
-  if (code >= 0xa0 && code <= 0xff) return String.fromCharCode(code);
-  return "";
-}
-
-interface FontDecoder {
-  twoByte: boolean;
-  toUnicode: Map<number, string> | null;
-  /** Single-byte codes the font's /Encoding /Differences re-assigns, already as Unicode. */
-  differences: Map<number, string> | null;
-}
-
-/* Glyph names (Adobe Glyph List subset) for fonts that carry an /Encoding /Differences
- * array but no /ToUnicode CMap: LaTeX's Type 1 fonts are the common case. Ligatures map
- * to their letters, because the point of extraction is searchable text. */
-const GLYPH_PUNCT: Record<string, number | string> = {
-  space: 0x20,
-  exclam: 0x21,
-  quotedbl: 0x22,
-  numbersign: 0x23,
-  dollar: 0x24,
-  percent: 0x25,
-  ampersand: 0x26,
-  quotesingle: 0x27,
-  parenleft: 0x28,
-  parenright: 0x29,
-  asterisk: 0x2a,
-  plus: 0x2b,
-  comma: 0x2c,
-  hyphen: 0x2d,
-  period: 0x2e,
-  slash: 0x2f,
-  colon: 0x3a,
-  semicolon: 0x3b,
-  less: 0x3c,
-  equal: 0x3d,
-  greater: 0x3e,
-  question: 0x3f,
-  at: 0x40,
-  bracketleft: 0x5b,
-  backslash: 0x5c,
-  bracketright: 0x5d,
-  asciicircum: 0x5e,
-  underscore: 0x5f,
-  grave: 0x60,
-  braceleft: 0x7b,
-  bar: 0x7c,
-  braceright: 0x7d,
-  asciitilde: 0x7e,
-  zero: 0x30,
-  one: 0x31,
-  two: 0x32,
-  three: 0x33,
-  four: 0x34,
-  five: 0x35,
-  six: 0x36,
-  seven: 0x37,
-  eight: 0x38,
-  nine: 0x39,
-  exclamdown: 0xa1,
-  cent: 0xa2,
-  sterling: 0xa3,
-  currency: 0xa4,
-  yen: 0xa5,
-  brokenbar: 0xa6,
-  section: 0xa7,
-  dieresis: 0xa8,
-  copyright: 0xa9,
-  ordfeminine: 0xaa,
-  guillemotleft: 0xab,
-  logicalnot: 0xac,
-  registered: 0xae,
-  macron: 0xaf,
-  degree: 0xb0,
-  plusminus: 0xb1,
-  twosuperior: 0xb2,
-  threesuperior: 0xb3,
-  acute: 0xb4,
-  mu: 0xb5,
-  paragraph: 0xb6,
-  periodcentered: 0xb7,
-  cedilla: 0xb8,
-  onesuperior: 0xb9,
-  ordmasculine: 0xba,
-  guillemotright: 0xbb,
-  onequarter: 0xbc,
-  onehalf: 0xbd,
-  threequarters: 0xbe,
-  questiondown: 0xbf,
-  multiply: 0xd7,
-  divide: 0xf7,
-  germandbls: 0xdf,
-  AE: 0xc6,
-  ae: 0xe6,
-  Oslash: 0xd8,
-  oslash: 0xf8,
-  Eth: 0xd0,
-  eth: 0xf0,
-  Thorn: 0xde,
-  thorn: 0xfe,
-  OE: 0x152,
-  oe: 0x153,
-  Lslash: 0x141,
-  lslash: 0x142,
-  dotlessi: 0x131,
-  florin: 0x192,
-  circumflex: 0x2c6,
-  caron: 0x2c7,
-  tilde: 0x2dc,
-  ring: 0x2da,
-  breve: 0x2d8,
-  dotaccent: 0x2d9,
-  hungarumlaut: 0x2dd,
-  ogonek: 0x2db,
-  endash: 0x2013,
-  emdash: 0x2014,
-  quoteleft: 0x2018,
-  quoteright: 0x2019,
-  quotesinglbase: 0x201a,
-  quotedblleft: 0x201c,
-  quotedblright: 0x201d,
-  quotedblbase: 0x201e,
-  dagger: 0x2020,
-  daggerdbl: 0x2021,
-  bullet: 0x2022,
-  ellipsis: 0x2026,
-  perthousand: 0x2030,
-  guilsinglleft: 0x2039,
-  guilsinglright: 0x203a,
-  fraction: 0x2044,
-  Euro: 0x20ac,
-  trademark: 0x2122,
-  minus: 0x2212,
-  afii61352: 0x2116,
-  nbspace: 0x20,
-  nonbreakingspace: 0x20,
-  sfthyphen: "",
-  fi: "fi",
-  fl: "fl",
-  ff: "ff",
-  ffi: "ffi",
-  ffl: "ffl",
-};
-
-/** Accent suffixes of composed Latin glyph names (eacute, Udieresis…) → combining mark. */
-const GLYPH_ACCENTS: Array<[string, number]> = [
-  ["acute", 0x301],
-  ["grave", 0x300],
-  ["circumflex", 0x302],
-  ["tilde", 0x303],
-  ["dieresis", 0x308],
-  ["ring", 0x30a],
-  ["cedilla", 0x327],
-  ["caron", 0x30c],
-  ["breve", 0x306],
-  ["macron", 0x304],
-  ["ogonek", 0x328],
-  ["dotaccent", 0x307],
-  ["hungarumlaut", 0x30b],
-];
-
-/* afii100xx: the Cyrillic names. 10017–10049 and 10065–10097 run А…Я / а…я with Ё / ё
- * in seventh place; the Ukrainian, Belarusian and Serbian letters are listed one by one. */
-const AFII_EXTRA: Record<number, number> = {
-  10050: 0x490,
-  10051: 0x402,
-  10052: 0x403,
-  10053: 0x404,
-  10054: 0x405,
-  10055: 0x406,
-  10056: 0x407,
-  10057: 0x408,
-  10058: 0x409,
-  10059: 0x40a,
-  10060: 0x40b,
-  10061: 0x40c,
-  10062: 0x40e,
-  10145: 0x40f,
-  10098: 0x491,
-  10099: 0x452,
-  10100: 0x453,
-  10101: 0x454,
-  10102: 0x455,
-  10103: 0x456,
-  10104: 0x457,
-  10105: 0x458,
-  10106: 0x459,
-  10107: 0x45a,
-  10108: 0x45b,
-  10109: 0x45c,
-  10110: 0x45e,
-  10193: 0x45f,
-};
-
-function cyrillicAfii(n: number): string | null {
-  const run = (start: number, ioAt: number, base: number): string | null => {
-    const k = n - start;
-    if (k < 0 || k > 32) return null;
-    if (k === 6) return String.fromCharCode(ioAt);
-    return String.fromCharCode(base + (k < 6 ? k : k - 1));
-  };
-  const upper = run(10017, 0x401, 0x410);
-  if (upper !== null) return upper;
-  const lower = run(10065, 0x451, 0x430);
-  if (lower !== null) return lower;
-  const extra = AFII_EXTRA[n];
-  return extra !== undefined ? String.fromCharCode(extra) : null;
-}
-
-/** Unicode for a glyph name, or null when the name is not one we recognise. */
-export function glyphNameToUnicode(rawName: string): string | null {
-  const name = rawName.split(".")[0];
-  if (!name) return null;
-  if (name.includes("_")) {
-    // f_f_i, T_h: a ligature spelled out by its components.
-    const parts = name.split("_").map((p) => glyphNameToUnicode(p));
-    return parts.every((p) => p !== null) ? parts.join("") : null;
-  }
-  if (/^[A-Za-z]$/.test(name)) return name;
-  if (Object.hasOwn(GLYPH_PUNCT, name)) {
-    const known = GLYPH_PUNCT[name];
-    return typeof known === "string" ? known : String.fromCharCode(known);
-  }
-
-  const uni = name.match(/^uni((?:[0-9A-F]{4})+)$/);
-  if (uni) {
-    let out = "";
-    for (let i = 0; i < uni[1].length; i += 4) {
-      out += String.fromCharCode(Number.parseInt(uni[1].slice(i, i + 4), 16));
-    }
-    return out;
-  }
-  const u = name.match(/^u([0-9A-F]{4,6})$/);
-  if (u) {
-    const cp = Number.parseInt(u[1], 16);
-    return cp <= 0x10ffff ? String.fromCodePoint(cp) : null;
-  }
-  const afii = name.match(/^afii(\d{5})$/);
-  if (afii) return cyrillicAfii(Number(afii[1]));
-
-  for (const [suffix, mark] of GLYPH_ACCENTS) {
-    if (name.length === suffix.length + 1 && name.endsWith(suffix) && /^[A-Za-z]/.test(name)) {
-      return `${name[0]}${String.fromCharCode(mark)}`.normalize("NFC");
-    }
-  }
-  return null;
-}
-
-/** The code → text overrides a simple font's /Encoding << /Differences [...] >> defines. */
+/** The glyph names a simple font's /Encoding << /Differences [...] >> puts at its codes. */
 function parseDifferences(encoding: PDict | null): Map<number, string> | null {
   const diffs = encoding?.v.get("Differences");
   if (diffs?.k !== "arr") return null;
@@ -377,78 +112,24 @@ function parseDifferences(encoding: PDict | null): Map<number, string> | null {
   for (const item of diffs.v) {
     if (item.k === "num") code = Math.trunc(item.v);
     else if (item.k === "name" && code >= 0) {
-      if (code <= 255) {
-        const text = glyphNameToUnicode(item.v);
-        if (text !== null) map.set(code, text);
-      }
+      if (code <= 255) map.set(code, item.v);
       code++;
     }
   }
   return map.size > 0 ? map : null;
 }
 
-function parseHexCode(hex: string): number {
-  return Number.parseInt(hex, 16);
+/** The base encoding a simple font falls back to; Type 3 codes have none. */
+function baseEncodingOf(subtype: string | null, encoding: PVal | undefined): BaseEncoding {
+  if (subtype === "Type3") return "none";
+  const name = encoding?.k === "name" ? encoding.v : nameOf(dictOf(encoding), "BaseEncoding");
+  if (name === "MacRomanEncoding") return "mac";
+  if (name === "StandardEncoding") return "standard";
+  return "win";
 }
 
-function utf16beToString(hex: string): string {
-  let s = "";
-  for (let i = 0; i + 3 < hex.length + 1 && i + 4 <= hex.length; i += 4) {
-    s += String.fromCharCode(Number.parseInt(hex.slice(i, i + 4), 16));
-  }
-  if (s === "" && hex.length >= 2)
-    s = String.fromCharCode(Number.parseInt(hex.slice(0, 4).padEnd(4, "0"), 16));
-  return s;
-}
-
-/** Parses a /ToUnicode CMap stream into a code → string map. */
 /** Font subtypes whose codes are one byte, whatever their ToUnicode map looks like. */
 const SIMPLE_FONT = new Set(["TrueType", "Type1", "MMType1", "Type3"]);
-
-function parseToUnicode(text: string): { map: Map<number, string>; twoByte: boolean } {
-  const map = new Map<number, string>();
-  let twoByte = false;
-
-  // Codespace tells us the byte width; <0000><FFFF> ⇒ 2-byte codes.
-  const csr = text.match(/begincodespacerange([\s\S]*?)endcodespacerange/);
-  if (csr) {
-    const m = csr[1].match(/<([0-9A-Fa-f]+)>/);
-    if (m && m[1].length >= 4) twoByte = true;
-  }
-
-  const hex = /<([0-9A-Fa-f]+)>/g;
-  for (const block of text.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
-    const nums = [...block[1].matchAll(hex)].map((x) => x[1]);
-    for (let i = 0; i + 1 < nums.length; i += 2) {
-      if (nums[i].length >= 4) twoByte = true;
-      map.set(parseHexCode(nums[i]), utf16beToString(nums[i + 1]));
-    }
-  }
-  for (const block of text.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
-    // Each entry is <lo> <hi> <dst>  OR  <lo> <hi> [<d0> <d1> ...].
-    const body = block[1];
-    const re = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:<([0-9A-Fa-f]+)>|\[([\s\S]*?)\])/g;
-    let e: RegExpExecArray | null = re.exec(body);
-    while (e !== null) {
-      const lo = parseHexCode(e[1]);
-      const hi = parseHexCode(e[2]);
-      if (e[1].length >= 4) twoByte = true;
-      if (e[3] !== undefined) {
-        const base = e[3];
-        for (let code = lo, k = 0; code <= hi && k < 65536; code++, k++) {
-          const val = (parseHexCode(base) + k).toString(16).padStart(base.length, "0");
-          map.set(code, utf16beToString(val));
-        }
-      } else if (e[4] !== undefined) {
-        const items = [...e[4].matchAll(hex)].map((x) => x[1]);
-        for (let k = 0; k < items.length && lo + k <= hi; k++)
-          map.set(lo + k, utf16beToString(items[k]));
-      }
-      e = re.exec(body);
-    }
-  }
-  return { map, twoByte };
-}
 
 /** One page being read; `lost` counts the parts of it that could not be decoded. */
 interface PageReader {
@@ -464,11 +145,30 @@ function resolveIn(reader: PageReader, v: PVal | undefined): PVal | undefined {
   return found;
 }
 
-async function buildFontDecoders(
+/** A Type 3 font's advance of each code in em: its /Widths brought to em by its matrix. */
+function type3Advances(
+  font: PDict,
+  resolve: (v: PVal | undefined) => PVal | undefined,
+): (code: number) => number | undefined {
+  const num = (v: PVal | undefined) => {
+    const r = resolve(v);
+    return r?.k === "num" ? r.v : undefined;
+  };
+  const matrix = resolve(font.v.get("FontMatrix"));
+  const scale = matrix?.k === "arr" ? Math.abs(num(matrix.v[0]) ?? 0) : 0;
+  const widths = resolve(font.v.get("Widths"));
+  const first = num(font.v.get("FirstChar")) ?? 0;
+  return (code) => {
+    const w = widths?.k === "arr" ? num(widths.v[code - first]) : undefined;
+    return w === undefined || scale === 0 ? undefined : w * scale;
+  };
+}
+
+async function buildFontDecodings(
   resources: PDict | null,
   reader: PageReader,
-): Promise<Map<string, FontDecoder>> {
-  const decoders = new Map<string, FontDecoder>();
+): Promise<Map<string, FontDecoding>> {
+  const decoders = new Map<string, FontDecoding>();
   const resolve = (v: PVal | undefined) => resolveIn(reader, v);
   const fontDict = dictOf(resolve(resources?.v.get("Font")));
   if (!fontDict) return decoders;
@@ -496,8 +196,42 @@ async function buildFontDecoders(
         }
       } else if (twoByte) reader.lost++; // without it the codes of this font say nothing
     }
-    const encoding = twoByte ? null : dictOf(resolve(font.v.get("Encoding")));
-    decoders.set(name, { twoByte, toUnicode, differences: parseDifferences(encoding) });
+    const encoding = twoByte ? undefined : resolve(font.v.get("Encoding"));
+    const differences = parseDifferences(dictOf(encoding));
+    // A map that echoes the codes is read by the glyph names it contradicts.
+    toUnicode = echoReadByNames(toUnicode, differences);
+    const baseFont = (nameOf(font, "BaseFont") ?? "").replace(/^[A-Z]{6}\+/, "");
+    // A CJK font with no ToUnicode map is read by the collection its CIDs are of.
+    const descendants = resolve(font.v.get("DescendantFonts"));
+    const codes =
+      subtype === "Type0" && !toUnicode
+        ? collectionCodes(
+            font,
+            dictOf(resolve(descendants?.k === "arr" ? descendants.v[0] : undefined)),
+            resolve,
+          )
+        : null;
+    const collection = codes ? await loadCollection(codes.collection) : null;
+    // Under a Unicode CMap, of any collection, a code is its character.
+    const unicode = subtype === "Type0" && !toUnicode && unicodeCMap(font, resolve);
+    decoders.set(name, {
+      twoByte,
+      toUnicode,
+      collection: unicode
+        ? UNICODE_TEXT
+        : codes && collection
+          ? collectionText(codes.codes, collection)
+          : null,
+      pua: fontPua(baseFont),
+      family: twoByte ? null : familyTable(baseFont),
+      differences,
+      builtin: null,
+      embedded: null,
+      base: twoByte ? "none" : baseEncodingOf(subtype, encoding),
+      name: baseFont,
+      numbered:
+        subtype === "Type3" && namesAreCodes(differences, toUnicode, type3Advances(font, resolve)),
+    });
   }
   return decoders;
 }
@@ -522,43 +256,31 @@ async function buildForms(
     if (ref?.k === "ref" && chain.includes(ref.n)) continue;
     const xo = resolve(ref);
     if (xo?.k !== "stream" || nameOf(xo.d, "Subtype") !== "Form") continue;
-    const content = await decodeStream(xo, reader.inflate, reader.doc.objects);
-    if (!content) {
-      reader.lost++;
-      continue;
-    }
+    const decoded = await decodeContent(xo, reader.inflate, reader.doc.objects);
+    if (!decoded || decoded.cut) reader.lost++;
+    if (!decoded) continue;
+    const content = decoded.data;
     const own = dictOf(resolve(xo.d.v.get("Resources")));
     const formResources = own ?? resources;
     const nextChain = ref?.k === "ref" ? [...chain, ref.n] : [...chain, -1];
     forms.set(name, {
       content,
-      fonts: await buildFontDecoders(formResources, reader),
+      fonts: await buildFontDecodings(formResources, reader),
       forms: await buildForms(formResources, reader, nextChain),
     });
   }
   return forms;
 }
 
-function decodeString(bytes: Uint8Array, font: FontDecoder | null): string {
-  if (font?.toUnicode) {
-    const width = font.twoByte ? 2 : 1;
-    let out = "";
-    for (let i = 0; i + width - 1 < bytes.length; i += width) {
-      const code = width === 2 ? (bytes[i] << 8) | bytes[i + 1] : bytes[i];
-      const mapped = font.toUnicode.get(code);
-      out += mapped !== undefined ? mapped : "";
-    }
-    return out;
-  }
-  if (font?.twoByte) {
-    // Composite font with no ToUnicode — we cannot recover glyphs reliably.
-    return "";
-  }
-  const differences = font?.differences;
+function decodeString(bytes: Uint8Array, font: FontDecoding | null): string {
+  const decoding = font ?? NO_DECODING;
+  const width = decoding.twoByte ? 2 : 1;
   let out = "";
-  for (let i = 0; i < bytes.length; i++) {
-    const remapped = differences?.get(bytes[i]);
-    out += remapped !== undefined ? remapped : winAnsiChar(bytes[i]);
+  for (let i = 0; i + width - 1 < bytes.length; i += width) {
+    const code = width === 2 ? (bytes[i] << 8) | bytes[i + 1] : bytes[i];
+    const glyph = resolveGlyph(decoding, code);
+    // A symbol font's private-use value means something only in that font: plain text has none.
+    if (glyph.source !== "private") out += glyph.text;
   }
   return out;
 }
@@ -581,7 +303,7 @@ function isContentWs(c: number): boolean {
 /** A Form XObject's content with the fonts and nested forms its resources name. */
 interface FormSource {
   content: Uint8Array;
-  fonts: Map<string, FontDecoder>;
+  fonts: Map<string, FontDecoding>;
   forms: Map<string, FormSource>;
 }
 
@@ -594,12 +316,12 @@ const MAX_FORM_DEPTH = 8;
  */
 function extractPageText(
   pageContent: Uint8Array,
-  pageFonts: Map<string, FontDecoder>,
+  pageFonts: Map<string, FontDecoding>,
   pageForms: Map<string, FormSource> = new Map(),
 ): string {
   let out = "";
 
-  let font: FontDecoder | null = null;
+  let font: FontDecoding | null = null;
   let fontSize = 0;
   let leading = 0;
   let lineY = 0;
@@ -635,7 +357,7 @@ function extractPageText(
 
   const run = (
     content: Uint8Array,
-    fonts: Map<string, FontDecoder>,
+    fonts: Map<string, FontDecoding>,
     forms: Map<string, FormSource>,
     depth: number,
   ): void => {
@@ -1046,7 +768,7 @@ export async function extractPdfText(
     const reader: PageReader = { doc, inflate, lost: 0 };
     const own = resolveIn(reader, entry.dict.v.get("Resources"));
     const resources = dictOf(own ?? resolveIn(reader, entry.inherited.get("Resources")));
-    const fonts = await buildFontDecoders(resources, reader);
+    const fonts = await buildFontDecodings(resources, reader);
     const { bytes: content, lost } = await pageContent(entry, doc.objects, inflate);
     const forms = await buildForms(resources, reader);
     let text = "";

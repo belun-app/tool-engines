@@ -5,14 +5,20 @@
 
 import { crc32 } from "../_zip.js";
 import { type Media, writeDocx } from "./_docx.js";
+import { foldSharedForms, readsAsArabic } from "./_pdf-arabic.js";
 import {
   type Block,
   type DocumentBlocks,
+  type LayoutOptions,
+  type LayoutTrace,
   type Paragraph,
   blankParagraph,
   blockText,
   layoutDocument,
 } from "./_pdf-blocks.js";
+import { glyphInkOf } from "./_pdf-font-ink.js";
+import { isFrontPage } from "./_pdf-front.js";
+import { boxOf } from "./_pdf-geom.js";
 import {
   PASSWORD_REQUIRED,
   type PVal,
@@ -25,17 +31,30 @@ import {
   parsePageRanges,
 } from "./_pdf-lib.js";
 import { type OcrPage, ocrContent, ocrSizes } from "./_pdf-ocr.js";
-import { type LinkArea, type PageContent, type Picture, analyzePage } from "./_pdf-page.js";
-import { readOutline, readTags } from "./_pdf-tags.js";
-import { texEncoding } from "./_tex-encodings.js";
 import {
+  type LinkArea,
+  type PageContent,
+  type Picture,
+  analyzePage,
+  scansUnderOcr,
+  textFrame,
+} from "./_pdf-page.js";
+import { destinationPages, readOutline, readTags } from "./_pdf-tags.js";
+import { texEncoding, texNames } from "./_tex-encodings.js";
+import {
+  ImageMemo,
   type ImageSource,
+  type LostGlyphs,
+  type OneBitRows,
+  type PathCmd,
+  type RenderOp,
+  type RenderOptions,
   type RenderedPage,
   openPdf,
   pageViewport,
   renderPage,
+  resolveImages,
 } from "./pdf-to-jpg.js";
-import { glyphNameToUnicode } from "./pdf-to-word.js";
 
 /**
  * `password`: the PDF needs a password and none was given; `wrong-password`: the one given does
@@ -77,10 +96,31 @@ export interface ConvertOptions {
   images?: boolean;
   /** Repeating headers, footers and page numbers: real Word ones, body text, or dropped. */
   running?: "word" | "text" | "remove";
+  /**
+   * Numbers printed beside the lines (bills, court papers): left out, the text flowing as
+   * paragraphs (`drop`, the default), or the lines kept as printed and numbered by Word (`keep`).
+   * `keep` holds only where Word's count is the PDF's: every page numbered from its first value
+   * or on from the page before, every line counted; elsewhere the numbers are dropped and
+   * `stats.lineNumbers.kept` is false. `text` looks for none: every number stays in the text where
+   * it is printed, and `stats.lineNumbers` is null.
+   */
+  lines?: "drop" | "keep" | "text";
   /** New Word page after every PDF page, only where the text stops short, or nowhere. */
   pageBreaks?: "auto" | "all" | "none";
   /** Join words split by a hyphen at the end of a line. */
   dehyphenate?: boolean;
+  /**
+   * Internal, for tests and the benchmark scripts (not offered by the npm package): formulas the
+   * reader parsed as Word equations (`word`, the default; formulas are always written so), or as
+   * their linear text (`text`: `(a)/(b)`, `x^2`, `√(a)`). Plain mode writes text.
+   */
+  equations?: "word" | "text";
+  /**
+   * Internal, for tests and the benchmark scripts (not offered by the npm package): an
+   * equation's number as Word's own (`hash`: an equation array with `#`, the default) or after a
+   * right tab, the formula inline (`tabs`).
+   */
+  equationNumbers?: "hash" | "tabs";
   /** Recognised scanned pages by 1-based number: the lines with their places, or only text. */
   ocr?: Map<number, OcrPage | string>;
   creator?: string;
@@ -97,6 +137,31 @@ export interface ConvertOptions {
     boxes: PageBoxArea[],
   ) => Promise<Array<{ bytes: Uint8Array; ext: "png" | "jpeg" } | null>>;
   onPage?: (done: number, total: number) => void | Promise<void>;
+  /**
+   * Internal, for tests and the layout dump script (not offered by the npm
+   * package): called once the layout is done with what each stage found (see _pdf-debug.ts).
+   */
+  debug?: (internals: ConvertInternals) => void;
+  /**
+   * Internal, for the table census of the dev-corpus script (not offered by
+   * the npm package): debug fields of the layout (`LayoutOptions.tableTags`, `artifacts`).
+   */
+  debugLayout?: Pick<LayoutOptions, "tableTags" | "artifacts">;
+  /**
+   * Internal, for tests (not offered by the npm package): the bytes of drawing data kept from the
+   * first rendering for the figures (KEEP_OPS_BYTES by default).
+   */
+  keepBytes?: number;
+}
+
+/** What the reader found, before the .docx is written. */
+export interface ConvertInternals {
+  /** The pages as read, OCR applied. */
+  pages: PageContent[];
+  doc: DocumentBlocks;
+  trace: LayoutTrace;
+  /** The glyphs with no character, by font and reason (`ConvertStats.lostBy`). */
+  lostBy?: LostGlyphs[];
 }
 
 /** What was found, for the report next to the download button. */
@@ -123,8 +188,44 @@ export interface ConvertStats {
   recognized: number[];
   /** Glyphs with no character code behind them: those letters are missing. */
   lostGlyphs: number;
-  /** Pictures in a compression this reader cannot decode. */
+  /**
+   * Those glyphs by font and reason (`LostReason`, _pdf-font-decode.ts), largest count first;
+   * the counts add up to `lostGlyphs`.
+   */
+  lostBy: LostGlyphs[];
+  /**
+   * Characters left out because they lie wholly outside the clip path, as a viewer hides them
+   * (a page drawn again under a band of it, labels past a chart's plot). `missingPercent` does
+   * not count them: they are not part of the text read.
+   */
+  clippedGlyphs: number;
+  /**
+   * 1-based numbers of pages where the clip path would have left out every character: their
+   * text is written whole, though a viewer may show none or part of it.
+   */
+  unclippedPages: number[];
+  /**
+   * Glyphs of symbol and icon fonts (Wingdings, FontAwesome) that no character names, written at
+   * the private-use value their font draws them at, in that font by name: shown where Word has
+   * the font, else as empty boxes. Not in `lostGlyphs`; a symbol font Word cannot be given by name
+   * loses its glyphs there instead.
+   */
+  symbolGlyphs: number;
+  /**
+   * Pictures in a compression this reader cannot decode, or whose data is broken or holds under
+   * half their rows (`PARTIAL_MIN_ROWS`).
+   */
   skippedImages: number;
+  /**
+   * Pictures written from damaged data, part of them missing: rows past the end of a stream cut
+   * short, or a JPEG 2000 picture whose decoding stopped.
+   */
+  partialImages: number;
+  /**
+   * Pictures left out because they only paint again text that is written as text: the masks a
+   * word processor draws over the entries of a contents list.
+   */
+  omittedImages: number;
   /** Words inside charts and drawings: they are part of the pictures, not text. */
   drawnWords: number;
   /** Percent of the text that went into the Word header and footer. */
@@ -137,6 +238,24 @@ export interface ConvertStats {
   missingPercent: number;
   /** 1-based numbers of pages with content in a damaged stream: part of them is missing. */
   unreadable: number[];
+  /**
+   * Numbers printed beside the lines (bills, court papers), left out of the text: the 1-based
+   * pages that had them, how they count (Word's `restart` and `countBy`, null when neither every
+   * page starts afresh nor each goes on from the one before), and whether they are pleading
+   * paper's, printed whatever the text (`furniture`). Null for none.
+   */
+  lineNumbers: {
+    pages: number[];
+    restart: "newPage" | "continuous" | null;
+    countBy: number;
+    furniture: boolean;
+    /** The lines were kept and Word numbers them (`lines: "keep"`). */
+    kept: boolean;
+    /** The numbers that left the text, on all the pages. */
+    labels: number;
+    /** 1-based pages whose numbers stay in the text: their column failed the document's tests. */
+    failed: number[];
+  } | null;
 }
 
 export interface ConvertResult {
@@ -161,6 +280,14 @@ function errorCode(message: string | undefined): ConvertError {
   return "unreadable";
 }
 
+/** Adds a page's lost glyphs of one font and reason to the document's, largest count first. */
+function addLost(all: LostGlyphs[], lost: LostGlyphs): void {
+  const same = all.find((x) => x.font === lost.font && x.reason === lost.reason);
+  if (same) same.glyphs += lost.glyphs;
+  else all.push({ ...lost });
+  all.sort((a, b) => b.glyphs - a.glyphs);
+}
+
 function countWords(text: string): number {
   return text.match(/\S+/g)?.length ?? 0;
 }
@@ -176,8 +303,17 @@ function safeUrl(url: string): string {
   }
 }
 
-/** Web and mail links of a page, as rectangles on the upright page. */
-function pageLinks(doc: PdfDocument, index: number, page: RenderedPage): LinkArea[] {
+/**
+ * Links of a page, as rectangles on the upright page: web and mail links with their address, and
+ * links inside the document (`GoTo`, `/Dest`, named destinations) with the page they lead to
+ * (`destination`, read once a document; `destinationPages`).
+ */
+export function pageLinks(
+  doc: PdfDocument,
+  index: number,
+  page: RenderedPage,
+  destination: () => (dest: PVal | undefined) => number = () => () => -1,
+): LinkArea[] {
   const resolve = (v: PVal | undefined): PVal | undefined =>
     v?.k === "ref" ? doc.objects.get(v.n) : v;
   const annots = resolve(doc.pages[index].dict.v.get("Annots"));
@@ -190,12 +326,24 @@ function pageLinks(doc: PdfDocument, index: number, page: RenderedPage): LinkAre
     const action = dictOf(resolve(a?.v.get("A")));
     const uri = resolve(action?.v.get("URI"));
     const rect = resolve(a?.v.get("Rect"));
-    if (uri?.k !== "str" || rect?.k !== "arr" || rect.v.length !== 4) continue;
+    if (rect?.k !== "arr" || rect.v.length !== 4) continue;
     let url = "";
-    for (const byte of uri.v) url += String.fromCharCode(byte);
-    url = url.trim();
-    // Word refuses a file with a mail link that has no address ("mailto:no email").
-    if (!/^(https?:|mailto:[^\s@]+@[^\s@]|ftp:|tel:)/i.test(url)) continue;
+    let to: { page: number } | undefined;
+    if (uri?.k === "str") {
+      for (const byte of uri.v) url += String.fromCharCode(byte);
+      url = url.trim();
+      // Word refuses a file with a mail link that has no address ("mailto:no email").
+      if (!/^(https?:|mailto:[^\s@]+@[^\s@]|ftp:|tel:)/i.test(url)) continue;
+    } else {
+      const dest = action
+        ? nameOf(action, "S") === "GoTo"
+          ? action.v.get("D")
+          : undefined
+        : a?.v.get("Dest");
+      const target = dest ? destination()(dest) : -1;
+      if (target < 0) continue;
+      to = { page: target };
+    }
     const n = rect.v.map((x) => {
       const r = resolve(x);
       return r?.k === "num" ? r.v : 0;
@@ -205,7 +353,8 @@ function pageLinks(doc: PdfDocument, index: number, page: RenderedPage): LinkAre
     const bx = m[0] * n[2] + m[2] * n[3] + m[4];
     const by = m[1] * n[2] + m[3] * n[3] + m[5];
     out.push({
-      url: safeUrl(url),
+      url: to ? "" : safeUrl(url),
+      ...(to ? { to } : {}),
       x0: Math.min(ax, bx),
       x1: Math.max(ax, bx),
       y0: Math.min(ay, by),
@@ -254,33 +403,54 @@ function storedZlib(data: Uint8Array): Uint8Array {
   return out;
 }
 
-/** Encodes RGBA pixels as PNG: grey, RGB or RGBA, whichever the pixels need. */
-export async function encodePng(
-  image: RgbaImage,
-  deflate?: (data: Uint8Array) => Promise<Uint8Array>,
-): Promise<Uint8Array> {
-  const { width, height, data } = image;
-  let opaque = true;
-  let grey = true;
-  for (let i = 0; i < width * height * 4; i += 4) {
-    if (data[i + 3] !== 255) opaque = false;
-    if (data[i] !== data[i + 1] || data[i] !== data[i + 2]) grey = false;
-    if (!opaque && !grey) break;
+/** Filters rows of one bit a pixel (a filter byte, then the row) with "Up", in place. */
+function upFilterOneBit(raw: Uint8Array, row: number, height: number): Uint8Array {
+  // From the last row back, while the row above is still unfiltered.
+  for (let y = height - 1; y > 0; y--) {
+    const start = y * (row + 1);
+    raw[start] = 2;
+    for (let i = 1; i <= row; i++)
+      raw[start + i] = (raw[start + i] - raw[start - row - 1 + i]) & 0xff;
   }
-  const channels = opaque ? (grey ? 1 : 3) : 4;
-  const row = width * channels;
+  return raw;
+}
+
+/** Rows of one bit a pixel (1 white), "Up" filtered, from black-and-white RGBA pixels. */
+function bilevelRows(width: number, height: number, data: RgbaImage["data"]): Uint8Array {
+  const row = (width + 7) >> 3;
   const raw = new Uint8Array((row + 1) * height);
   for (let y = 0; y < height; y++) {
     const start = y * (row + 1);
-    raw[start] = y === 0 ? 0 : 2; // "Up" predicts well on scans, screenshots and charts
-    for (let x = 0; x < width; x++) {
-      for (let c = 0; c < channels; c++) {
-        const v = data[(y * width + x) * 4 + c];
-        const up = y === 0 ? 0 : data[((y - 1) * width + x) * 4 + c];
-        raw[start + 1 + x * channels + c] = (v - up) & 0xff;
-      }
-    }
+    for (let x = 0; x < width; x++)
+      if (data[(y * width + x) * 4] === 255) raw[start + 1 + (x >> 3)] |= 0x80 >> (x & 7);
   }
+  return upFilterOneBit(raw, row, height);
+}
+
+/** The same rows as `bilevelRows` gives for the pixels of `bits`, from the packed samples. */
+function oneBitRows(width: number, height: number, bits: OneBitRows): Uint8Array {
+  const row = (width + 7) >> 3;
+  const raw = new Uint8Array((row + 1) * height);
+  const flip = bits.white === 1 ? 0 : 0xff;
+  const tail = width & 7 ? 0xff00 >> (width & 7) : 0xff;
+  for (let y = 0; y < height; y++) {
+    const start = y * (row + 1) + 1;
+    const from = y * bits.rowBytes;
+    for (let i = 0; i < row; i++) raw[start + i] = (bits.rows[from + i] ?? 0) ^ flip;
+    raw[start + row - 1] &= tail;
+  }
+  return upFilterOneBit(raw, row, height);
+}
+
+/** A PNG file of filtered rows: bit depth and colour type as IHDR has them. */
+async function pngFile(
+  width: number,
+  height: number,
+  depth: number,
+  colourType: number,
+  raw: Uint8Array,
+  deflate?: (data: Uint8Array) => Promise<Uint8Array>,
+): Promise<Uint8Array> {
   const idat = deflate ? await deflate(raw) : storedZlib(raw);
   const chunk = (type: string, body: Uint8Array): Uint8Array => {
     const out = new Uint8Array(12 + body.length);
@@ -295,8 +465,8 @@ export async function encodePng(
   const view = new DataView(ihdr.buffer);
   view.setUint32(0, width);
   view.setUint32(4, height);
-  ihdr[8] = 8;
-  ihdr[9] = opaque ? (grey ? 0 : 2) : 6;
+  ihdr[8] = depth;
+  ihdr[9] = colourType;
   const parts = [
     Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     chunk("IHDR", ihdr),
@@ -312,9 +482,96 @@ export async function encodePng(
   return out;
 }
 
+/**
+ * Encodes RGBA pixels as PNG: one bit a pixel, grey, RGB or RGBA, whichever the pixels need. One
+ * bit when every pixel is opaque black or white, as a fax or a one-bit scan: a sixteenth of the
+ * raw size of grey.
+ */
+export async function encodePng(
+  image: RgbaImage,
+  deflate?: (data: Uint8Array) => Promise<Uint8Array>,
+): Promise<Uint8Array> {
+  const { width, height, data } = image;
+  let opaque = true;
+  let grey = true;
+  let bilevel = true;
+  for (let i = 0; i < width * height * 4; i += 4) {
+    if (data[i + 3] !== 255) opaque = false;
+    if (data[i] !== data[i + 1] || data[i] !== data[i + 2]) grey = false;
+    if (data[i] !== 0 && data[i] !== 255) bilevel = false;
+    if (!opaque && !grey) break;
+  }
+  if (bilevel && opaque && grey)
+    return pngFile(width, height, 1, 0, bilevelRows(width, height, data), deflate);
+  const channels = opaque ? (grey ? 1 : 3) : 4;
+  const row = width * channels;
+  const raw = new Uint8Array((row + 1) * height);
+  for (let y = 0; y < height; y++) {
+    const start = y * (row + 1);
+    raw[start] = y === 0 ? 0 : 2; // "Up" predicts well on scans, screenshots and charts
+    for (let x = 0; x < width; x++) {
+      for (let c = 0; c < channels; c++) {
+        const v = data[(y * width + x) * 4 + c];
+        const up = y === 0 ? 0 : data[((y - 1) * width + x) * 4 + c];
+        raw[start + 1 + x * channels + c] = (v - up) & 0xff;
+      }
+    }
+  }
+  return pngFile(width, height, 8, opaque ? (grey ? 0 : 2) : 6, raw, deflate);
+}
+
+/** The JPEG quality (IJG scale) photographs decoded to pixels are written in (`isPhoto`). */
+export const JPEG_QUALITY = 90;
+
+/**
+ * What makes decoded pixels a photograph, written as JPEG rather than PNG: at least `minPixels`
+ * pixels and at most `maxSide` a side (the most a JPEG holds), every one opaque, more colours than `maxColours` (more than a palette holds) or, when
+ * every pixel is grey, more levels than `maxGreys`, and fewer than `maxFlat` of the pixels equal
+ * to the pixel on their left or the one above them. On the pictures of our test set and of the 16
+ * wild documents with JPEG 2000 pictures, photographs and scanned photographs have at most 0.58
+ * of such pixels; drawings, charts, logos, maps on a white ground and colour scales at least 0.73.
+ */
+export const PHOTO_RULE = {
+  minPixels: 4096,
+  maxSide: 65535,
+  maxColours: 256,
+  maxGreys: 128,
+  maxFlat: 0.65,
+};
+
+/** Whether RGBA pixels look like a photograph (`PHOTO_RULE`). */
+export function isPhoto(image: RgbaImage): boolean {
+  const { width, height, data } = image;
+  if (width * height < PHOTO_RULE.minPixels || width < 2 || height < 2) return false;
+  if (width > PHOTO_RULE.maxSide || height > PHOTO_RULE.maxSide) return false;
+  const pixels = data.byteOffset % 4 === 0 ? data : data.slice(0, width * height * 4);
+  const words = new Uint32Array(pixels.buffer, pixels.byteOffset, width * height);
+  const colours = new Set<number>();
+  let grey = true;
+  let flat = 0;
+  for (let y = 0, i = 0; y < height; y++) {
+    for (let x = 0; x < width; x++, i++) {
+      const v = words[i];
+      // A pixel equal to one already read needs no other test.
+      if ((x > 0 && v === words[i - 1]) || (y > 0 && v === words[i - width])) {
+        if (x > 0 && y > 0) flat++;
+        continue;
+      }
+      const at = i * 4;
+      if (data[at + 3] !== 255) return false;
+      if (data[at] !== data[at + 1] || data[at] !== data[at + 2]) grey = false;
+      if (colours.size <= PHOTO_RULE.maxColours) colours.add(v);
+    }
+  }
+  const many = colours.size > (grey ? PHOTO_RULE.maxGreys : PHOTO_RULE.maxColours);
+  return many && flat < PHOTO_RULE.maxFlat * (width - 1) * (height - 1);
+}
+
 async function encodePicture(source: ImageSource, options: ConvertOptions): Promise<Media | null> {
   if (source.kind === "jpeg") {
-    const rgba = source.alpha && options.decodeJpeg ? await options.decodeJpeg(source.bytes) : null;
+    // A mask that hides nothing leaves the JPEG as it is.
+    const hides = source.alpha?.data.some((v) => v !== 255) ?? false;
+    const rgba = hides && options.decodeJpeg ? await options.decodeJpeg(source.bytes) : null;
     if (!rgba || !source.alpha) return { bytes: source.bytes, ext: "jpeg" };
     const a = source.alpha;
     const data = new Uint8Array(rgba.data);
@@ -327,8 +584,21 @@ async function encodePicture(source: ImageSource, options: ConvertOptions): Prom
     }
     return { bytes: await encodePng({ ...rgba, data }, options.deflate), ext: "png" };
   }
-  if (source.kind === "rgba")
+  // A one-bit image goes from its packed rows to a one-bit PNG, its RGBA pixels never made.
+  if (source.kind === "rgba" && source.oneBit) {
+    const rows = oneBitRows(source.width, source.height, source.oneBit);
+    return {
+      bytes: await pngFile(source.width, source.height, 1, 0, rows, options.deflate),
+      ext: "png",
+    };
+  }
+  if (source.kind === "rgba") {
+    if (isPhoto(source)) {
+      const { encodeJpeg } = await import("./_jpeg-encoder.js");
+      return { bytes: encodeJpeg(source, JPEG_QUALITY), ext: "jpeg" };
+    }
     return { bytes: await encodePng(source, options.deflate), ext: "png" };
+  }
   const m = source.color.match(/(\d+)\D+(\d+)\D+(\d+)/);
   const rgb = m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
   const data = new Uint8Array(source.width * source.height * 4);
@@ -339,8 +609,6 @@ async function encodePicture(source: ImageSource, options: ConvertOptions): Prom
   const image = { width: source.width, height: source.height, data };
   return { bytes: await encodePng(image, options.deflate), ext: "png" };
 }
-
-const boxOf = (b: PageBoxArea): PageBoxArea => ({ x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 });
 
 /** The font most of the text is set in. */
 function commonFont(pages: PageContent[]): string | null {
@@ -369,6 +637,235 @@ function pagePicture(page: PageContent): Picture {
     behind: false,
     vector: true,
   };
+}
+
+/* ---------------- figures ---------------- */
+
+/**
+ * The pictures of `blocks` at any depth (columns, table cells, the lines of a paragraph), with no
+ * file yet, by page.
+ */
+function undrawn(blocks: Block[], media: Map<Picture, Media>, out: Map<number, Picture[]>): void {
+  for (const b of blocks) {
+    const images =
+      b.t === "image"
+        ? [b]
+        : b.t === "p"
+          ? b.runs.flatMap((r) => (r.t === "picture" ? [r.image] : []))
+          : [];
+    for (const image of images)
+      if (image.picture.vector && !media.has(image.picture)) {
+        const list = out.get(image.page) ?? [];
+        if (!list.includes(image.picture)) list.push(image.picture);
+        out.set(image.page, list);
+      }
+    if (b.t === "columns") for (const c of b.cols) undrawn(c, media, out);
+    else if (b.t === "table")
+      for (const row of b.rows) for (const c of row.cells) undrawn(c.blocks, media, out);
+  }
+}
+
+/**
+ * The drawing data of a page with a drawing among its figure seeds is kept from its first
+ * rendering for the figures drawn after the layout while the data kept stays under this many
+ * bytes (`KeptPages`); a page beyond it, and every page after the first that does not fit, is
+ * rendered again. The output is the same either way: the budget only trades memory for time.
+ */
+export const KEEP_OPS_BYTES = 64 * 2 ** 20;
+
+/**
+ * Heap bytes of a kept page per op and per glyph, its typed arrays (packed paths, images) apart
+ * (measured on the pages the dev corpus draws figures on).
+ */
+export const OP_BYTES = { op: 500, glyph: 140 };
+
+/** The commands of a path as typed arrays: a code a command, its points in a row. */
+interface PackedPath {
+  codes: Uint8Array;
+  points: Float64Array;
+}
+
+const PATH_CODES = ["m", "l", "b", "h"] as const;
+const PATH_POINTS = { m: 2, l: 2, b: 6, h: 0 } as const;
+
+function packPath(path: readonly PathCmd[]): PackedPath {
+  let n = 0;
+  for (const cmd of path) n += PATH_POINTS[cmd.c];
+  const codes = new Uint8Array(path.length);
+  const points = new Float64Array(n);
+  let k = 0;
+  for (const [i, cmd] of path.entries()) {
+    codes[i] = PATH_CODES.indexOf(cmd.c);
+    if (cmd.c !== "h") for (const v of cmd.p) points[k++] = v;
+  }
+  return { codes, points };
+}
+
+function unpackPath({ codes, points }: PackedPath): PathCmd[] {
+  const out: PathCmd[] = [];
+  let k = 0;
+  for (const code of codes) {
+    const c = PATH_CODES[code];
+    if (c === "h") out.push({ c });
+    else if (c === "b") {
+      out.push({
+        c,
+        p: [...points.subarray(k, k + 6)] as [number, number, number, number, number, number],
+      });
+      k += 6;
+    } else {
+      out.push({ c, p: [points[k], points[k + 1]] });
+      k += 2;
+    }
+  }
+  return out;
+}
+
+/**
+ * The first rendering of a page kept for its figures: its ops as drawn (invisible text left out),
+ * the commands of each path packed into typed arrays (a third of the memory of the objects on
+ * arxiv-2611.16444), and its estimated size.
+ */
+interface KeptPage {
+  page: RenderedPage;
+  paths: Map<number, PackedPath>;
+  bytes: number;
+}
+
+/** The bytes of an image's typed arrays. */
+const imageBytes = (s: ImageSource) =>
+  s.kind === "jpeg"
+    ? s.bytes.byteLength + (s.alpha?.data.byteLength ?? 0)
+    : s.kind === "rgba"
+      ? (s.oneBit?.rows.byteLength ?? s.data.byteLength)
+      : s.bits.byteLength;
+
+const NO_PATH: PathCmd[] = [];
+
+/** A rendered page kept for its figures, with the memory it is estimated to hold (`OP_BYTES`). */
+export function keepPage(rendered: RenderedPage): KeptPage {
+  const paths = new Map<number, PackedPath>();
+  let bytes = 0;
+  const ops = shownPage(rendered).ops.map((op, i): RenderOp => {
+    bytes += OP_BYTES.op;
+    if (op.t === "text") bytes += OP_BYTES.glyph * op.glyphs.length;
+    else if (op.t === "image") bytes += imageBytes(op.image);
+    if (op.t !== "fill" && op.t !== "stroke" && op.t !== "clip") return op;
+    const packed = packPath(op.path);
+    bytes += packed.codes.byteLength + packed.points.byteLength;
+    paths.set(i, packed);
+    return { ...op, path: NO_PATH };
+  });
+  return { page: { ...rendered, ops }, paths, bytes };
+}
+
+/** The page of `kept` as the rasteriser takes it: its paths unpacked. */
+export const keptOps = (kept: KeptPage): RenderedPage => ({
+  ...kept.page,
+  ops: kept.page.ops.map((op, i) => {
+    const packed = kept.paths.get(i);
+    return packed && (op.t === "fill" || op.t === "stroke" || op.t === "clip")
+      ? { ...op, path: unpackPath(packed) }
+      : op;
+  }),
+});
+
+/** The ops of a rendered page as they are drawn: invisible text left out. */
+export const shownPage = (rendered: RenderedPage): RenderedPage => ({
+  ...rendered,
+  ops: rendered.ops.filter((op) => !(op.t === "text" && op.hidden)),
+});
+
+/**
+ * The first renderings kept for the figures drawn after the layout, under a budget of bytes
+ * (KEEP_OPS_BYTES; one that is not a number of bytes, NaN or negative, keeps none). Only a page
+ * with a drawing among its pictures is kept: a page of raster pictures alone (a logo, a slide's
+ * background on every page) would spend the budget on pages with no figure to draw. A figure of
+ * raster pictures is drawn after the layout too (several panels, or one with its labels), and its
+ * page is rendered again: 8 pages of 6 documents of the benchmark's sets, the most time on
+ * nist-cswp29 (p1 and p4, 3 and 4 pictures: about 0.2 s of 1.7 s). Once a page does not fit, no
+ * page after it is packed.
+ */
+export class KeptPages {
+  private readonly pages = new Map<number, KeptPage>();
+  private bytes = 0;
+  private readonly budget: number;
+  /** A page did not fit: the pages after it are not packed. */
+  full = false;
+  constructor(budget: number = KEEP_OPS_BYTES) {
+    this.budget = budget >= 0 ? budget : 0;
+  }
+
+  /** Keeps a page whose pictures hold a drawing while it fits; whether it was kept. */
+  offer(rendered: RenderedPage, pictures: readonly { vector: boolean }[]): boolean {
+    if (this.full || !pictures.some((p) => p.vector)) return false;
+    const page = keepPage(rendered);
+    if (this.bytes + page.bytes > this.budget) {
+      this.full = true;
+      return false;
+    }
+    this.pages.set(rendered.index, page);
+    this.bytes += page.bytes;
+    return true;
+  }
+
+  /** The page kept at `index` as it is drawn, its data let go; undefined when it was not kept. */
+  take(index: number): RenderedPage | undefined {
+    const own = this.pages.get(index);
+    if (!own) return undefined;
+    this.pages.delete(index);
+    this.bytes -= own.bytes;
+    return keptOps(own);
+  }
+
+  /** Lets go of every page but those of `indices`. */
+  keepOnly(indices: ReadonlySet<number>): void {
+    for (const [index, own] of [...this.pages])
+      if (!indices.has(index)) {
+        this.pages.delete(index);
+        this.bytes -= own.bytes;
+      }
+  }
+
+  clear(): void {
+    this.pages.clear();
+    this.bytes = 0;
+  }
+}
+
+/**
+ * Draws the figures of the layout: a figure zone is drawn as one picture of its box,
+ * known only once the layout has found the figure. A page is drawn from its first rendering when
+ * that was kept (`kept`, dropped page by page as it is drawn), else rendered again. `tick` is
+ * called after each page drawn.
+ */
+async function drawFigures(
+  pdf: PdfDocument,
+  inflate: PdfInflate,
+  doc: DocumentBlocks,
+  media: Map<Picture, Media>,
+  rasterize: NonNullable<ConvertOptions["rasterize"]>,
+  reading: RenderOptions,
+  kept: KeptPages,
+  tick: () => void | Promise<void>,
+): Promise<void> {
+  const byPage = new Map<number, Picture[]>();
+  for (const page of doc.pages) undrawn(page.blocks, media, byPage);
+  kept.keepOnly(new Set(byPage.keys()));
+  for (const [index, pictures] of byPage) {
+    let shown = kept.take(index);
+    if (!shown) {
+      const rendered = await renderPage(pdf, index, inflate, reading);
+      if (!rendered) continue;
+      shown = shownPage(textFrame(rendered));
+    }
+    const packed = await rasterize(shown, pictures);
+    for (const [k, p] of pictures.entries()) {
+      const file = packed[k];
+      if (file) media.set(p, file);
+    }
+    await tick();
+  }
 }
 
 /* ---------------- plain mode and statistics ---------------- */
@@ -415,7 +912,11 @@ function collectStats(doc: DocumentBlocks, stats: ConvertStats): void {
         if (b.heading || b.title) stats.headings++;
         if (b.list && !inList) stats.lists++;
         inList = b.list !== null;
-        for (const r of b.runs) if (r.t === "text" && r.style.link) links.add(r.style.link);
+        for (const r of b.runs) {
+          if (r.t === "text" && r.style.link) links.add(r.style.link);
+          if (r.t === "picture" && r.image.picture.vector) stats.drawings++;
+          else if (r.t === "picture") stats.images++;
+        }
         continue;
       }
       inList = false;
@@ -440,9 +941,38 @@ function collectStats(doc: DocumentBlocks, stats: ConvertStats): void {
   stats.looseNotes = doc.looseNotes.map((i) => i + 1);
   stats.header = doc.header !== null || doc.evenHeader !== null;
   stats.footer = doc.footer !== null || doc.evenFooter !== null;
+  stats.omittedImages = doc.omitted.length;
+  const ln = doc.lineNumbers;
+  stats.lineNumbers = ln && {
+    pages: ln.pages.map((i) => i + 1),
+    restart: ln.restart,
+    countBy: ln.countBy,
+    furniture: ln.furniture,
+    kept: ln.kept,
+    labels: ln.count,
+    failed: ln.failed.map((i) => i + 1),
+  };
 }
 
 /* ---------------- conversion ---------------- */
+
+/**
+ * Pages read on each side of every run of a page range, as evidence only: the running lines and
+ * rules, the line numbers and the slugs of the pages converted are found over them too, so that a page converted alone loses its
+ * header as the whole document does. Odd and even heads meet their like within two pages. 0
+ * reads the range alone.
+ */
+export const RUN_NEIGHBOURS = 2;
+
+/** The pages within RUN_NEIGHBOURS of `numbers` (1-based) that are not among them. */
+export function neighbourPages(numbers: readonly number[], total: number): number[] {
+  const own = new Set(numbers);
+  const out = new Set<number>();
+  for (const n of numbers)
+    for (let d = 1; d <= RUN_NEIGHBOURS; d++)
+      for (const m of [n - d, n + d]) if (m >= 1 && m <= total && !own.has(m)) out.add(m);
+  return [...out].sort((a, b) => a - b);
+}
 
 /**
  * Converts a PDF to a .docx with its structure: paragraphs that reflow, headings, lists, tables,
@@ -472,13 +1002,20 @@ export async function convertPdf(
     scanned: [],
     recognized: [],
     lostGlyphs: 0,
+    lostBy: [],
+    clippedGlyphs: 0,
+    unclippedPages: [],
+    symbolGlyphs: 0,
     skippedImages: 0,
+    partialImages: 0,
+    omittedImages: 0,
     drawnWords: 0,
     movedPercent: 0,
     dropped: [],
     edgePages: [],
     missingPercent: 0,
     unreadable: [],
+    lineNumbers: null,
   };
   const fail = (error: ConvertError): ConvertResult => ({
     ok: false,
@@ -502,10 +1039,21 @@ export async function convertPdf(
 
     const layout = options.mode !== "plain";
     const wantImages = layout && options.images !== false;
+    // Drawings are the seeds of figure zones, drawn once the layout knows each figure's box
+    // (`drawFigures`).
     const media = new Map<Picture, Media>();
     const byRef = new Map<number, Media>();
     const pages: PageContent[] = [];
-    const fontCache = new Map<object, unknown>();
+    // How every page is read, the first time and when its figures are drawn: fonts are read
+    // and pictures decoded once a document.
+    const reading: RenderOptions = {
+      text: true,
+      builtinEncoding: texEncoding,
+      builtinNames: texNames,
+      glyphInk: glyphInkOf,
+      fontCache: new Map(),
+      imageMemo: new ImageMemo(),
+    };
     // Damaged tags or bookmarks are no reason to refuse the file.
     const attempt = <T>(read: () => T, none: T): T => {
       try {
@@ -515,24 +1063,45 @@ export async function convertPdf(
       }
     };
     const tags = attempt(() => readTags(pdf), null);
+    // Where internal links lead, read on the first page that has one.
+    let destinations: ((dest: PVal | undefined) => number) | null = null;
+    const destination = () => {
+      destinations ??= attempt(
+        () => destinationPages(pdf),
+        () => -1,
+      );
+      return destinations;
+    };
+    // The first rendering of the pages whose figures are drawn after the layout, under the budget.
+    const kept = new KeptPages(options.keepBytes);
 
     for (const [i, n] of numbers.entries()) {
-      // Images are decoded in plain mode too: they tell a scan from a blank page.
-      const rendered = await renderPage(pdf, n - 1, inflate, {
-        text: true,
-        glyphName: glyphNameToUnicode,
-        builtinEncoding: texEncoding,
-        fontCache,
-      });
+      // Images are decoded in plain mode too: they tell a scan from a blank page. A scan whose
+      // text layer is turned is read, and its figures drawn, in the frame of that text. The scan
+      // under an OCR layer is left out of the page and is not decoded.
+      const found = await renderPage(pdf, n - 1, inflate, { ...reading, deferScans: true });
+      if (found?.ops.some((op) => op.t === "image" && op.decode)) {
+        const hidden = found.ops.some((op) => op.t === "text" && op.hidden);
+        const unused = hidden ? scansUnderOcr(textFrame(found), tags?.get(n - 1)) : new Set();
+        await resolveImages(found, (image) => !unused.has(image));
+      }
+      const rendered = found && textFrame(found);
       if (rendered) {
         if (rendered.lostParts > 0) stats.unreadable.push(n);
         const page = analyzePage(rendered, {
-          links: pageLinks(pdf, n - 1, rendered),
+          links: pageLinks(pdf, n - 1, rendered, destination),
           tags: tags?.get(n - 1),
-          drawings: wantImages && options.rasterize !== undefined,
+          drawings: wantImages,
         });
         stats.lostGlyphs += page.lostGlyphs;
+        for (const lost of rendered.lostBy ?? []) addLost(stats.lostBy, lost);
+        for (const group of page.dropped)
+          if (group.reason === "clipped")
+            for (const id of group.ids) if (page.glyphs[id]?.c.trim()) stats.clippedGlyphs++;
+        if (page.unclipped) stats.unclippedPages.push(n);
+        stats.symbolGlyphs += rendered.symbolGlyphs ?? 0;
         stats.skippedImages += page.skippedImages;
+        stats.partialImages += page.partialImages;
         stats.drawnWords += page.drawnWords;
         if (page.stamped) stats.edgePages.push(n);
         const given = options.ocr?.get(n);
@@ -556,12 +1125,19 @@ export async function convertPdf(
         } else if (page.scanned && page.pictures.length !== 1 && options.rasterize)
           page.pictures = [pagePicture(page)];
 
-        const drawn = page.pictures.filter((p) => p.vector);
+        // The seeds of figure zones (drawings and pictures) are drawn as their figures, after the
+        // layout: the drawing data of their page is kept for that under the budget.
+        const drawn = page.pictures.filter((p) => p.vector && page.scanned);
+        // Drawn or kept for drawing, the page is drawn whole, its scan included.
+        const drawing =
+          options.rasterize && (drawn.length > 0 || page.pictures.some((p) => p.vector));
+        if (drawing) {
+          await resolveImages(rendered);
+          if (rendered.lostParts > 0 && stats.unreadable.at(-1) !== n) stats.unreadable.push(n);
+        }
+        if (!page.scanned && wantImages && options.rasterize) kept.offer(rendered, page.pictures);
         if (drawn.length > 0 && options.rasterize) {
-          const shown: RenderedPage = {
-            ...rendered,
-            ops: rendered.ops.filter((op) => !(op.t === "text" && op.hidden)),
-          };
+          const shown = shownPage(rendered);
           const packed = await options.rasterize(shown, drawn);
           for (const [k, p] of drawn.entries()) {
             const file = packed[k];
@@ -577,11 +1153,15 @@ export async function convertPdf(
           media.set(p, encoded);
           if (p.ref !== null) byRef.set(p.ref, encoded);
         }
-        page.pictures = page.pictures.filter((p) => media.has(p));
+        page.pictures = page.pictures.filter((p) => media.has(p) || (p.vector && !page.scanned));
         pages.push(page);
       }
       if (options.onPage) await options.onPage(i + 1, numbers.length);
     }
+    // Yeh and heh drawn with a glyph that Persian and Urdu fonts share with Arabic read as one
+    // letter over the document.
+    const arabic = readsAsArabic(pages);
+    if (arabic) for (const page of pages) foldSharedForms(page);
 
     const ocrByIndex = new Map<number, string>();
     const read = new Map<number, OcrPage>();
@@ -599,14 +1179,49 @@ export async function convertPdf(
         stats.drawnWords += pages[i].drawnWords - page.drawnWords;
       }
     }
+    // The pages around a range: their text and rules, no pictures, no links.
+    const context: PageContent[] = [];
+    if (numbers.length < pdf.pages.length)
+      for (const n of neighbourPages(numbers, pdf.pages.length)) {
+        const found = await renderPage(pdf, n - 1, inflate, { ...reading, images: false });
+        const rendered = found && textFrame(found);
+        if (!rendered) continue;
+        const page = analyzePage(rendered, { tags: tags?.get(n - 1) });
+        if (arabic) foldSharedForms(page);
+        context.push(page);
+      }
     const pageBreaks = options.pageBreaks ?? "auto";
+    const trace: LayoutTrace | undefined = options.debug ? { pages: [], running: [] } : undefined;
     const doc = layoutDocument(pages, {
       joinPages: pageBreaks !== "all",
       running: options.running ?? "word",
+      lines: options.lines ?? "drop",
+      ...(context.length ? { context } : {}),
+      pageCount: pdf.pages.length,
       dehyphenate: options.dehyphenate !== false,
       ocr: ocrByIndex,
       outline: attempt(() => readOutline(pdf), []),
+      trace,
+      drawFigures: wantImages && options.rasterize !== undefined,
+      ...options.debugLayout,
     });
+    // The pages drawn again report progress as done, so the caller can still repaint or stop.
+    const total = numbers.length;
+    if (wantImages && options.rasterize)
+      await drawFigures(pdf, inflate, doc, media, options.rasterize, reading, kept, () =>
+        options.onPage?.(total, total),
+      );
+    kept.clear();
+    // The labels of figure zones are in their pictures, as the words inside drawings were.
+    stats.drawnWords += doc.ledger.figureWords;
+    if (options.debug && trace) {
+      for (const t of trace.pages) {
+        const page = pages.find((p) => p.index === t.index);
+        const width = (page?.width ?? 0) - doc.margins.left - doc.margins.right;
+        t.front = page ? isFrontPage(page, doc.body, width) : false;
+      }
+      options.debug({ pages, doc, trace, lostBy: stats.lostBy });
+    }
     if (!layout) doc.pages = doc.pages.map((p) => ({ ...p, blocks: plainBlocks(p.blocks) }));
     collectStats(doc, stats);
 
@@ -646,6 +1261,8 @@ export async function convertPdf(
       title: options.title,
       pageBreaks,
       formatting: layout,
+      equations: layout && options.equations !== "text",
+      equationNumbers: options.equationNumbers ?? "hash",
       deflateRaw: options.deflateRaw,
     });
     return { ok: true, error: null, docx, stats, text };

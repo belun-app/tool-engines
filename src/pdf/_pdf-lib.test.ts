@@ -738,6 +738,8 @@ describe("parsePageRanges", () => {
     expect(parsePageRanges("8-", 10).pages).toEqual([8, 9, 10]);
     expect(parsePageRanges("-2", 10).pages).toEqual([1, 2]);
     expect(parsePageRanges("1–3", 10).pages).toEqual([1, 2, 3]); // en dash
+    expect(parsePageRanges("2—4", 10).pages).toEqual([2, 3, 4]); // em dash, typed on a phone
+    expect(parsePageRanges("2 − 4", 10).pages).toEqual([2, 3, 4]); // minus sign
     expect(parsePageRanges("5,5 5", 10).pages).toEqual([5]);
     expect(parsePageRanges(" 2 ,, 4 ", 10).pages).toEqual([2, 4]);
   });

@@ -4,17 +4,20 @@
  * in an error or a page number in the report, never in a blank result. The tools that write a
  * PDF back are in pdf-streams.test.ts.
  */
-import { deflateSync, inflateSync } from "node:zlib";
+import { constants, deflateSync, inflateSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import {
   type FilterParms,
   applyPredictor,
+  completeOperators,
   decodeAscii85,
   decodeAsciiHex,
   decodeFilters,
   decodeLzw,
   decodeRunLength,
+  filtersLeft,
 } from "./_pdf-filters.js";
+import { rgba } from "./_pdf-jpx.fixture.js";
 import {
   type PVal,
   UNREADABLE_PARTS,
@@ -275,6 +278,185 @@ describe("decodeFilters", () => {
     expect(await decodeFilters(noise, steps("LZWDecode"), inflate)).toBeNull();
     expect(await decodeFilters(latin1("~>"), steps("A85", "Fl"), inflate)).toBeNull();
     expect((await decodeFilters(new Uint8Array(0), steps("Fl"), inflate))?.data).toHaveLength(0);
+  });
+
+  it("keeps what a Flate stream holds when the inflater refuses its end, if asked", async () => {
+    const data = sample(40_000, false);
+    const keepCut = { keepCut: true };
+    // Flushed and never finished: no last block, no checksum (zlib and DecompressionStream refuse it).
+    const open = new Uint8Array(deflateSync(data, { finishFlush: constants.Z_SYNC_FLUSH }));
+    await expect(inflate(open)).rejects.toThrow();
+    expect((await decodeFilters(open, steps("FlateDecode"), inflate, keepCut))?.data).toEqual(data);
+    // Cut in the middle: the bytes before the cut, then the next filter on them.
+    const packed = deflate(data);
+    const half = packed.subarray(0, packed.length >> 1);
+    const cut = (await decodeFilters(half, steps("Fl"), inflate, keepCut))?.data;
+    expect(cut?.length).toBeGreaterThan(0);
+    expect(cut).toEqual(data.subarray(0, cut?.length));
+    const hexed = hex(open);
+    expect((await decodeFilters(hexed, steps("AHx", "Fl"), inflate, keepCut))?.data).toEqual(data);
+    // Not asked: the inflater's refusal stands, and an inflater that refuses everything is obeyed.
+    expect(await decodeFilters(open, steps("FlateDecode"), inflate)).toBeNull();
+    expect(await decodeFilters(half, steps("Fl"), inflate)).toBeNull();
+    const refusing = async (): Promise<Uint8Array> => {
+      throw new Error("refused");
+    };
+    expect(await decodeFilters(packed, steps("Fl"), refusing)).toBeNull();
+  });
+});
+
+describe("a Flate stream with no end", () => {
+  const open = (d: Uint8Array) =>
+    new Uint8Array(deflateSync(d, { finishFlush: constants.Z_SYNC_FLUSH }));
+
+  it("still gives its picture's rows and its content's operators, the page counted damaged", async () => {
+    const width = 16;
+    const height = 8;
+    const rows = new Uint8Array(width * height);
+    for (let i = 0; i < rows.length; i++) rows[i] = (i * 7) & 0xff;
+    const packed = open(rows);
+    const content = open(CONTENTS[0]);
+    const pdf = file({
+      1: "<< /Type /Catalog /Pages 2 0 R >>",
+      2: "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> /XObject << /X 7 0 R >> >> >>",
+      3: "<< /Type /Page /Parent 2 0 R /Contents [6 0 R 8 0 R] >>",
+      5: FONT,
+      6: stream("/Filter /FlateDecode", content),
+      7: stream(
+        `/Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode`,
+        packed,
+      ),
+      8: stream("", latin1("q 100 0 0 50 72 500 cm /X Do Q")),
+    });
+    // The text is drawn; the last operator, which reaches the end of the data, is not trusted.
+    expect((await texts(pdf)).join("")).toContain("Alpha page text");
+    expect((await extractPdfText(pdf, inflate)).unreadable).toEqual([1]);
+    const opened = await openPdf(pdf, inflate);
+    if (!opened.doc) throw new Error(opened.error);
+    const page = await renderPage(opened.doc, 0, inflate);
+    expect(page?.lostParts).toBe(1);
+    const [image] = (page?.ops ?? []).flatMap((op) => (op.t === "image" ? [op.image] : []));
+    if (image?.kind !== "rgba") throw new Error(`kind ${image?.kind}`);
+    expect([...image.data].filter((_, i) => i % 4 === 0)).toEqual([...rows]);
+  });
+});
+
+describe("a content stream cut short", () => {
+  /** A page of 40 lines of text, its content deflated, then the last `cut` bytes gone. */
+  const lines = Array.from({ length: 40 }, (_, i) => `(Line ${i + 1} of the page) Tj T*`);
+  const cutPdf = (cut: number, after = "") => {
+    const content = latin1(`BT /F1 10 Tf 12 TL 72 760 Td\n${lines.join("\n")}\nET`);
+    const packed = new Uint8Array(deflateSync(content));
+    const objects: Record<number, string> = {
+      1: "<< /Type /Catalog /Pages 2 0 R >>",
+      2: "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> >>",
+      3: `<< /Type /Page /Parent 2 0 R /Contents [6 0 R${after ? " 7 0 R" : ""}] >>`,
+      5: FONT,
+      6: stream("/Filter /FlateDecode", packed.subarray(0, packed.length - cut)),
+    };
+    if (after) objects[7] = stream("", latin1(after));
+    return file(objects);
+  };
+
+  it("keeps the text before the cut, and the page is counted damaged", async () => {
+    // The page's only stream cut short (un-zh-4115898 p. 21, 1,061 words): 60 of its 163 bytes.
+    const pdf = cutPdf(60);
+    const extracted = await extractPdfText(pdf, inflate);
+    const text = extracted.pages.join("\n");
+    expect(text).toContain("Line 1 of the page");
+    expect(text).toContain("Line 10 of the page");
+    expect(text).not.toContain("Line 40 of the page");
+    expect(extracted.unreadable).toEqual([1]);
+    const word = await convertPdf(pdf, inflate);
+    expect(word.error).toBeNull();
+    expect(word.text).toContain("Line 10 of the page");
+    const opened = await openPdf(pdf, inflate);
+    if (!opened.doc) throw new Error(opened.error);
+    const page = await renderPage(opened.doc, 0, inflate, { text: true });
+    expect(page?.lostParts).toBe(1);
+    const drawn = (page?.ops ?? []).flatMap((o) => (o.t === "text" ? o.glyphs : []));
+    expect(drawn.map((g) => g.c).join("")).toContain("Line 10 of the page");
+  });
+
+  it("drops the string it breaks off in, which would swallow the next stream", async () => {
+    // Every cut point: the next stream's text is always read, never taken into an open string.
+    for (const cut of [3, 17, 41, 60, 88]) {
+      const text = (await texts(cutPdf(cut, "BT /F1 10 Tf 72 100 Td (Next stream) Tj ET"))).join(
+        "",
+      );
+      expect(text).toContain("Next stream");
+      expect(text).not.toMatch(/\(|Tj/);
+    }
+  });
+});
+
+describe("completeOperators", () => {
+  const ends = (s: string) => completeOperators(latin1(s));
+
+  it("ends after the last whole operator", () => {
+    expect(ends("BT /F1 10 Tf (abc) Tj ET\n")).toBe(24);
+    // A last token at the very end may be cut itself; its operands go with it.
+    expect(ends("BT /F1 10 Tf (abc) Tj E")).toBe(21);
+    expect(ends("BT /F1 10 Tf (abc) Tj 72 7")).toBe(21);
+    expect(ends("12")).toBe(0);
+  });
+
+  it("drops an open string, hex string, array or dictionary", () => {
+    expect(ends("BT (abc) Tj (de\\) f) Tj (open")).toBe(23);
+    expect(ends("BT (a(b)c) Tj (x(y) Tj ")).toBe(13);
+    expect(ends("BT <0041> Tj <00")).toBe(12);
+    expect(ends("BT [(a) -20 (b)] TJ [(c) 10 (d")).toBe(19);
+    expect(ends("q /P << /MCID 0 >> BDC Q /P << /MCID ")).toBe(24);
+    // An operator name inside an array is no operator.
+    expect(ends("BT [(a) Tj ")).toBe(2);
+    expect(ends("% a comment Tj\nBT ")).toBe(17);
+  });
+
+  it("keeps an inline image whole or not at all", () => {
+    const image = "q BI /W 2 /H 1 /BPC 8 /CS /G ID \x01\x02 EI Q ";
+    expect(ends(image)).toBe(image.length - 1);
+    expect(ends("q BI /W 2 /H 1 /BPC 8 /CS /G ID \x01\x45")).toBe(1);
+  });
+});
+
+describe("filtersLeft", () => {
+  it("names the filters decodeFilters leaves, from the first one it does not undo", () => {
+    expect(filtersLeft([])).toEqual([]);
+    expect(filtersLeft(["ASCII85Decode", "FlateDecode"])).toEqual([]);
+    expect(filtersLeft(["Fl", "AHx", "RL", "LZW"])).toEqual([]);
+    expect(filtersLeft(["FlateDecode", "CCITTFaxDecode"])).toEqual([]);
+    expect(filtersLeft(["FlateDecode", "JBIG2Decode"])).toEqual(["JBIG2Decode"]);
+    expect(filtersLeft(["DCTDecode", "FlateDecode"])).toEqual(["DCTDecode", "FlateDecode"]);
+    expect(filtersLeft(["A85", "JBIG2Decode"])).toEqual(["JBIG2Decode"]);
+  });
+
+  it("agrees with decodeFilters on every filter name of the PDF format", async () => {
+    // Data each filter of bytes reads as empty: no code, EOD, end of the hex or the base-85 text;
+    // for JPXDecode, which ends the chain, a picture.
+    const empty: Record<string, number[]> = {
+      LZWDecode: [],
+      LZW: [],
+      ASCII85Decode: [0x7e, 0x3e],
+      A85: [0x7e, 0x3e],
+      ASCIIHexDecode: [0x3e],
+      AHx: [0x3e],
+      RunLengthDecode: [128],
+      RL: [128],
+      FlateDecode: [...deflate(new Uint8Array(0))],
+      Fl: [...deflate(new Uint8Array(0))],
+      CCITTFaxDecode: [],
+      CCF: [],
+      JPXDecode: [...Buffer.from(rgba.jpx.replace(/\s/g, ""), "base64")],
+    };
+    const names = [...Object.keys(empty), ...["JBIG2Decode", "DCTDecode", "DCT", "Crypt"]];
+    for (const name of names) {
+      const decoded = await decodeFilters(
+        Uint8Array.from(empty[name] ?? [1, 2, 3]),
+        [{ name, parms: null }],
+        inflate,
+      );
+      expect(decoded?.rest, name).toEqual(filtersLeft([name]));
+    }
   });
 });
 

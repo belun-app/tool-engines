@@ -99,7 +99,7 @@ export interface WordCountResult {
   punctuation: number;
   /**
    * Exact for Russian (a Russian syllable is a vowel), approximate for English,
-   * where vowel groups are counted and a silent trailing "e" is dropped (see _syllables.ts).
+   * where vowel groups are counted with the rules of English spelling (see _syllables.ts).
    */
   syllables: number;
   /** Words in the longest sentence. */

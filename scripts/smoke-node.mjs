@@ -15,7 +15,13 @@ let imported = 0;
 for (const key of Object.keys(pkg.exports)) {
   if (key === "." || key === "./package.json" || browserOnly.has(key)) continue;
   const mod = await import(`${pkg.name}/${key.slice(2)}`);
-  assert.ok(Object.keys(mod).length > 0, `${key} has no exports`);
+  // A module of types alone (the page model's zones) is empty at run time: its declarations
+  // must export them.
+  const types = readFileSync(new URL(`../${pkg.exports[key].types}`, import.meta.url), "utf8");
+  assert.ok(
+    Object.keys(mod).length > 0 || /^export (?:type|interface) /m.test(types),
+    `${key} has no exports`,
+  );
   imported++;
 }
 

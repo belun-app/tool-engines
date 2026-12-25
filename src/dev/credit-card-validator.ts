@@ -4,6 +4,10 @@
  * Pure arithmetic and pattern matching — no DOM, no network. The Luhn checksum catches
  * typos and transpositions; the brand rules come from published IIN (issuer identification
  * number) ranges. A number that passes both is well-formed, not necessarily a live account.
+ *
+ * Range sources: the IIN table of the Wikipedia article "Payment card number" (checked
+ * 2026-12-24) for the networks and lengths, bindb.com card schemes for Belkart 9112, and
+ * the Elo ranges of braintree/credit-card-type (MIT).
  */
 
 export type CardBrand =
@@ -16,6 +20,12 @@ export type CardBrand =
   | "unionpay"
   | "maestro"
   | "mir"
+  | "elo"
+  | "verve"
+  | "troy"
+  | "belkart"
+  | "uzcard"
+  | "humo"
   | "unknown";
 
 export interface BrandInfo {
@@ -23,66 +33,161 @@ export interface BrandInfo {
   label: string;
   /** Valid total digit lengths for this brand. */
   lengths: number[];
-  /** Length of the CVV / CVC / CID security code. */
+  /** Length of the CVV / CVC / CID security code; 0 when the tool does not know it. */
   cvvLength: number;
   /** Digit grouping used when the number is formatted for display. */
   gaps: number[];
 }
 
+/** One IIN range: every number whose first `digits` digits fall in [from, to]. */
+export interface PrefixRule {
+  brand: CardBrand;
+  from: number;
+  to: number;
+  /** How many leading digits the range is written in. */
+  digits: number;
+  /** Network the card is also accepted on (UnionPay cards routed over Discover). */
+  acceptedOn?: CardBrand;
+}
+
 export interface CardValidationResult {
-  /** Input with every non-digit stripped out. */
+  /** The card digits (ASCII, at most 19), with every separator and other character removed. */
   digits: string;
   /** Digits regrouped for display, e.g. "4111 1111 1111 1111". */
   formatted: string;
   brand: CardBrand;
   brandLabel: string;
+  /** Second network the card is accepted on, or "" (e.g. UnionPay 622126–622925 on Discover). */
+  acceptedOn: CardBrand | "";
   /** True when the Luhn check digit matches. */
   luhnValid: boolean;
-  /** True when the digit count is valid for the detected brand. */
+  /** True when the digit count is valid for the detected brand (12–19 for an unknown one). */
   lengthValid: boolean;
   /** Luhn passes, length fits the brand, and the brand is recognised. */
   valid: boolean;
+  /**
+   * "valid" — passes everything; "unrecognised" — the checksum and length are fine but the
+   * prefix is in none of the known ranges (a regional network, not an error); "invalid";
+   * "empty" — no digits at all.
+   */
+  status: "valid" | "unrecognised" | "invalid" | "empty";
   length: number;
-  /** Expected lengths for the detected brand; empty when the brand is unknown. */
+  /** Expected lengths for the detected brand; 12–19 when the brand is unknown. */
   expectedLengths: number[];
   cvvLength: number;
   /** The first 6 digits, which identify the issuer. Empty if fewer than 6 digits. */
   iin: string;
-  /** Machine-readable reason the number was rejected, or "" when valid. */
+  /** Machine-readable reason the number was not accepted, or "" when valid. */
   issue: "" | "empty" | "non-digits" | "unknown-brand" | "bad-length" | "luhn";
+  /** Characters dropped because they are neither digits nor spaces / dashes. */
+  ignored: number;
+  /** Digits dropped beyond the 19-digit maximum. */
+  truncated: number;
 }
 
+/** ISO/IEC 7812 caps a card number at 19 digits. */
+export const MAX_CARD_DIGITS = 19;
+/** Lengths accepted for a number whose network is not recognised. */
+const ANY_CARD_LENGTHS = [12, 13, 14, 15, 16, 17, 18, 19];
+const GAPS_4444 = [4, 8, 12, 16];
+const GAPS_465 = [4, 10];
+
+const range = (from: number, to: number): number[] =>
+  Array.from({ length: to - from + 1 }, (_, i) => from + i);
+
 const BRANDS: BrandInfo[] = [
-  { brand: "visa", label: "Visa", lengths: [13, 16, 19], cvvLength: 3, gaps: [4, 8, 12] },
-  { brand: "mastercard", label: "Mastercard", lengths: [16], cvvLength: 3, gaps: [4, 8, 12] },
-  { brand: "amex", label: "American Express", lengths: [15], cvvLength: 4, gaps: [4, 10] },
-  { brand: "discover", label: "Discover", lengths: [16, 19], cvvLength: 3, gaps: [4, 8, 12] },
-  { brand: "jcb", label: "JCB", lengths: [16, 17, 18, 19], cvvLength: 3, gaps: [4, 8, 12] },
-  { brand: "diners", label: "Diners Club", lengths: [14, 16, 19], cvvLength: 3, gaps: [4, 10] },
-  {
-    brand: "unionpay",
-    label: "UnionPay",
-    lengths: [16, 17, 18, 19],
-    cvvLength: 3,
-    gaps: [4, 8, 12],
-  },
-  {
-    brand: "maestro",
-    label: "Maestro",
-    lengths: [12, 13, 14, 15, 16, 17, 18, 19],
-    cvvLength: 3,
-    gaps: [4, 8, 12],
-  },
-  { brand: "mir", label: "Mir", lengths: [16, 17, 18, 19], cvvLength: 3, gaps: [4, 8, 12] },
+  { brand: "visa", label: "Visa", lengths: [13, 16, 19], cvvLength: 3, gaps: GAPS_4444 },
+  { brand: "mastercard", label: "Mastercard", lengths: [16], cvvLength: 3, gaps: GAPS_4444 },
+  { brand: "amex", label: "American Express", lengths: [15], cvvLength: 4, gaps: GAPS_465 },
+  { brand: "discover", label: "Discover", lengths: range(16, 19), cvvLength: 3, gaps: GAPS_4444 },
+  { brand: "jcb", label: "JCB", lengths: range(16, 19), cvvLength: 3, gaps: GAPS_4444 },
+  { brand: "diners", label: "Diners Club", lengths: range(14, 19), cvvLength: 3, gaps: GAPS_465 },
+  { brand: "unionpay", label: "UnionPay", lengths: range(16, 19), cvvLength: 3, gaps: GAPS_4444 },
+  { brand: "maestro", label: "Maestro", lengths: range(12, 19), cvvLength: 3, gaps: GAPS_4444 },
+  { brand: "mir", label: "Mir", lengths: range(16, 19), cvvLength: 3, gaps: GAPS_4444 },
+  { brand: "elo", label: "Elo", lengths: [16], cvvLength: 3, gaps: GAPS_4444 },
+  { brand: "verve", label: "Verve", lengths: [16, 18, 19], cvvLength: 3, gaps: GAPS_4444 },
+  { brand: "troy", label: "Troy", lengths: [16], cvvLength: 3, gaps: GAPS_4444 },
+  { brand: "belkart", label: "Belkart", lengths: [16], cvvLength: 0, gaps: GAPS_4444 },
+  { brand: "uzcard", label: "Uzcard", lengths: [16], cvvLength: 0, gaps: GAPS_4444 },
+  { brand: "humo", label: "Humo", lengths: [16], cvvLength: 0, gaps: GAPS_4444 },
 ];
 
 const UNKNOWN: BrandInfo = {
   brand: "unknown",
   label: "Unknown",
-  lengths: [],
-  cvvLength: 3,
-  gaps: [4, 8, 12],
+  lengths: ANY_CARD_LENGTHS,
+  cvvLength: 0,
+  gaps: GAPS_4444,
 };
+
+/** `[from, to]` pairs written as numbers; a single number means from === to. */
+type Span = number | [number, number];
+
+function rules(brand: CardBrand, spans: Span[], acceptedOn?: CardBrand): PrefixRule[] {
+  return spans.map((span) => {
+    const [from, to] = typeof span === "number" ? [span, span] : span;
+    const rule: PrefixRule = { brand, from, to, digits: String(from).length };
+    if (acceptedOn) rule.acceptedOn = acceptedOn;
+    return rule;
+  });
+}
+
+/**
+ * The longest matching prefix wins, so a narrow range (Elo 650031–650033, Verve 506099–506198)
+ * overrides the wide one it sits in (Discover 65, Maestro 50).
+ */
+const PREFIX_RULES: PrefixRule[] = [
+  ...rules("visa", [4]),
+  ...rules("mastercard", [
+    [51, 55],
+    [2221, 2720],
+  ]),
+  ...rules("amex", [34, 37]),
+  ...rules("discover", [6011, [644, 649], 65]),
+  ...rules("unionpay", [62, 81]),
+  ...rules("unionpay", [[622126, 622925]], "discover"),
+  ...rules("jcb", [[3528, 3589]]),
+  ...rules("diners", [[300, 305], 3095, 36, [38, 39]]),
+  ...rules("maestro", [50, [56, 58], 6304, 67]),
+  ...rules("mir", [[2200, 2204]]),
+  ...rules("elo", [
+    401178,
+    401179,
+    431274,
+    438935,
+    451416,
+    457393,
+    457631,
+    457632,
+    504175,
+    [506699, 506778],
+    [509000, 509999],
+    627780,
+    636297,
+    636368,
+    [650031, 650033],
+    [650035, 650051],
+    [650405, 650439],
+    [650485, 650538],
+    [650541, 650598],
+    [650700, 650718],
+    [650720, 650727],
+    [650901, 650978],
+    [651652, 651679],
+    [655000, 655019],
+    [655021, 655058],
+  ]),
+  ...rules("verve", [
+    [506099, 506198],
+    [507865, 507964],
+    [650002, 650027],
+  ]),
+  ...rules("troy", [9792]),
+  ...rules("belkart", [9112]),
+  ...rules("uzcard", [8600, 5614]),
+  ...rules("humo", [9860]),
+];
 
 export function getBrandInfo(brand: CardBrand): BrandInfo {
   return BRANDS.find((entry) => entry.brand === brand) ?? UNKNOWN;
@@ -92,9 +197,58 @@ export function listBrands(): BrandInfo[] {
   return BRANDS.map((entry) => ({ ...entry, lengths: [...entry.lengths], gaps: [...entry.gaps] }));
 }
 
-/** Numeric value of the first `count` digits, used for range comparisons. */
-function prefix(digits: string, count: number): number {
-  return Number.parseInt(digits.slice(0, count).padEnd(count, "0"), 10);
+/** Every IIN range the detector knows, for reference tables. */
+export function listPrefixRules(): PrefixRule[] {
+  return PREFIX_RULES.map((rule) => ({ ...rule }));
+}
+
+export interface FirstDigitRow {
+  digit: string;
+  networks: { brand: CardBrand; label: string; ranges: string[] }[];
+}
+
+/** The known ranges grouped by first digit (ISO/IEC 7812 major industry identifier). */
+export function prefixesByFirstDigit(): FirstDigitRow[] {
+  const rows = new Map<string, FirstDigitRow>();
+  for (const rule of PREFIX_RULES) {
+    const digit = String(rule.from)[0];
+    const row = rows.get(digit) ?? { digit, networks: [] };
+    rows.set(digit, row);
+    let network = row.networks.find((entry) => entry.brand === rule.brand);
+    if (!network) {
+      network = { brand: rule.brand, label: getBrandInfo(rule.brand).label, ranges: [] };
+      row.networks.push(network);
+    }
+    network.ranges.push(rule.from === rule.to ? String(rule.from) : `${rule.from}–${rule.to}`);
+  }
+  return [...rows.values()].sort((a, b) => a.digit.localeCompare(b.digit));
+}
+
+/** The rule with the longest prefix that the digits fully match, or null. */
+function matchRule(digits: string): PrefixRule | null {
+  let best: PrefixRule | null = null;
+  for (const rule of PREFIX_RULES) {
+    if (digits.length < rule.digits) continue;
+    const value = Number(digits.slice(0, rule.digits));
+    if (value >= rule.from && value <= rule.to && (!best || rule.digits > best.digits)) {
+      best = rule;
+    }
+  }
+  if (best) return best;
+
+  // Too few digits typed for any full match: name the brand only if every range that
+  // could still match belongs to one network ("35" can only become JCB).
+  let only: PrefixRule | null = null;
+  for (const rule of PREFIX_RULES) {
+    if (digits.length >= rule.digits) continue;
+    const scale = 10 ** (rule.digits - digits.length);
+    const low = Number(digits) * scale;
+    const high = low + scale - 1;
+    if (rule.to < low || rule.from > high) continue;
+    if (only && (only.brand !== rule.brand || only.acceptedOn !== rule.acceptedOn)) return null;
+    only = rule;
+  }
+  return only;
 }
 
 /**
@@ -102,31 +256,8 @@ function prefix(digits: string, count: number): number {
  * show a brand while the user is still typing.
  */
 export function detectBrand(digits: string): CardBrand {
-  if (digits.length === 0) return "unknown";
-
-  if (digits.startsWith("4")) return "visa";
-  if (/^3[47]/.test(digits)) return "amex";
-
-  const p2 = prefix(digits, 2);
-  const p4 = prefix(digits, 4);
-  const p6 = prefix(digits, 6);
-
-  if (p2 >= 51 && p2 <= 55) return "mastercard";
-  if (p6 >= 222100 && p6 <= 272099) return "mastercard";
-
-  if (digits.startsWith("6011")) return "discover";
-  if (p2 === 65) return "discover";
-  if (p6 >= 644000 && p6 <= 649999) return "discover";
-  if (p6 >= 622126 && p6 <= 622925) return "discover";
-
-  if (p4 >= 2200 && p4 <= 2204) return "mir";
-  if (p2 === 62 || p2 === 81) return "unionpay";
-  if (/^35/.test(digits)) return "jcb";
-  if (p2 === 36 || p2 === 38 || p2 === 39) return "diners";
-  if (p4 >= 3000 && p4 <= 3059) return "diners";
-  if (p2 === 50 || (p2 >= 56 && p2 <= 58) || p2 === 67) return "maestro";
-
-  return "unknown";
+  if (!/^\d+$/.test(digits)) return "unknown";
+  return matchRule(digits)?.brand ?? "unknown";
 }
 
 /**
@@ -163,22 +294,53 @@ export function formatCardNumber(digits: string, gaps: number[]): string {
   return parts.filter(Boolean).join(" ");
 }
 
+const ANY_DIGIT = /\p{Nd}/u;
+const SEPARATOR = /[\s\-\u2010-\u2015\u2212]/u;
+
+/** ASCII value of a Unicode decimal digit (Unicode keeps each 0–9 set contiguous). */
+function digitValue(char: string): number {
+  const code = char.codePointAt(0) ?? 48;
+  if (code >= 48 && code <= 57) return code - 48;
+  let start = code;
+  while (ANY_DIGIT.test(String.fromCodePoint(start - 1))) start -= 1;
+  return (code - start) % 10;
+}
+
+/**
+ * Turn raw input into ASCII digits: decimal digits of any script (full-width ４, Arabic-Indic ٤)
+ * count, spaces and dashes are separators, anything else is counted in `ignored`.
+ */
+export function normalizeCardInput(input: string): { digits: string; ignored: number } {
+  let digits = "";
+  let ignored = 0;
+  for (const char of input) {
+    if (ANY_DIGIT.test(char)) digits += String(digitValue(char));
+    else if (!SEPARATOR.test(char)) ignored += 1;
+  }
+  return { digits, ignored };
+}
+
 export function validateCardNumber(input: string): CardValidationResult {
-  const digits = input.replace(/\D/g, "");
-  const hadNonDigits = input.trim().length > 0 && /[^\d\s-]/.test(input);
-  const brand = detectBrand(digits);
+  const normalized = normalizeCardInput(input);
+  const digits = normalized.digits.slice(0, MAX_CARD_DIGITS);
+  const truncated = normalized.digits.length - digits.length;
+  const rule = digits ? matchRule(digits) : null;
+  const brand = rule?.brand ?? "unknown";
   const info = getBrandInfo(brand);
-  const formatted = formatCardNumber(digits, info.gaps);
+  const gaps = brand === "diners" && digits.length > 14 ? GAPS_4444 : info.gaps;
 
   const base = {
     digits,
-    formatted,
+    formatted: formatCardNumber(digits, gaps),
     brand,
     brandLabel: info.label,
+    acceptedOn: rule?.acceptedOn ?? ("" as const),
     length: digits.length,
     expectedLengths: [...info.lengths],
     cvvLength: info.cvvLength,
     iin: digits.length >= 6 ? digits.slice(0, 6) : "",
+    ignored: normalized.ignored,
+    truncated,
   };
 
   if (digits.length === 0) {
@@ -187,7 +349,8 @@ export function validateCardNumber(input: string): CardValidationResult {
       luhnValid: false,
       lengthValid: false,
       valid: false,
-      issue: input.trim().length > 0 ? "non-digits" : "empty",
+      status: "empty",
+      issue: normalized.ignored > 0 ? "non-digits" : "empty",
     };
   }
 
@@ -196,12 +359,10 @@ export function validateCardNumber(input: string): CardValidationResult {
   const valid = luhnValid && lengthValid && brand !== "unknown";
 
   let issue: CardValidationResult["issue"] = "";
-  if (!valid) {
-    if (hadNonDigits && brand === "unknown") issue = "non-digits";
-    else if (brand === "unknown") issue = "unknown-brand";
-    else if (!lengthValid) issue = "bad-length";
-    else issue = "luhn";
-  }
+  if (!lengthValid) issue = "bad-length";
+  else if (!luhnValid) issue = "luhn";
+  else if (brand === "unknown") issue = "unknown-brand";
 
-  return { ...base, luhnValid, lengthValid, valid, issue };
+  const status = valid ? "valid" : issue === "unknown-brand" ? "unrecognised" : "invalid";
+  return { ...base, luhnValid, lengthValid, valid, status, issue };
 }

@@ -922,6 +922,278 @@ export function checkXML(input: string): XmlFormatResult {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Tree: the parsed document as nodes, for a collapsible view
+
+export interface XmlTreeAttr {
+  name: string;
+  /** The value as a parser reports it: predefined entities and &#N; references decoded. */
+  value: string;
+}
+
+export interface XmlTreeElement {
+  kind: "element";
+  name: string;
+  attrs: XmlTreeAttr[];
+  /**
+   * The text of an element whose content is only text and CDATA (decoded, as written otherwise);
+   * null when it has child elements, comments or PIs, which are then listed in `children`.
+   */
+  text: string | null;
+  children: XmlTreeNode[];
+  /** 1-based line of the start tag. */
+  line: number;
+  /**
+   * UTF-16 offsets of the element in the input as given (start tag to end tag inclusive, before
+   * line-break normalisation), for selecting it in the source.
+   */
+  start: number;
+  end: number;
+  /** Location path such as /catalog/book[2]/title ([n] only when the name repeats). */
+  path: string;
+  /**
+   * An XPath 1.0 expression that selects this element without registering namespaces. It equals
+   * `path` unless an element on the way is in a namespace (a prefix, or a default xmlns="…" in
+   * scope): such a step is written *[local-name()='url'], since a bare `url` selects only
+   * elements in no namespace. An element whose prefix is not declared (accepted here with a
+   * warning) keeps the whole QName as its local name in libxml2, so it gets
+   * *[local-name()='x:b']; lxml refuses such a document unless parsed with recover=True.
+   * A first step starting with a non-ASCII letter gets `child::`, because libxml2 (xmllint,
+   * lxml, PHP) refuses /Товар but accepts /child::Товар.
+   */
+  xpath: string;
+}
+
+export interface XmlTreeLeaf {
+  kind: "text" | "cdata" | "comment" | "pi" | "doctype";
+  /** Text and CDATA: the decoded content; the others: the markup as written. */
+  value: string;
+  line: number;
+}
+
+export type XmlTreeNode = XmlTreeElement | XmlTreeLeaf;
+
+export interface XmlTreeResult {
+  /** Top-level nodes (declaration, comments, DOCTYPE, the root element); [] on an error. */
+  nodes: XmlTreeNode[];
+  error: XmlIssue | null;
+  warnings: XmlIssue[];
+  elements: number;
+  attributes: number;
+  /** Nesting depth: 1 for a root without child elements. */
+  depth: number;
+}
+
+const PREDEFINED_CHARS: Record<string, string> = {
+  lt: "<",
+  gt: ">",
+  amp: "&",
+  quot: '"',
+  apos: "'",
+};
+
+/** Decode the five predefined entities and character references; other entities stay as written. */
+function decodeRefs(s: string): string {
+  if (!s.includes("&")) return s;
+  return s.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[A-Za-z_][\w.-]*);/g, (m, ref: string) => {
+    if (ref[0] !== "#") return PREDEFINED_CHARS[ref] ?? m;
+    const cp = ref[1] === "x" ? Number.parseInt(ref.slice(2), 16) : Number.parseInt(ref.slice(1));
+    return isLegalChar(cp) ? String.fromCodePoint(cp) : m;
+  });
+}
+
+/** Attributes of a start tag the parser has already accepted. */
+function tagAttrs(tag: string): XmlTreeAttr[] {
+  const out: XmlTreeAttr[] = [];
+  const re = /\s([^\s=/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  for (let m = re.exec(tag); m; m = re.exec(tag)) {
+    // Attribute values are normalised: tabs and line breaks become spaces (XML 1.0 §3.3.3).
+    out.push({ name: m[1], value: decodeRefs((m[2] ?? m[3]).replace(/[\t\n]/g, " ")) });
+  }
+  return out;
+}
+
+/** Parse and return the document as a tree; whitespace-only text between tags is left out. */
+export function xmlTree(input: string): XmlTreeResult {
+  const empty = { nodes: [], elements: 0, attributes: 0, depth: 0 };
+  if (!input.trim()) return { ...empty, error: null, warnings: [] };
+  const p = parse(input);
+  if (p.error) return { ...empty, error: p.error, warnings: p.warnings };
+  const { src } = p;
+  // Offsets in `src` → offsets in the input: each \r\n became one \n. `crlf` lists, in src
+  // offsets, the \n characters that were \r\n; an offset moves by how many lie before it.
+  const crlf: number[] = [];
+  if (input.length !== src.length) {
+    for (let i = input.indexOf("\r\n"); i !== -1; i = input.indexOf("\r\n", i + 2)) {
+      crlf.push(i - crlf.length);
+    }
+  }
+  const orig = (at: number): number => {
+    let lo = 0;
+    let hi = crlf.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (crlf[mid] < at) lo = mid + 1;
+      else hi = mid;
+    }
+    return at + lo;
+  };
+
+  // Nodes are visited in document order, so the line counter only moves forward. The next line
+  // break is kept, not searched again per node (that rescanned a long last line every time).
+  let line = 1;
+  let nl = src.indexOf("\n");
+  const lineAt = (at: number): number => {
+    while (nl !== -1 && nl < at) {
+      line++;
+      nl = src.indexOf("\n", nl + 1);
+    }
+    return line;
+  };
+
+  let attributes = 0;
+  let depth = 0;
+  const leaf = (n: LeafNode): XmlTreeLeaf => {
+    const raw = src.slice(n.start, n.end);
+    const kind = n.k;
+    const value = kind === "text" ? decodeRefs(raw) : kind === "cdata" ? raw.slice(9, -3) : raw;
+    return { kind, value, line: lineAt(n.start) };
+  };
+
+  /** What the walk needs of one child element, computed once when its parent's frame opens. */
+  interface ChildInfo {
+    attrs: XmlTreeAttr[];
+    /**
+     * Selected by local name: in a namespace (a declared prefix, or unprefixed under a non-empty
+     * default xmlns), or with an undeclared prefix.
+     */
+    inNs: boolean;
+    /** The local name as libxml2 stores it: after the colon, or the whole QName when undeclared. */
+    local: string;
+    /** Whether a default namespace is in scope for this element's own children. */
+    childNs: boolean;
+    /** Prefixes declared on this element or its ancestors, for its own children. */
+    childPrefixes: ReadonlySet<string>;
+  }
+  interface TreeFrame {
+    from: XmlNode[];
+    next: number;
+    into: XmlTreeNode[];
+    parentPath: string;
+    parentXpath: string;
+    level: number;
+    info: Map<XmlNode, ChildInfo>;
+    /** Siblings per QName (for `path`), per name in no namespace and per local name (`xpath`). */
+    counts: Map<string, number>;
+    seen: Map<string, number>;
+  }
+  const bump = (m: Map<string, number>, key: string) => {
+    const v = (m.get(key) ?? 0) + 1;
+    m.set(key, v);
+    return v;
+  };
+  const frame = (
+    from: XmlNode[],
+    into: XmlTreeNode[],
+    parentPath: string,
+    parentXpath: string,
+    level: number,
+    defaultNs: boolean,
+    prefixes: ReadonlySet<string>,
+  ): TreeFrame => {
+    const counts = new Map<string, number>();
+    const info = new Map<XmlNode, ChildInfo>();
+    for (const n of from) {
+      if (n.k !== "el") continue;
+      const attrs = tagAttrs(src.slice(n.start + 1 + n.name.length, n.openEnd));
+      const xmlns = attrs.find((a) => a.name === "xmlns");
+      const childNs = xmlns ? xmlns.value !== "" : defaultNs;
+      let childPrefixes = prefixes;
+      for (const a of attrs) {
+        if (!a.name.startsWith("xmlns:")) continue;
+        if (childPrefixes === prefixes) childPrefixes = new Set(prefixes);
+        (childPrefixes as Set<string>).add(a.name.slice(6));
+      }
+      const colon = n.name.indexOf(":");
+      const prefix = colon === -1 ? "" : n.name.slice(0, colon);
+      // libxml2 reports an undeclared prefix and keeps "x:b" as the local name, in no namespace.
+      const declared = prefix === "" || prefix === "xml" || childPrefixes.has(prefix);
+      const inNs = colon !== -1 || childNs;
+      const local = declared ? n.name.slice(colon + 1) : n.name;
+      info.set(n, { attrs, inNs, local, childNs, childPrefixes });
+      bump(counts, `q ${n.name}`);
+      if (!inNs) bump(counts, `p ${n.name}`);
+      // *[local-name()='x'] matches x in any namespace and in none, so every x counts.
+      bump(counts, `l ${local}`);
+    }
+    return { from, next: 0, into, parentPath, parentXpath, level, info, counts, seen: new Map() };
+  };
+  const top: XmlTreeNode[] = [];
+  // A pre-order walk with an explicit stack: document order for the line counter, and 100,000
+  // levels of nesting do not overflow the call stack.
+  const stack: TreeFrame[] = [frame(p.nodes, top, "", "", 1, false, new Set())];
+  while (stack.length > 0) {
+    const f = stack[stack.length - 1];
+    if (f.next >= f.from.length) {
+      stack.pop();
+      continue;
+    }
+    const n = f.from[f.next++];
+    if (n.k !== "el") {
+      if (!(n.k === "text" && n.ws)) f.into.push(leaf(n));
+      continue;
+    }
+    const { attrs, inNs, local, childNs, childPrefixes } = f.info.get(n) as ChildInfo;
+    // Every element moves each counter that its siblings' tests would match, used or not.
+    const qIndex = bump(f.seen, `q ${n.name}`);
+    const lIndex = bump(f.seen, `l ${local}`);
+    const pIndex = inNs ? 0 : bump(f.seen, `p ${n.name}`);
+    const step = (key: string, test: string, index: number) =>
+      (f.counts.get(key) ?? 0) > 1 ? `${test}[${index}]` : test;
+    const path = `${f.parentPath}/${step(`q ${n.name}`, n.name, qIndex)}`;
+    let test: string;
+    if (inNs) test = step(`l ${local}`, `*[local-name()='${local}']`, lIndex);
+    else {
+      test = step(`p ${n.name}`, n.name, pIndex);
+      if (f.parentXpath === "" && n.name.charCodeAt(0) > 0x7f) test = `child::${test}`;
+    }
+    const xpath = `${f.parentXpath}/${test}`;
+    attributes += attrs.length;
+    depth = Math.max(depth, f.level);
+    const el: XmlTreeElement = {
+      kind: "element",
+      name: n.name,
+      attrs,
+      text: null,
+      children: [],
+      line: lineAt(n.start),
+      start: orig(n.start),
+      end: orig(n.end),
+      path,
+      xpath,
+    };
+    f.into.push(el);
+    if (n.children.every((c) => c.k === "text" || c.k === "cdata")) {
+      el.text = n.children
+        .map((c) => {
+          const raw = src.slice(c.start, c.end);
+          return c.k === "cdata" ? raw.slice(9, -3) : decodeRefs(raw);
+        })
+        .join("");
+    } else {
+      stack.push(frame(n.children, el.children, path, xpath, f.level + 1, childNs, childPrefixes));
+    }
+  }
+  return {
+    nodes: top,
+    error: null,
+    warnings: p.warnings,
+    elements: p.elements,
+    attributes,
+    depth,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
 // Files: bytes ⇄ text in the encoding the document declares
 
 export interface DecodedXml {

@@ -14,12 +14,46 @@
  */
 
 import {
+  UNICODE_TEXT,
+  asciiWidths,
+  codeWidths,
+  collectionCodes,
+  collectionText,
+  identityOrdering,
+  loadCollection,
+  unicodeCMap,
+} from "./_pdf-cid-collection.js";
+import { parseToUnicode } from "./_pdf-cmap.js";
+import { type DecodedStream, filtersLeft } from "./_pdf-filters.js";
+import {
+  type BaseEncoding,
+  type FontDecoding,
+  type LostReason,
+  NO_DECODING,
+  type ResolvedGlyph,
+  echoReadByNames,
+  echoesCodes,
+  namesAreCodes,
+  resolveGlyph,
+  winAnsiChar,
+} from "./_pdf-font-decode.js";
+import { familyTable } from "./_pdf-font-family.js";
+import type { InkFont, InkOf } from "./_pdf-font-ink.js";
+import {
+  type ProgramKind,
+  cidFontText,
+  cidGlyphNames,
+  simpleFontText,
+} from "./_pdf-font-program.js";
+import { fontPua } from "./_pdf-font-pua.js";
+import {
   type DecryptOptions,
   type PVal,
   type PageEntry,
   type PdfDocument,
   type PdfInflate,
   buildZip,
+  decodeContent,
   decodeStream,
   decodeStreamData,
   dictOf,
@@ -29,6 +63,7 @@ import {
   pageContent,
   pageRotation,
   parseDocument,
+  streamFilters,
 } from "./_pdf-lib.js";
 
 export type { DecryptOptions, PdfInflate, PdfDocument, ZipEntry } from "./_pdf-lib.js";
@@ -56,12 +91,129 @@ export interface GlyphRun {
   x: number;
   /** Advance width in the same units. Text mode only. */
   w?: number;
+  /**
+   * How far the pen moves from this glyph to the next one drawn: its width plus Tc, Tw and any
+   * TJ shift after it, times Tz; in the same units. Text mode only.
+   */
+  adv?: number;
+  /**
+   * Nothing tells which character the glyph is: `c` is U+FFFD, kept so that the word around it
+   * stays one word. Text mode only.
+   */
+  unmapped?: true;
+  /**
+   * A glyph of a marked-content span with /ActualText after its first one: the span's text is
+   * on the first glyph, this one carries "" and only its box. Text mode only.
+   */
+  spanned?: true;
+  /**
+   * The bottom and the top of the glyph's ink, in em, y up from its origin, when the font's
+   * metrics are known (`RenderOptions.glyphInk`). Text mode only.
+   */
+  ink?: readonly [number, number];
+  /**
+   * A glyph of a font that writes downward (`FontInfo.vertical`): where its pen really is in
+   * the run's text space, and its vertical advance (`h`, down from the pen). The run is laid
+   * out along x all the same: this place is for the test against the clip. Text mode only.
+   */
+  vert?: { x: number; y: number; h: number };
 }
 
 export type ImageSource =
   | { kind: "jpeg"; bytes: Uint8Array; alpha: AlphaChannel | null }
-  | { kind: "rgba"; width: number; height: number; data: Uint8Array }
+  | {
+      kind: "rgba";
+      width: number;
+      height: number;
+      data: Uint8Array;
+      /** Set for an image of one bit of grey: `data` is made from these rows when first read. */
+      oneBit?: OneBitRows;
+    }
   | { kind: "stencil"; width: number; height: number; bits: Uint8Array; color: string };
+
+/**
+ * The samples of an image of one bit of grey (a fax, a one-bit scan) as the PDF packs them:
+ * rows of `rowBytes` bytes, most significant bit first; a sample equal to `white` is white, the
+ * other black. A missing byte reads as 0.
+ */
+export interface OneBitRows {
+  rows: Uint8Array;
+  rowBytes: number;
+  white: 0 | 1;
+}
+
+/** The RGBA pixels of one-bit rows: the eight pixels of a byte copied from a table of 256. */
+function oneBitPixels(width: number, height: number, bits: OneBitRows): Uint8Array {
+  const out = new Uint8Array(width * height * 4);
+  const [zero, one] = bits.white === 1 ? [0, 255] : [255, 0];
+  const pixel = new Uint32Array(Uint8Array.of(zero, zero, zero, 255, one, one, one, 255).buffer);
+  const table = new Uint32Array(256 * 8);
+  for (let b = 0; b < 256; b++)
+    for (let k = 0; k < 8; k++) table[b * 8 + k] = pixel[(b >> (7 - k)) & 1];
+  const words = new Uint32Array(out.buffer);
+  const { rows, rowBytes } = bits;
+  const whole = width >> 3;
+  for (let y = 0; y < height; y++) {
+    const rowStart = y * rowBytes;
+    let at = y * width;
+    for (let i = 0; i < whole; i++, at += 8) {
+      const t = (rows[rowStart + i] ?? 0) * 8;
+      words[at] = table[t];
+      words[at + 1] = table[t + 1];
+      words[at + 2] = table[t + 2];
+      words[at + 3] = table[t + 3];
+      words[at + 4] = table[t + 4];
+      words[at + 5] = table[t + 5];
+      words[at + 6] = table[t + 6];
+      words[at + 7] = table[t + 7];
+    }
+    const t = (rows[rowStart + whole] ?? 0) * 8;
+    for (let k = 0; k < (width & 7); k++) words[at + k] = table[t + k];
+  }
+  return out;
+}
+
+/**
+ * An image of one bit of grey that keeps its packed rows: its RGBA pixels, 32 times the size,
+ * are made only when something reads `data` (drawing the page), not when the converter writes
+ * the rows into a one-bit PNG or drops the picture (a scan under its OCR text).
+ */
+function oneBitImage(width: number, height: number, bits: OneBitRows): ImageSource {
+  let pixels: Uint8Array | null = null;
+  return {
+    kind: "rgba",
+    width,
+    height,
+    oneBit: bits,
+    get data() {
+      pixels ??= oneBitPixels(width, height, bits);
+      return pixels;
+    },
+  };
+}
+
+/** Component `c` of 8-bit samples with `components` interleaved. */
+function oneComponent(data: Uint8Array, components: number, c: number): Uint8Array {
+  if (components === 1) return data;
+  const out = new Uint8Array(Math.floor(data.length / components));
+  for (let i = 0, at = c; i < out.length; i++, at += components) out[i] = data[at];
+  return out;
+}
+
+/** The one value every sample of one-bit rows has, or null when both occur. */
+export function uniformBit(width: number, height: number, bits: OneBitRows): 0 | 1 | null {
+  const { rows, rowBytes } = bits;
+  const whole = width >> 3;
+  const tail = width & 7 ? 0xff00 >> (width & 7) : 0;
+  const first = ((rows[0] ?? 0) >> 7) & 1;
+  const full = first ? 0xff : 0;
+  for (let y = 0; y < height; y++) {
+    const rowStart = y * rowBytes;
+    for (let i = 0; i < whole; i++) if ((rows[rowStart + i] ?? 0) !== full) return null;
+    if (tail && ((rows[rowStart + whole] ?? 0) & tail) !== (full & tail)) return null;
+  }
+  return first as 0 | 1;
+}
 
 export interface AlphaChannel {
   width: number;
@@ -100,13 +252,22 @@ export type RenderOp =
       glyphs: GlyphRun[];
       /** /BaseFont of the run's font, without the subset prefix. Text mode only. */
       fontName?: string;
+      /**
+       * The advance of the font's space, in the units of `GlyphRun.w`: from the code that reads
+       * as U+0020, else 0.55 of the median glyph width. Text mode only.
+       */
+      sw?: number;
       /** Invisible text (render mode 3 or 7), such as the OCR layer of a scan. Text mode only. */
       hidden?: boolean;
+      /** The font is monospaced (see `FontInfo.mono`). Text mode only. */
+      mono?: boolean;
       /**
        * Marked content the text belongs to: "12" for MCID 12 of the page, "8:12" for MCID 12 of
        * form object 8. Text mode only.
        */
       mark?: string;
+      /** The text is inside a pagination artifact (`Artifact`). Text mode only. */
+      artifact?: Pagination;
     }
   | {
       t: "image";
@@ -115,7 +276,27 @@ export type RenderOp =
       image: ImageSource;
       /** Object number of the image, so a picture drawn twice is recognised. Text mode only. */
       ref?: number;
+      /**
+       * Set while the image is not decoded (`RenderOptions.deferScans`): `image` is a stand-in of
+       * its size, and this decodes it (`resolveImages`), with the parts of the file found lost.
+       */
+      decode?: () => Promise<{ image: ImageSource | null; lost: number; partial: number }>;
     };
+
+/**
+ * What a pagination artifact (`/Artifact <</Type /Pagination …>> BDC`) says it is: a running head
+ * (`/Subtype /Header`, or attached to the top), a running foot (`/Footer`, or attached to the
+ * bottom), or furniture of the page that says neither.
+ */
+export type Pagination = "header" | "footer" | "page";
+
+/** Glyphs of one font lost for one reason (`LostReason`, _pdf-font-decode.ts). */
+export interface LostGlyphs {
+  /** /BaseFont without the subset tag; "" for a font that has none (Type 3). */
+  font: string;
+  reason: LostReason;
+  glyphs: number;
+}
 
 export interface RenderedPage {
   index: number;
@@ -129,8 +310,20 @@ export interface RenderedPage {
   lostParts: number;
   /** Glyphs whose code maps to no character (text mode only). */
   lostGlyphs?: number;
+  /** Those glyphs by font and reason, largest count first (text mode only). */
+  lostBy?: LostGlyphs[];
+  /**
+   * Glyphs of symbol and icon fonts kept at the private-use value their font draws them at
+   * (`resolveGlyph`'s source "private"; text mode only): no character, shown only in that font.
+   */
+  symbolGlyphs?: number;
   /** Images in a compression this reader cannot decode (text mode only). */
   skippedImages?: number;
+  /**
+   * Images drawn from damaged data, part of them missing: rows past the end of their samples, or
+   * a JPEG 2000 picture whose decoding stopped (text mode only).
+   */
+  partialImages?: number;
 }
 
 /** What {@link renderPage} collects beyond a plain picture of the page. */
@@ -142,12 +335,131 @@ export interface RenderOptions {
   text?: boolean;
   /** Set to false to leave images undecoded and out of the display list. */
   images?: boolean;
-  /** Unicode for a glyph name the built-in short list does not know. */
-  glyphName?: (name: string) => string | null;
-  /** Character for a code of a font that says nothing about its encoding. */
+  /** Character for a code of a font that names no encoding (TeX's fonts, by their name). */
   builtinEncoding?: (fontName: string) => Map<number, string> | null;
+  /** The glyph names of that encoding, code by code. */
+  builtinNames?: (fontName: string) => readonly string[] | null;
+  /**
+   * The ink boxes of a font's glyphs by code (bottom and top, em, y up from the origin), from what
+   * the font's dictionary, descriptor and program give, for fonts whose ink is not where text's
+   * is (TeX's math extension font hangs from its origin). Text mode only.
+   */
+  glyphInk?: (font: InkFont) => InkOf | null;
   /** Pass the same map for every page of a document and each font is read only once. */
   fontCache?: Map<object, unknown>;
+  /**
+   * What each image stream was found to hold (`ImageMemo`). Pass the same memo for every page of
+   * a document and a picture drawn on many pages, or many times on one, is decoded once.
+   */
+  imageMemo?: ImageMemo;
+  /**
+   * Text mode: an image (not a mask) whose box covers more than half the page is left undecoded,
+   * a stand-in in its place (`RenderOp.decode`), for the caller to decode with `resolveImages`
+   * once it knows whether the page needs it: the scan under an OCR layer is not used.
+   */
+  deferScans?: boolean;
+}
+
+/**
+ * The share of its rows an image cut short must hold to be drawn: under half, most of it would
+ * be the black (or, in CMYK, white) of the rows that are not there; it is skipped and counted.
+ */
+export const PARTIAL_MIN_ROWS = 0.5;
+
+/** The stand-in of an image not decoded yet: no pixel of it is opaque, so it paints nothing. */
+const standIn = (width: number, height: number): ImageSource => ({
+  kind: "rgba",
+  width,
+  height,
+  data: new Uint8Array(4),
+});
+
+/**
+ * Decodes the images of a page left undecoded (`RenderOptions.deferScans`) for which `wanted`
+ * holds; an image that cannot be decoded leaves the page, counted in `skippedImages`, and one
+ * drawn from damaged data is counted in `partialImages`, as rendering it at once would have done.
+ */
+export async function resolveImages(
+  page: RenderedPage,
+  wanted: (standIn: ImageSource) => boolean = () => true,
+): Promise<void> {
+  if (!page.ops.some((op) => op.t === "image" && op.decode && wanted(op.image))) return;
+  const ops: RenderOp[] = [];
+  for (const op of page.ops) {
+    if (op.t === "image" && op.decode && wanted(op.image)) {
+      const { image, lost, partial } = await op.decode();
+      op.decode = undefined;
+      page.lostParts += lost;
+      if (partial > 0) page.partialImages = (page.partialImages ?? 0) + partial;
+      if (!image) {
+        page.skippedImages = (page.skippedImages ?? 0) + 1;
+        continue;
+      }
+      op.image = image;
+    }
+    ops.push(op);
+  }
+  // In place: a page turned by `textFrame` shares the list.
+  page.ops.length = 0;
+  for (const op of ops) page.ops.push(op);
+}
+
+/** The decoded bytes of an image stream: its samples, or a JPEG's file. */
+interface ImageBytes {
+  data: Uint8Array;
+  jpeg: boolean;
+  /** A JPEG 2000 picture: 8-bit samples of its own size and components (`DecodedStream.jpx`). */
+  jpx?: DecodedStream["jpx"];
+}
+
+/**
+ * The verdict of each image stream of a document, kept by the stream: null when it cannot be
+ * decoded (its filters end in JBIG2, or its data is broken), else its bytes.
+ * Bytes that are the stream's own data (no filter, or a JPEG's file) cost nothing and are always
+ * kept; decoded bytes are kept when they are small (`ImageMemo.ITEM_BYTES`) and the memo is
+ * under its budget (`ImageMemo.BUDGET_BYTES`). A picture drawn many times is inflated once:
+ * nist-sp1010 p79 draws 321 image masks 104,581 times. JPEG 2000 samples cost far more to
+ * decode than to keep (a second a picture of a few million pixels), so they are kept whatever
+ * their size, under a budget of their own (`ImageMemo.JPX_BUDGET_BYTES`): a page whose figures
+ * are drawn again, or a picture on many pages, is not decoded again.
+ */
+export class ImageMemo {
+  /** Bytes of one decoded image kept at most. */
+  static readonly ITEM_BYTES = 64 * 1024;
+  /** Decoded bytes kept at most in all. */
+  static readonly BUDGET_BYTES = 16 * 1024 * 1024;
+  /** Decoded JPEG 2000 samples kept at most in all. */
+  static readonly JPX_BUDGET_BYTES = 64 * 1024 * 1024;
+  private readonly known = new WeakMap<object, ImageBytes | null>();
+  private bytes = 0;
+  private jpxBytes = 0;
+
+  /** What is known of a stream: undefined when it was never seen or not kept. */
+  get(stream: object): ImageBytes | null | undefined {
+    return this.known.get(stream);
+  }
+
+  /** Records a stream's verdict; decoded bytes only while they fit. */
+  set(stream: { raw: Uint8Array }, found: ImageBytes | null): void {
+    if (!found) {
+      this.known.set(stream, null);
+      return;
+    }
+    if (found.data.buffer === stream.raw.buffer) {
+      this.known.set(stream, found);
+      return;
+    }
+    const size = found.data.byteLength;
+    if (found.jpx) {
+      if (this.jpxBytes + size > ImageMemo.JPX_BUDGET_BYTES) return;
+      this.known.set(stream, found);
+      this.jpxBytes += size;
+      return;
+    }
+    if (size > ImageMemo.ITEM_BYTES || this.bytes + size > ImageMemo.BUDGET_BYTES) return;
+    this.known.set(stream, found);
+    this.bytes += size;
+  }
 }
 
 export interface Viewport {
@@ -178,6 +490,30 @@ function mul(a: Matrix, b: Matrix): Matrix {
     a[4] * b[0] + a[5] * b[2] + b[4],
     a[4] * b[1] + a[5] * b[3] + b[5],
   ];
+}
+
+/**
+ * A path built under the matrix `from`, under `to` instead: each point taken back to user space
+ * and out again. A matrix that cannot be inverted leaves the path as it is.
+ */
+function remapPath(path: PathCmd[], from: Matrix, to: Matrix): PathCmd[] {
+  const det = from[0] * from[3] - from[1] * from[2];
+  if (!det || !Number.isFinite(det)) return path;
+  const inverse: Matrix = [
+    from[3] / det,
+    -from[1] / det,
+    -from[2] / det,
+    from[0] / det,
+    (from[2] * from[5] - from[3] * from[4]) / det,
+    (from[1] * from[4] - from[0] * from[5]) / det,
+  ];
+  const m = mul(inverse, to);
+  return path.map((cmd): PathCmd => {
+    if (cmd.c === "h") return cmd;
+    const p = cmd.p.slice();
+    for (let i = 0; i < p.length; i += 2) [p[i], p[i + 1]] = apply(m, p[i], p[i + 1]);
+    return { ...cmd, p } as PathCmd;
+  });
 }
 
 function apply(m: Matrix, x: number, y: number): [number, number] {
@@ -278,6 +614,136 @@ function latin1(bytes: Uint8Array, start: number, end: number): string {
   let s = "";
   for (let i = start; i < end; i++) s += String.fromCharCode(bytes[i]);
   return s;
+}
+
+/** Powers of ten a double holds exactly, by exponent: 10^0 to 10^15 (`numberAt`). */
+const EXACT_TENS = Array.from({ length: 16 }, (_, k) => 10 ** k);
+
+/**
+ * The number written in bytes[start, end) as `Number.parseFloat` reads that text (NaN when it
+ * reads none). A sign, then at most 15 digits with at most one point among them, is read from the
+ * bytes: the digits make an integer below 2^53, held exactly, and its quotient by an exact power of
+ * ten is rounded once, to the nearest double, which is what parseFloat gives. Any other text (an
+ * exponent, a second point or sign, more digits) is read by parseFloat itself.
+ */
+function numberAt(bytes: Uint8Array, start: number, end: number): number {
+  let i = start;
+  const negative = bytes[i] === 0x2d;
+  if (negative || bytes[i] === 0x2b) i++;
+  let digits = 0;
+  let value = 0;
+  // Digits after the point; -1 before a point is read.
+  let fraction = -1;
+  for (; i < end; i++) {
+    const c = bytes[i];
+    if (c >= 0x30 && c <= 0x39) {
+      value = value * 10 + (c - 0x30);
+      digits++;
+      if (fraction >= 0) fraction++;
+    } else if (c === 0x2e && fraction < 0) fraction = 0;
+    else return Number.parseFloat(latin1(bytes, start, end));
+  }
+  if (digits === 0 || digits > 15) return Number.parseFloat(latin1(bytes, start, end));
+  const read = fraction > 0 ? value / EXACT_TENS[fraction] : value;
+  return negative ? -read : read;
+}
+
+/**
+ * The content operators by their bytes (`opKey`): an operator read is given as one of these
+ * strings instead of a string made for each.
+ */
+const OPERATORS = new Map(
+  [
+    "b",
+    "B",
+    "b*",
+    "B*",
+    "BDC",
+    "BI",
+    "BMC",
+    "BT",
+    "BX",
+    "c",
+    "cm",
+    "cs",
+    "CS",
+    "d",
+    "d0",
+    "d1",
+    "Do",
+    "DP",
+    "EI",
+    "EMC",
+    "ET",
+    "EX",
+    "f",
+    "F",
+    "f*",
+    "g",
+    "G",
+    "gs",
+    "h",
+    "i",
+    "ID",
+    "j",
+    "J",
+    "k",
+    "K",
+    "l",
+    "m",
+    "M",
+    "MP",
+    "n",
+    "q",
+    "Q",
+    "re",
+    "rg",
+    "RG",
+    "ri",
+    "s",
+    "S",
+    "sc",
+    "SC",
+    "scn",
+    "SCN",
+    "sh",
+    "T*",
+    "Tc",
+    "Td",
+    "TD",
+    "Tf",
+    "Tj",
+    "TJ",
+    "TL",
+    "Tm",
+    "Tr",
+    "Ts",
+    "Tw",
+    "Tz",
+    "v",
+    "w",
+    "W",
+    "W*",
+    "y",
+    "'",
+    '"',
+  ].map((op) => [
+    opKey(
+      Uint8Array.from(op, (ch) => ch.charCodeAt(0)),
+      0,
+      op.length,
+    ),
+    op,
+  ]),
+);
+
+/** A number for the bytes of an operator of one to three bytes; -1 for a longer one. */
+function opKey(bytes: Uint8Array, start: number, end: number): number {
+  const n = end - start;
+  if (n < 1 || n > 3) return -1;
+  let key = n;
+  for (let i = start; i < end; i++) key = key * 256 + bytes[i];
+  return key;
 }
 
 function hexVal(c: number): number {
@@ -423,7 +889,7 @@ class ContentLexer {
           break;
         this.pos++;
       }
-      const parsed = Number.parseFloat(latin1(this.buf, start, this.pos));
+      const parsed = numberAt(this.buf, start, this.pos);
       return { t: "num", v: Number.isFinite(parsed) ? parsed : 0 };
     }
 
@@ -437,7 +903,8 @@ class ContentLexer {
       this.pos++;
       return { t: "other" };
     }
-    return { t: "op", v: latin1(this.buf, start, this.pos) };
+    const op = OPERATORS.get(opKey(this.buf, start, this.pos));
+    return { t: "op", v: op ?? latin1(this.buf, start, this.pos) };
   }
 
   array(): Tok[] {
@@ -573,8 +1040,8 @@ interface FontInfo {
   weight: string;
   style: string;
   twoByte: boolean;
-  toUnicode: Map<number, string> | null;
-  differences: Map<number, string> | null;
+  /** How the font's codes become text (see _pdf-font-decode.ts). */
+  decoding: FontDecoding;
   widths: Map<number, number>;
   defaultWidth: number;
   fallbackWidths: number[];
@@ -582,12 +1049,26 @@ interface FontInfo {
   skip: boolean;
   /** /BaseFont without the subset prefix. */
   name: string;
-  /** Symbol, Wingdings and similar: codes are pictures, not letters. */
-  symbolic: boolean;
-  macRoman: boolean;
   /** Type 3 widths are in glyph space; this brings them to the usual 1/1000 em. */
   widthScale: number;
-  builtin: Map<number, string> | null;
+  /** Advance of the font's space in 1/1000 em, found on first use (text mode). */
+  spaceWidth?: number;
+  /** Every glyph has the same advance (`monospaced`). */
+  mono: boolean;
+  /** Ink boxes by code (`RenderOptions.glyphInk`), text mode only; null when not known. */
+  ink: InkOf | null;
+  /** The font writes downward (`verticalMetrics`); null for a font that writes across. */
+  vertical: VerticalMetrics | null;
+}
+
+/**
+ * The advances of a font that writes downward (a composite font under a `-V` CMap, or one whose
+ * CMap says /WMode 1), in 1/1000 em, negative down (PDF 32000-1, 9.7.4.3): /DW2's second
+ * number, 1000 down by default, and /W2's by CID under Identity-V, where codes are CIDs.
+ */
+interface VerticalMetrics {
+  dw: number;
+  byCode: Map<number, number> | null;
 }
 
 const DEFAULT_FONT: FontInfo = {
@@ -595,18 +1076,25 @@ const DEFAULT_FONT: FontInfo = {
   weight: "normal",
   style: "normal",
   twoByte: false,
-  toUnicode: null,
-  differences: null,
+  decoding: NO_DECODING,
   widths: new Map(),
   defaultWidth: 500,
   fallbackWidths: HELVETICA_WIDTHS,
   skip: false,
   name: "Helvetica",
-  symbolic: false,
-  macRoman: false,
   widthScale: 1,
-  builtin: null,
+  spaceWidth: undefined,
+  mono: false,
+  ink: null,
+  vertical: null,
 };
+
+/** A slant word at the end of a font's name, after a weight word or a separator. */
+const SLANT_AFTER_WEIGHT =
+  /(?:[-_,+ ]|bold|black|heavy|semibold|demi|medium|medi|light|regular|regu|book|thin|roman)(?:ital|it|kursiv|slanted|inclined)$/;
+
+/** Mathematics fonts by name: TeX's, the AMS's, STIX and OpenType math faces. */
+const MATH_FONT_NAME = /math|^cm(?:mi|sy|ex)\d|^ms(?:am|bm)\d|^eu(?:fm|ex|sm)\d|^rsfs|^stix/;
 
 function classifyFont(baseFont: string, flags: number, italicAngle: number) {
   const name = baseFont.replace(/^[A-Z]{6}\+/, "");
@@ -630,172 +1118,81 @@ function classifyFont(baseFont: string, flags: number, italicAngle: number) {
     (flags & 0x40000) !== 0
       ? "bold"
       : "normal";
+  const skip = /symbol|dingbat|wingding|webding|fontawesome|glyphicon|icomoon/.test(lower);
+  // Abbreviated slants too: EUAlbertina-ReguItal, NimbusRomNo9L-MediItal, MinionPro-BoldIt,
+  // XCharter-Slanted; a slant after a weight word or a separator. The Italic flag counts for a
+  // text font only: symbol and mathematics fonts set it on upright glyphs too.
   const style =
-    /italic|oblique|-(bd|blk|hv|md|lt)?(it|obl)$|^cmti|^cmsl|^cmmi/.test(lower) || italicAngle !== 0
+    /italic|oblique|ital$|-(bd|blk|hv|md|lt)?(it|obl)$|^cmti|^cmsl|^cmmi/.test(lower) ||
+    SLANT_AFTER_WEIGHT.test(lower) ||
+    italicAngle !== 0 ||
+    ((flags & 0x40) !== 0 && !skip && !MATH_FONT_NAME.test(lower))
       ? "italic"
       : "normal";
-  const skip = /symbol|dingbat|wingding|webding|fontawesome|glyphicon|icomoon/.test(lower);
 
   return { family, weight, style, fallbackWidths, skip };
 }
 
-// WinAnsiEncoding (CP1252): 0x20–0x7E and 0xA0–0xFF are identity; only 0x80–0x9F needs a table.
-const CP1252_HIGH: Record<number, number> = {
-  128: 0x20ac,
-  130: 0x201a,
-  131: 0x0192,
-  132: 0x201e,
-  133: 0x2026,
-  134: 0x2020,
-  135: 0x2021,
-  136: 0x02c6,
-  137: 0x2030,
-  138: 0x0160,
-  139: 0x2039,
-  140: 0x0152,
-  142: 0x017d,
-  145: 0x2018,
-  146: 0x2019,
-  147: 0x201c,
-  148: 0x201d,
-  149: 0x2022,
-  150: 0x2013,
-  151: 0x2014,
-  152: 0x02dc,
-  153: 0x2122,
-  154: 0x0161,
-  155: 0x203a,
-  156: 0x0153,
-  158: 0x017e,
-  159: 0x0178,
-};
+/**
+ * More codes than a proportional font may give one advance: its ten digits often have one
+ * (tabular figures). Measured on the 1,104 fonts of the 73 benchmark PDFs: the proportional fonts
+ * whose advances are all equal have at most 10 codes with a width, every one of them the digits
+ * (CMR8, LMRoman10-Bold); the monospaced ones without the FixedPitch flag have 27 or more (SFTT1000,
+ * CMTT9–12, NimbusMonL, t1xtt).
+ */
+export const MONO_MIN_CODES = 11;
 
-function winAnsiChar(code: number): string {
-  if (code === 0) return "";
-  if (code >= 0x20 && code <= 0x7e) return String.fromCharCode(code);
-  if (code >= 0x80 && code <= 0x9f) {
-    const u = CP1252_HIGH[code];
-    return u ? String.fromCharCode(u) : "";
+/** The Standard 14 Courier faces: monospaced by definition, with no widths of their own. */
+const STANDARD_COURIER = /^Courier(-Bold|-Oblique|-BoldOblique)?$/;
+
+/**
+ * Whether a font is monospaced, from the font and not its name: the
+ * descriptor's FixedPitch flag, one advance for `MONO_MIN_CODES` codes or more, or a
+ * Standard 14 Courier that carries no widths.
+ */
+export function monospaced(name: string, flags: number, widths: Map<number, number>): boolean {
+  if ((flags & 1) !== 0) return true;
+  let advance = 0;
+  let codes = 0;
+  for (const w of widths.values()) {
+    if (!(w > 0)) continue;
+    const r = Math.round(w);
+    if (codes > 0 && r !== advance) return false;
+    advance = r;
+    codes++;
   }
-  if (code >= 0xa0 && code <= 0xff) return String.fromCharCode(code);
-  return "";
+  if (codes >= MONO_MIN_CODES) return true;
+  return codes === 0 && STANDARD_COURIER.test(name);
 }
 
-/** MacRomanEncoding, codes 0x80-0xFF (older macOS and InDesign exports). */
-const MAC_ROMAN_HIGH =
-  "ÄÅÇÉÑÖÜáàâäãåçéèêëíìîïñóòôöõúùûü†°¢£§•¶ß®©™´¨≠ÆØ∞±≤≥¥µ∂∑∏π∫ªºΩæø" +
-  "¿¡¬√ƒ≈∆«»… ÀÃÕŒœ–—“”‘’÷◊ÿŸ⁄€‹›ﬁﬂ‡·‚„‰ÂÊÁËÈÍÎÏÌÓÔ�ÒÚÛÙıˆ˜¯˘˙˚¸˝˛ˇ";
-
-/** Bullets as Symbol and Wingdings number them; Word writes these for its default lists. */
-const SYMBOL_BULLETS: Record<number, string> = {
-  108: "●",
-  110: "■",
-  113: "❑",
-  117: "◆",
-  118: "❖",
-  159: "•",
-  167: "▪",
-  168: "◻",
-  183: "•",
-  216: "➢",
-  224: "→",
-  252: "✓",
-};
-
-/** The handful of glyph names worth resolving without shipping the full Adobe glyph list. */
-const GLYPH_NAMES: Record<string, string> = {
-  space: " ",
-  quotesingle: "'",
-  quotedbl: '"',
-  quoteleft: "‘",
-  quoteright: "’",
-  quotedblleft: "“",
-  quotedblright: "”",
-  endash: "–",
-  emdash: "—",
-  bullet: "•",
-  ellipsis: "…",
-  fi: "ﬁ",
-  fl: "ﬂ",
-  hyphen: "-",
-  periodcentered: "·",
-  degree: "°",
-  minus: "−",
-  trademark: "™",
-  copyright: "©",
-  registered: "®",
-  euro: "€",
-  dagger: "†",
-};
-
-function glyphNameToChar(name: string): string | null {
-  if (GLYPH_NAMES[name]) return GLYPH_NAMES[name];
-  if (name.length === 1) return name;
-  const uni = name.match(/^uni([0-9A-Fa-f]{4})$/);
-  if (uni) return String.fromCharCode(Number.parseInt(uni[1], 16));
-  const u = name.match(/^u([0-9A-Fa-f]{4,6})$/);
-  if (u) return String.fromCodePoint(Number.parseInt(u[1], 16));
-  return null;
-}
-
-function parseHexCode(hex: string): number {
-  return Number.parseInt(hex, 16);
-}
-
-function utf16beToString(hex: string): string {
-  let s = "";
-  for (let i = 0; i + 4 <= hex.length; i += 4) {
-    s += String.fromCharCode(Number.parseInt(hex.slice(i, i + 4), 16));
+/**
+ * Whether the codes of a font need its embedded program to be read: some code it has a width
+ * for is explained neither by ToUnicode, nor by a glyph name, nor by a built-in table, and the
+ * font's own encoding is in force (it names no base encoding, or it is a symbol font, whose
+ * codes the base encoding does not describe). A font read by the table of its family needs none.
+ */
+function needsProgram(
+  decoding: FontDecoding,
+  widths: Map<number, number>,
+  encodingName: string | null | undefined,
+  flags: number,
+  symbolName: boolean,
+): boolean {
+  const symbolic = (flags & 4) !== 0 || symbolName;
+  if (decoding.family || (!decoding.twoByte && encodingName && !symbolic)) return false;
+  if (!decoding.toUnicode && !decoding.collection && !decoding.differences && !decoding.builtin)
+    return true;
+  for (const [code, w] of widths) {
+    if (w <= 0) continue;
+    const r = resolveGlyph(decoding, code);
+    if (r.source === "none" || (r.source === "base" && symbolic)) return true;
   }
-  if (s === "" && hex.length >= 2)
-    s = String.fromCharCode(Number.parseInt(hex.slice(0, 4).padEnd(4, "0"), 16));
-  return s;
+  // Without widths (a composite font set entirely in its default width) nothing tells.
+  return widths.size === 0 && !decoding.toUnicode;
 }
 
 /** Font subtypes whose codes are one byte, whatever their ToUnicode map looks like. */
 const SIMPLE_FONT = new Set(["TrueType", "Type1", "MMType1", "Type3"]);
-
-function parseToUnicode(text: string): { map: Map<number, string>; twoByte: boolean } {
-  const map = new Map<number, string>();
-  let twoByte = false;
-
-  const csr = text.match(/begincodespacerange([\s\S]*?)endcodespacerange/);
-  if (csr) {
-    const m = csr[1].match(/<([0-9A-Fa-f]+)>/);
-    if (m && m[1].length >= 4) twoByte = true;
-  }
-
-  const hex = /<([0-9A-Fa-f]+)>/g;
-  for (const block of text.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
-    const nums = [...block[1].matchAll(hex)].map((x) => x[1]);
-    for (let i = 0; i + 1 < nums.length; i += 2) {
-      if (nums[i].length >= 4) twoByte = true;
-      map.set(parseHexCode(nums[i]), utf16beToString(nums[i + 1]));
-    }
-  }
-  for (const block of text.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
-    const re = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:<([0-9A-Fa-f]+)>|\[([\s\S]*?)\])/g;
-    let e: RegExpExecArray | null = re.exec(block[1]);
-    while (e !== null) {
-      const lo = parseHexCode(e[1]);
-      const hi = parseHexCode(e[2]);
-      if (e[1].length >= 4) twoByte = true;
-      if (e[3] !== undefined) {
-        const base = e[3];
-        for (let code = lo, k = 0; code <= hi && k < 65536; code++, k++) {
-          const val = (parseHexCode(base) + k).toString(16).padStart(base.length, "0");
-          map.set(code, utf16beToString(val));
-        }
-      } else if (e[4] !== undefined) {
-        const items = [...e[4].matchAll(hex)].map((x) => x[1]);
-        for (let k = 0; k < items.length && lo + k <= hi; k++)
-          map.set(lo + k, utf16beToString(items[k]));
-      }
-      e = re.exec(block[1]);
-    }
-  }
-  return { map, twoByte };
-}
 
 /* ------------------------------------------------------------------ *
  * Renderer
@@ -824,6 +1221,49 @@ interface GState {
   renderMode: number;
 }
 
+/**
+ * A font without a space glyph spaces words by about this share of its median glyph width
+ * (Times: space 250, median letter about 450).
+ */
+const NO_SPACE_SHARE = 0.55;
+
+function* range(n: number): Generator<number> {
+  for (let i = 0; i < n; i++) yield i;
+}
+
+/** A marked-content sequence with /ActualText: its text replaces that of the glyphs inside. */
+interface ActualSpan {
+  text: string;
+  /** Its first glyph has been drawn and carries the text. */
+  started: boolean;
+}
+
+/** What a pagination artifact is, from its subtype, else the edges it is attached to. */
+function paginationOf(subtype: string, attached: readonly string[]): Pagination {
+  if (subtype === "Header") return "header";
+  if (subtype === "Footer") return "footer";
+  if (attached.includes("Top") && !attached.includes("Bottom")) return "header";
+  if (attached.includes("Bottom") && !attached.includes("Top")) return "footer";
+  return "page";
+}
+
+/** Text of a glyph nothing explains (see `GlyphRun.unmapped`). */
+const UNMAPPED = "\uFFFD";
+
+/** A PDF text string: UTF-16BE after a byte order mark, UTF-8 after its mark, else PDFDocEncoding. */
+function textString(bytes: Uint8Array): string {
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) {
+    let s = "";
+    for (let i = 2; i + 1 < bytes.length; i += 2)
+      s += String.fromCharCode((bytes[i] << 8) | bytes[i + 1]);
+    return s;
+  }
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf)
+    return new TextDecoder().decode(bytes.subarray(3));
+  // PDFDocEncoding matches Latin-1 for the printable characters that matter here.
+  return latin1(bytes, 0, bytes.length);
+}
+
 function cloneState(s: GState): GState {
   return { ...s, dash: [...s.dash] };
 }
@@ -836,12 +1276,27 @@ class PageRenderer {
   private inflate: PdfInflate;
   /** Keyed by the font's dictionary: two forms may use one resource name for two fonts. */
   private fontCache: Map<object, unknown>;
+  private images: ImageMemo;
   private truncated = false;
   lostGlyphs = 0;
+  /** The lost glyphs by font and reason, keyed "reason font". */
+  lostBy = new Map<string, LostGlyphs>();
+  /** Glyphs kept at a symbol font's private-use value (`RenderedPage.symbolGlyphs`). */
+  symbolGlyphs = 0;
   skippedImages = 0;
+  /** Images drawn with part of their data missing (`RenderedPage.partialImages`). */
+  partialImages = 0;
   lostParts = 0;
+  /** The area of the page's box (`RenderOptions.deferScans`). */
+  pageArea = 0;
   /** Marked content around the current operator, innermost last. */
   private marks: string[] = [];
+  /** The /ActualText of each open marked-content sequence (null without one), innermost last. */
+  private spans: Array<ActualSpan | null> = [];
+  /** The pagination artifact each open marked-content sequence is in (null for none). */
+  private artifacts: Array<Pagination | null> = [];
+  /** What each code of a font reads as, once per font: a font's decoding is fixed once loaded. */
+  private resolved = new WeakMap<FontInfo, Map<number, ResolvedGlyph>>();
   /** Object number of the form being run; 0 on the page itself. */
   private formNumber = 0;
 
@@ -853,6 +1308,7 @@ class PageRenderer {
     this.objects = doc.objects;
     this.inflate = inflate;
     this.fontCache = options.fontCache ?? new Map();
+    this.images = options.imageMemo ?? new ImageMemo();
   }
 
   private resolve(v: PVal | undefined): PVal | undefined {
@@ -960,10 +1416,12 @@ class PageRenderer {
     const descriptor = dictOf(this.resolve(metricsSource.v.get("FontDescriptor")));
     const flags = intOf(descriptor, "Flags") ?? 0;
     const italicAngle = this.numOf(descriptor, "ItalicAngle", 0);
-    const baseName = nameOf(font, "BaseFont") ?? nameOf(metricsSource, "BaseFont") ?? "Helvetica";
+    const ownName = nameOf(font, "BaseFont") ?? nameOf(metricsSource, "BaseFont");
+    const baseName = ownName ?? "Helvetica";
     const classified = classifyFont(baseName, flags, italicAngle);
 
     let toUnicode: Map<number, string> | null = null;
+    let unknown: Set<number> | null = null;
     let twoByte = isType0;
     const tu = this.resolve(font.v.get("ToUnicode"));
     if (tu?.k === "stream") {
@@ -971,6 +1429,7 @@ class PageRenderer {
       if (data) {
         try {
           const parsed = parseToUnicode(latin1(data, 0, data.length));
+          if (parsed.unknown.size > 0) unknown = parsed.unknown;
           if (parsed.map.size > 0) {
             toUnicode = parsed.map;
             // Only composite fonts have two-byte codes; some writers pad a simple font's CMap.
@@ -996,6 +1455,8 @@ class PageRenderer {
         else if (el?.k === "name") differences.set(code++, el.v);
       }
     }
+    // A map that echoes the codes is read by the glyph names it contradicts.
+    if (!isType0) toUnicode = echoReadByNames(toUnicode, differences);
 
     const widths = new Map<number, number>();
     let defaultWidth = this.numOf(descriptor, "MissingWidth", 0);
@@ -1039,57 +1500,286 @@ class PageRenderer {
       }
     }
 
+    // A CJK font with no ToUnicode map is read by the collection its CIDs are of; under a
+    // Unicode CMap (of any collection) its codes are characters, and its widths, given by CID,
+    // move to them: through Adobe-Japan1's table, else for the ASCII codes alone.
+    const codes =
+      isType0 && !toUnicode ? collectionCodes(font, descendant, (v) => this.resolve(v)) : null;
+    const collection = codes ? await loadCollection(codes.collection) : null;
+    const unicode = isType0 && !toUnicode && unicodeCMap(font, (v) => this.resolve(v));
+    if (unicode) {
+      const byCode =
+        codes?.codes === "utf16" && collection
+          ? codeWidths(widths, collection)
+          : asciiWidths(widths);
+      widths.clear();
+      for (const [code, w] of byCode) widths.set(code, w);
+    }
+
     const fontMatrix = this.resolve(font.v.get("FontMatrix"));
     const matrixX = fontMatrix?.k === "arr" ? this.resolve(fontMatrix.v[0]) : undefined;
     const encodingName = encoding?.k === "name" ? encoding.v : nameOf(encDict, "BaseEncoding");
+    const name = baseName.replace(/^[A-Z]{6}\+/, "");
+    // Icon and symbol fonts draw pictures at their codes; Type 3 codes are whatever the producer
+    // chose. Neither falls back to a text encoding. A font flagged nonsymbolic that names its base
+    // encoding has its codes there whatever its name (PDF 32000-1, 9.6.6.1; Word's subsets of
+    // Segoe UI Symbol under WinAnsiEncoding, egusphere-2026-5299).
+    const nonsymbolic = !!encodingName && (flags & 4) === 0 && (flags & 32) !== 0;
+    const base: BaseEncoding =
+      classified.skip && !nonsymbolic
+        ? "symbol"
+        : subtype === "Type3"
+          ? "none"
+          : encodingName === "MacRomanEncoding"
+            ? "mac"
+            : encodingName === "StandardEncoding"
+              ? "standard"
+              : "win";
 
     const info: FontInfo = {
       family: classified.family,
       weight: classified.weight,
       style: classified.style,
       twoByte,
-      toUnicode,
-      differences,
+      decoding: {
+        twoByte,
+        toUnicode,
+        unknown,
+        collection: unicode
+          ? UNICODE_TEXT
+          : codes && collection
+            ? collectionText(codes.codes, collection)
+            : null,
+        pua: fontPua(name),
+        family: twoByte ? null : familyTable(name),
+        differences,
+        // A font that names its base encoding has given up its own (PDF 32000-1, 9.6.6.2).
+        builtin: encodingName ? null : (this.options.builtinEncoding?.(name) ?? null),
+        embedded: null,
+        byName: differences ? (this.options.builtinEncoding?.(name) ?? null) : null,
+        ownNames: differences ? (this.options.builtinNames?.(name) ?? null) : null,
+        base,
+        name: ownName ? name : "",
+        // A Type 3 font's widths are in glyph space: its matrix brings them to em.
+        numbered:
+          subtype === "Type3" &&
+          namesAreCodes(differences, toUnicode, (code) => {
+            const w = widths.get(code);
+            return w === undefined || matrixX?.k !== "num" ? undefined : w * Math.abs(matrixX.v);
+          }),
+      },
       widths,
       defaultWidth: defaultWidth || (isType0 ? 1000 : 0),
       fallbackWidths: classified.fallbackWidths,
       skip: classified.skip || subtype === "Type3",
-      name: baseName.replace(/^[A-Z]{6}\+/, ""),
-      symbolic: classified.skip,
-      macRoman: encodingName === "MacRomanEncoding",
+      name,
       widthScale: subtype === "Type3" && matrixX?.k === "num" ? Math.abs(matrixX.v) * 1000 : 1,
-      builtin:
-        toUnicode || encoding || !descriptor
-          ? null
-          : (this.options.builtinEncoding?.(baseName.replace(/^[A-Z]{6}\+/, "")) ?? null),
+      // There from the start (found on first use): fonts of one shape keep showText fast.
+      spaceWidth: undefined,
+      mono: monospaced(name, flags, widths),
+      ink: null,
+      vertical: null,
     };
+    if (this.options.text) {
+      if (isType0) info.vertical = await this.verticalMetrics(encoding, descendant);
+      const program = descriptor ? await this.fontProgram(descriptor) : null;
+      const needs =
+        program !== null &&
+        needsProgram(info.decoding, widths, encodingName, flags, classified.skip);
+      // A composite TrueType font's CIDToGIDMap, decoded once for the text and the ink.
+      const cidToGid =
+        (needs || this.options.glyphInk) && program?.kind === "truetype" && descendant
+          ? await this.cidToGid(descendant)
+          : null;
+      if (program && needs)
+        info.decoding.embedded = this.programText(program, info.decoding, cidToGid);
+      // A composite font's map that echoes its CIDs is read by the names its program gives them.
+      if (program && descendant && toUnicode && echoesCodes(toUnicode)) {
+        const glyphMap =
+          cidToGid ?? (program.kind === "truetype" ? await this.cidToGid(descendant) : null);
+        const names = cidGlyphNames(program.kind, program.data, glyphMap, toUnicode.keys());
+        info.decoding.toUnicode = echoReadByNames(toUnicode, names);
+      }
+      // CIDs that are glyph numbers of a program that names none of them: what nothing reads is
+      // lost as such.
+      info.decoding.glyphIds =
+        isType0 &&
+        program !== null &&
+        !info.decoding.toUnicode &&
+        !info.decoding.collection &&
+        (info.decoding.embedded?.size ?? 0) === 0 &&
+        identityOrdering(descendant, (v) => this.resolve(v));
+      const bbox = this.resolve(descriptor?.v.get("FontBBox"));
+      info.ink =
+        this.options.glyphInk?.({
+          name,
+          subtype: subtype ?? null,
+          bbox:
+            bbox?.k === "arr"
+              ? bbox.v.map((v) => {
+                  const n = this.resolve(v);
+                  return n?.k === "num" ? n.v : 0;
+                })
+              : null,
+          program,
+          differences,
+          baseEncoding: encodingName ?? null,
+          cidToGid,
+        }) ?? null;
+    }
     this.fontCache.set(font, info);
     return info;
   }
 
-  private charFor(font: FontInfo, code: number): string {
-    if (font.toUnicode) {
-      const mapped = font.toUnicode.get(code);
-      if (mapped !== undefined) return mapped;
+  /** The font program a descriptor embeds, with its kind; null when there is none. */
+  private async fontProgram(
+    descriptor: PDict,
+  ): Promise<{ kind: ProgramKind; data: Uint8Array; length1: number } | null> {
+    for (const [key, kind] of [
+      ["FontFile2", "truetype"],
+      ["FontFile3", "cff"],
+      ["FontFile", "type1"],
+    ] as const) {
+      const stream = this.resolve(descriptor.v.get(key));
+      if (stream?.k !== "stream") continue;
+      const data = await decodeStream(stream, this.inflate, this.objects);
+      if (!data) return null;
+      // FontFile3 /OpenType may hold TrueType outlines.
+      const sfnt = data[0] === 0 && data[1] === 1 && data[2] === 0 && data[3] === 0;
+      // A Type 1 program's clear text is its first Length1 bytes.
+      return { kind: sfnt ? "truetype" : kind, data, length1: this.numOf(stream.d, "Length1", 0) };
     }
-    if (font.differences) {
-      const name = font.differences.get(code);
-      if (name) {
-        const ch = glyphNameToChar(name) ?? this.options.glyphName?.(name) ?? null;
-        if (ch !== null) return ch;
-        // A name that means nothing ("g123"): the code is not a letter either in these fonts.
-        if (this.options.text && font.skip) return "";
+    return null;
+  }
+
+  /**
+   * The vertical advances of a composite font whose CMap writes downward (`VerticalMetrics`),
+   * or null when it writes across: a CMap named `…-V`, or an embedded one that says /WMode 1.
+   */
+  private async verticalMetrics(
+    encoding: PVal | undefined,
+    descendant: PDict | null,
+  ): Promise<VerticalMetrics | null> {
+    let downward = false;
+    if (encoding?.k === "name") downward = encoding.v.endsWith("-V");
+    else if (encoding?.k === "stream") {
+      const mode = this.resolve(encoding.d.v.get("WMode"));
+      if (mode?.k === "num") downward = mode.v === 1;
+      else {
+        const data = await decodeStream(encoding, this.inflate, this.objects);
+        downward = !!data && /\/WMode\s+1\b/.test(latin1(data, 0, Math.min(data.length, 4096)));
       }
     }
-    if (font.twoByte) return "";
-    const own = font.builtin?.get(code);
-    if (own !== undefined) return own;
-    if (this.options.text) {
-      if (font.symbolic) return SYMBOL_BULLETS[code] ?? (code === 32 ? " " : "");
-      if (font.skip && !font.differences) return "";
+    if (!downward) return null;
+    const dw2 = this.resolve(descendant?.v.get("DW2"));
+    const second = dw2?.k === "arr" ? this.resolve(dw2.v[1]) : undefined;
+    const dw = second?.k === "num" ? second.v : -1000;
+    let byCode: Map<number, number> | null = null;
+    const w2 = this.resolve(descendant?.v.get("W2"));
+    if (encoding?.k === "name" && encoding.v === "Identity-V" && w2?.k === "arr") {
+      // `c [w1y v1x v1y …]` gives CIDs from c on; `first last w1y v1x v1y` a range.
+      byCode = new Map();
+      const items = w2.v.map((x) => this.resolve(x));
+      let i = 0;
+      while (i < items.length) {
+        const first = items[i];
+        const next = items[i + 1];
+        if (first?.k !== "num") break;
+        if (next?.k === "arr") {
+          const entries = next.v.map((x) => this.resolve(x));
+          for (let k = 0; k + 2 < entries.length; k += 3) {
+            const e = entries[k];
+            if (e?.k === "num") byCode.set(Math.round(first.v) + k / 3, e.v);
+          }
+          i += 2;
+        } else if (next?.k === "num") {
+          const w1 = items[i + 2];
+          if (w1?.k !== "num") break;
+          const lo = Math.round(first.v);
+          const hi = Math.round(next.v);
+          for (let code = lo; code <= hi && code - lo < 65536; code++) byCode.set(code, w1.v);
+          i += 5;
+        } else break;
+      }
     }
-    if (font.macRoman && code >= 0x80) return MAC_ROMAN_HIGH[code - 0x80] ?? "";
-    return winAnsiChar(code);
+    return { dw, byCode };
+  }
+
+  /** A CIDFont's `CIDToGIDMap` stream, decoded; null for `/Identity` or no entry. */
+  private async cidToGid(descendant: PDict): Promise<Uint8Array | null> {
+    const map = this.resolve(descendant.v.get("CIDToGIDMap"));
+    return map?.k === "stream" ? await decodeStream(map, this.inflate, this.objects) : null;
+  }
+
+  /**
+   * Code → text from the font program: by code for simple fonts, by CID for composite ones
+   * (`cidToGid`, the decoded `CIDToGIDMap` of a TrueType one).
+   */
+  private programText(
+    program: { kind: ProgramKind; data: Uint8Array },
+    decoding: FontDecoding,
+    cidToGid: Uint8Array | null,
+  ): Map<number, string> {
+    if (!decoding.twoByte) return simpleFontText(program.kind, program.data);
+    return cidFontText(program.kind, program.data, cidToGid);
+  }
+
+  /** Counts a glyph of `font` that has no character, with the reason. */
+  private lose(font: FontInfo, reason: LostReason): void {
+    this.lostGlyphs++;
+    // A font with no name of its own (Type 3) is "", not the face it is drawn with.
+    const name = font.decoding.name ?? "";
+    const key = `${reason} ${name}`;
+    const entry = this.lostBy.get(key);
+    if (entry) entry.glyphs++;
+    else this.lostBy.set(key, { font: name, reason, glyphs: 1 });
+  }
+
+  /** The innermost open /ActualText span, if any. */
+  private actualSpan(): ActualSpan | null {
+    for (let i = this.spans.length - 1; i >= 0; i--) {
+      const span = this.spans[i];
+      if (span) return span;
+    }
+    return null;
+  }
+
+  /** The advance of a font's space in 1/1000 em (see `sw` on text ops). */
+  private spaceWidth(font: FontInfo): number {
+    if (font.spaceWidth !== undefined) return font.spaceWidth;
+    let space: number | null = null;
+    // A composite font's codes are only known where something maps them.
+    const { toUnicode, collection, embedded } = font.decoding;
+    const codes = font.twoByte
+      ? [...(toUnicode?.keys() ?? []), ...(collection?.spaces ?? []), ...(embedded?.keys() ?? [])]
+      : [32, ...range(256)];
+    for (const code of codes) {
+      // CID 0 is .notdef, which Word's ToUnicode maps to a space at the width of a box.
+      if ((font.twoByte && code === 0) || resolveGlyph(font.decoding, code).text !== " ") continue;
+      const w = this.widthFor(font, code, " ");
+      // Code 32 is the space of a simple font; else the narrowest of the codes read as one.
+      if (w > 0 && (space === null || w < space)) space = w;
+      if (space !== null && !font.twoByte && code === 32) break;
+    }
+    if (space === null) {
+      const all = [...font.widths.values()].map((w) => w * font.widthScale).filter((w) => w > 0);
+      const median = all.length
+        ? all.sort((a, b) => a - b)[all.length >> 1]
+        : font.defaultWidth || 500;
+      space = NO_SPACE_SHARE * median;
+    }
+    font.spaceWidth = space;
+    return space;
+  }
+
+  /** The codes of a font read so far, each by the decoding chain of _pdf-font-decode.ts. */
+  private glyphsOf(font: FontInfo): Map<number, ResolvedGlyph> {
+    let codes = this.resolved.get(font);
+    if (!codes) {
+      codes = new Map();
+      this.resolved.set(font, codes);
+    }
+    return codes;
   }
 
   private widthFor(font: FontInfo, code: number, ch: string): number {
@@ -1103,15 +1793,29 @@ class PageRenderer {
 
   /* ---------------- images ---------------- */
 
-  private async imageBytes(stream: PStream): Promise<{ data: Uint8Array; jpeg: boolean } | null> {
-    const decoded = await decodeStreamData(stream, this.inflate, this.objects);
-    if (!decoded) return null;
-    const { data, rest } = decoded;
-    if (rest.length === 0) return { data, jpeg: false };
-    // A JPEG is handed to the browser; JPX, JBIG2 and CCITT fax images cannot be drawn.
-    if (rest.length === 1 && (rest[0] === "DCTDecode" || rest[0] === "DCT"))
-      return { data, jpeg: true };
-    return null;
+  /**
+   * The samples of an image stream, or a JPEG's bytes; null when they cannot be had. A JPEG is
+   * handed to the browser; CCITT fax data is decoded to one-bit samples (`_pdf-ccitt.ts`), JPEG
+   * 2000 data to 8-bit samples (`_pdf-jpx.ts`); JBIG2 images cannot be drawn, and a stream whose
+   * filters end in JBIG2 is refused from its /Filter names, before any byte is inflated.
+   * The verdict is kept in the document's memo (`RenderOptions.imageMemo`) unless `remember` is
+   * false: an inline image is a new stream on every draw, so its entry could never be read. The
+   * bytes returned may be shared by every draw of the stream: they are read, never written.
+   */
+  private async imageBytes(stream: PStream, remember = true): Promise<ImageBytes | null> {
+    const known = this.images.get(stream);
+    if (known !== undefined) return known;
+    const left = filtersLeft(streamFilters(stream, this.objects));
+    const jpeg = left.length === 1 && (left[0] === "DCTDecode" || left[0] === "DCT");
+    const decoded =
+      left.length === 0 || jpeg
+        ? await decodeStreamData(stream, this.inflate, this.objects, { keepCut: true })
+        : null;
+    const found = decoded
+      ? { data: decoded.data, jpeg, ...(decoded.jpx ? { jpx: decoded.jpx } : {}) }
+      : null;
+    if (remember) this.images.set(stream, found);
+    return found;
   }
 
   /** Reads one sample of `bpc` bits from a packed, row-aligned buffer. */
@@ -1130,6 +1834,11 @@ class PageRenderer {
     if (width <= 0 || height <= 0) return null;
     const decoded = await this.imageBytes(stream);
     if (!decoded || decoded.jpeg) return null;
+    // A JPEG 2000 mask: its first component, as decoded (its /Decode does not apply).
+    if (decoded.jpx) {
+      const { width: w, height: h, components } = decoded.jpx;
+      return { width: w, height: h, data: oneComponent(decoded.data, components, 0) };
+    }
 
     const bpc = intOf(stream.d, "BitsPerComponent") ?? 8;
     const max = (1 << Math.min(bpc, 8)) - 1;
@@ -1149,10 +1858,31 @@ class PageRenderer {
     return { width, height, data: out };
   }
 
+  /**
+   * Whether an image is left undecoded for now (`RenderOptions.deferScans`): not a mask, of a size
+   * `decodeImage` takes, in filters this reader undoes itself, its box over half the page.
+   */
+  private deferred(stream: PStream, m: Matrix): boolean {
+    if (!this.options.text || !this.options.deferScans || this.pageArea <= 0) return false;
+    const width = intOf(stream.d, "Width") ?? 0;
+    const height = intOf(stream.d, "Height") ?? 0;
+    if (width <= 0 || height <= 0 || width * height > 50_000_000) return false;
+    const mask = this.resolve(stream.d.v.get("ImageMask"));
+    if (mask?.k === "bool" && mask.v) return false;
+    // A JPEG costs nothing to read, and a filter this reader lacks is refused at once.
+    if (filtersLeft(streamFilters(stream, this.objects)).length > 0) return false;
+    const xs = [m[4], m[0] + m[4], m[2] + m[4], m[0] + m[2] + m[4]];
+    const ys = [m[5], m[1] + m[5], m[3] + m[5], m[1] + m[3] + m[5]];
+    const box = (Math.max(...xs) - Math.min(...xs)) * (Math.max(...ys) - Math.min(...ys));
+    return box > 0.5 * this.pageArea;
+  }
+
+  /** `remember` false: an inline image, kept out of the document's memo (`imageBytes`). */
   private async decodeImage(
     stream: PStream,
     resources: PDict | null,
     fillColor: string,
+    remember = true,
   ): Promise<ImageSource | null> {
     const width = intOf(stream.d, "Width") ?? 0;
     const height = intOf(stream.d, "Height") ?? 0;
@@ -1160,8 +1890,8 @@ class PageRenderer {
 
     const isMask = this.resolve(stream.d.v.get("ImageMask"));
     if (isMask?.k === "bool" && isMask.v) {
-      const decoded = await this.imageBytes(stream);
-      if (!decoded || decoded.jpeg) return null;
+      const decoded = await this.imageBytes(stream, remember);
+      if (!decoded || decoded.jpeg || decoded.jpx) return null;
       const rowBytes = Math.ceil(width / 8);
       const bits = new Uint8Array(width * height);
       const decode = this.resolve(stream.d.v.get("Decode"));
@@ -1176,7 +1906,7 @@ class PageRenderer {
       return { kind: "stencil", width, height, bits, color: fillColor };
     }
 
-    const decoded = await this.imageBytes(stream);
+    const decoded = await this.imageBytes(stream, remember);
     if (!decoded) return null;
 
     let alpha: AlphaChannel | null = null;
@@ -1195,20 +1925,86 @@ class PageRenderer {
     }
 
     if (decoded.jpeg) return { kind: "jpeg", bytes: decoded.data, alpha };
+    if (decoded.jpx) return this.jpxImage(stream, resources, decoded.data, decoded.jpx, alpha);
 
     const cs = await this.colorSpace(
       stream.d.v.get("ColorSpace") ?? stream.d.v.get("CS"),
       resources,
     );
     const bpc = intOf(stream.d, "BitsPerComponent") ?? 8;
+    const decodeArr = this.resolve(stream.d.v.get("Decode"));
+    const flip = decodeArr?.k === "arr" && decodeArr.v[0]?.k === "num" && decodeArr.v[0].v === 1;
+    return this.samplesImage(width, height, decoded.data, cs, bpc, flip, alpha);
+  }
+
+  /**
+   * A JPEG 2000 picture: drawn at the size of its own data, in the image's /ColorSpace, else in
+   * the one the file names, else by its component count. Components past those of the colour
+   * space are dropped, except the next one when /SMaskInData asks for it as the alpha channel
+   * (and no /SMask is given). /Decode does not apply to JPEG 2000 data.
+   */
+  private async jpxImage(
+    stream: PStream,
+    resources: PDict | null,
+    data: Uint8Array,
+    jpx: NonNullable<ImageBytes["jpx"]>,
+    alpha: AlphaChannel | null,
+  ): Promise<ImageSource | null> {
+    const { width, height, components } = jpx;
+    const given = stream.d.v.get("ColorSpace") ?? stream.d.v.get("CS");
+    const own = jpx.colorSpace ?? (components >= 4 ? "cmyk" : components >= 3 ? "rgb" : "gray");
+    const cs = this.resolve(given)
+      ? await this.colorSpace(given, resources)
+      : own === "cmyk"
+        ? CS_CMYK
+        : own === "rgb"
+          ? CS_RGB
+          : CS_GRAY;
+    const comps = cs.kind === "indexed" ? 1 : cs.components;
+    if (components < comps) return null;
+    if (jpx.partial) this.partialImages++;
+    let samples = data;
+    let mask = alpha;
+    if (components > comps) {
+      const inData = this.resolve(stream.d.v.get("SMaskInData"));
+      if (!mask && inData?.k === "num" && inData.v > 0)
+        mask = { width, height, data: oneComponent(data, components, comps) };
+      samples = new Uint8Array(width * height * comps);
+      for (let i = 0, j = 0; j < samples.length; i += components)
+        for (let c = 0; c < comps; c++) samples[j++] = data[i + c];
+    }
+    return this.samplesImage(width, height, samples, cs, 8, false, mask);
+  }
+
+  /** The RGBA pixels (or packed one-bit rows) of decoded samples in a colour space. */
+  private samplesImage(
+    width: number,
+    height: number,
+    data: Uint8Array,
+    cs: ColorSpaceInfo,
+    bpc: number,
+    flip: boolean,
+    alpha: AlphaChannel | null,
+  ): ImageSource | null {
     const comps = cs.kind === "indexed" ? 1 : cs.components;
     const rowBytes = Math.ceil((width * comps * bpc) / 8);
-    if (decoded.data.length < rowBytes) return null;
+    // Rows past the end of the data (a stream cut short) are drawn as zero samples, as other
+    // readers draw them; a picture with fewer than PARTIAL_MIN_ROWS of its rows is left out.
+    const rows = Math.floor(data.length / rowBytes);
+    if (rows < height) {
+      if (rows < 1 || rows < PARTIAL_MIN_ROWS * height) return null;
+      this.partialImages++;
+    }
+
+    // One bit of grey, a fax or a one-bit scan of millions of pixels: kept packed, with the
+    // values the loop below gives (`oneBitImage`).
+    if (comps === 1 && bpc === 1 && cs.kind !== "indexed" && !alpha) {
+      const white = flip !== (cs.kind === "other") ? 0 : 1;
+      return oneBitImage(width, height, { rows: data, rowBytes, white });
+    }
 
     const max = (1 << Math.min(bpc, 8)) - 1;
     const out = new Uint8Array(width * height * 4);
-    const decodeArr = this.resolve(stream.d.v.get("Decode"));
-    const flip = decodeArr?.k === "arr" && decodeArr.v[0]?.k === "num" && decodeArr.v[0].v === 1;
 
     for (let y = 0; y < height; y++) {
       const rowStart = y * rowBytes;
@@ -1217,7 +2013,7 @@ class PageRenderer {
         let g = 0;
         let b = 0;
         if (cs.kind === "indexed" && cs.palette) {
-          const idx = PageRenderer.sample(decoded.data, rowStart, x, bpc);
+          const idx = PageRenderer.sample(data, rowStart, x, bpc);
           const base = cs.baseComponents ?? 3;
           const at = idx * base;
           if (base === 1) {
@@ -1238,7 +2034,7 @@ class PageRenderer {
             b = cs.palette[at + 2] ?? 0;
           }
         } else if (comps === 1) {
-          const raw = PageRenderer.sample(decoded.data, rowStart, x, bpc);
+          const raw = PageRenderer.sample(data, rowStart, x, bpc);
           const v = bpc === 16 ? raw : (raw / max) * 255;
           // Separation/DeviceN samples are ink amounts (1 = full ink, dark), the opposite of
           // grey — the same rule fillColor applies to fills in these spaces.
@@ -1246,22 +2042,22 @@ class PageRenderer {
           r = g = b = flip !== ink ? 255 - v : v;
         } else if (comps === 3) {
           const base = x * 3;
-          r = (PageRenderer.sample(decoded.data, rowStart, base, bpc) / max) * 255;
-          g = (PageRenderer.sample(decoded.data, rowStart, base + 1, bpc) / max) * 255;
-          b = (PageRenderer.sample(decoded.data, rowStart, base + 2, bpc) / max) * 255;
+          r = (PageRenderer.sample(data, rowStart, base, bpc) / max) * 255;
+          g = (PageRenderer.sample(data, rowStart, base + 1, bpc) / max) * 255;
+          b = (PageRenderer.sample(data, rowStart, base + 2, bpc) / max) * 255;
         } else if (comps === 4) {
           const base = x * 4;
           const [cr, cg, cb] = cmykToRgb(
-            PageRenderer.sample(decoded.data, rowStart, base, bpc) / max,
-            PageRenderer.sample(decoded.data, rowStart, base + 1, bpc) / max,
-            PageRenderer.sample(decoded.data, rowStart, base + 2, bpc) / max,
-            PageRenderer.sample(decoded.data, rowStart, base + 3, bpc) / max,
+            PageRenderer.sample(data, rowStart, base, bpc) / max,
+            PageRenderer.sample(data, rowStart, base + 1, bpc) / max,
+            PageRenderer.sample(data, rowStart, base + 2, bpc) / max,
+            PageRenderer.sample(data, rowStart, base + 3, bpc) / max,
           );
           r = cr;
           g = cg;
           b = cb;
         } else {
-          const raw = PageRenderer.sample(decoded.data, rowStart, x * comps, bpc);
+          const raw = PageRenderer.sample(data, rowStart, x * comps, bpc);
           r = g = b = 255 - (raw / max) * 255;
         }
 
@@ -1306,6 +2102,11 @@ class PageRenderer {
 
     let tm: Matrix = IDENTITY;
     let tlm: Matrix = IDENTITY;
+    // Where the pen of a font that writes downward really is, from the pen laid along x (`tm`),
+    // in text space: the drift since a text operator other than a show last set `tm`
+    // (`GlyphRun.vert`).
+    let drift: [number, number] = [0, 0];
+    let driftOf: Matrix | null = null;
 
     const num = (i: number): number => {
       const tok = stack[i];
@@ -1340,9 +2141,10 @@ class PageRenderer {
     };
 
     const endPath = () => {
-      if (pendingClip !== false && path.length > 0) {
+      // A clip with no current path sets no clip, as PDFium reads it (MuPDF clips everything
+      // away): the text under it is kept. A lone point or a path of no area does clip.
+      if (pendingClip !== false && path.length > 0)
         this.emit({ t: "clip", path, evenOdd: pendingClip === "eo" });
-      }
       pendingClip = false;
       path = [];
     };
@@ -1384,6 +2186,14 @@ class PageRenderer {
       const runMatrix = mul(tm, gs.ctm);
       const glyphs: GlyphRun[] = [];
       const step = font.twoByte ? 2 : 1;
+      const known = this.glyphsOf(font);
+      // Marked content changes between operators only: one span holds for the whole string.
+      const span = forText ? this.actualSpan() : null;
+      // A font that writes downward: its pen goes down by the vertical advance, plus Tc as the
+      // standard has it (PDF 32000-1, 9.4.4), and TJ shifts move it down.
+      const down = forText ? font.vertical : null;
+      if (down && tm !== driftOf) drift = [0, 0];
+      let y = drift[1];
       let x = 0;
       let index = 0;
       let nextAdj = 0;
@@ -1391,24 +2201,56 @@ class PageRenderer {
       for (let i = 0; i + step - 1 < bytes.length; i += step) {
         while (nextAdj < adjustments.length && adjustments[nextAdj].at <= index) {
           x += (-adjustments[nextAdj].by / 1000) * gs.fontSize * gs.hScale;
+          y -= (adjustments[nextAdj].by / 1000) * gs.fontSize;
           nextAdj++;
         }
         const code = step === 2 ? (bytes[i] << 8) | bytes[i + 1] : bytes[i];
-        const ch = this.charFor(font, code);
+        let found = known.get(code);
+        if (!found) {
+          found = resolveGlyph(font.decoding, code);
+          known.set(code, found);
+        }
+        const ch = found.text;
         const w = this.widthFor(font, code, ch || " ") / 1000;
+        const drawn = glyphs.length;
         if (forText) {
-          if (ch) glyphs.push({ c: ch, x, w: w * gs.fontSize * gs.hScale });
-          else this.lostGlyphs++;
-        } else if (ch && ch !== " " && ch !== " ") glyphs.push({ c: ch, x });
+          const advance = w * gs.fontSize * gs.hScale;
+          if (span) {
+            // The span's text stands for all its glyphs: it goes on the first, the rest keep boxes.
+            if (span.started) glyphs.push({ c: "", x, w: advance, spanned: true });
+            else glyphs.push({ c: span.text, x, w: advance });
+            span.started = true;
+          } else if (found.source === "none") {
+            glyphs.push({ c: UNMAPPED, x, w: advance, unmapped: true });
+            this.lose(font, found.lost ?? "unnamed");
+          } else if (ch) {
+            if (found.source === "private") this.symbolGlyphs++;
+            const ink = font.ink?.(code);
+            glyphs.push(ink ? { c: ch, x, w: advance, ink } : { c: ch, x, w: advance });
+          }
+        } else if (ch && ch !== " " && ch !== " " && found.source !== "private")
+          // A symbol font's private-use value is drawn only by that font, which is not at hand.
+          glyphs.push({ c: ch, x });
+        if (down) {
+          const h = (-(down.byCode?.get(code) ?? down.dw) / 1000) * gs.fontSize;
+          if (glyphs.length > drawn) glyphs[drawn].vert = { x: drift[0], y, h };
+          y += gs.charSpacing - h;
+        }
         const wordSpace = step === 1 && code === 32 ? gs.wordSpacing : 0;
         x += (w * gs.fontSize + gs.charSpacing + wordSpace) * gs.hScale;
         index++;
       }
       while (nextAdj < adjustments.length) {
         x += (-adjustments[nextAdj].by / 1000) * gs.fontSize * gs.hScale;
+        y -= (adjustments[nextAdj].by / 1000) * gs.fontSize;
         nextAdj++;
       }
 
+      if (forText) {
+        // Each glyph's pen advance reaches the next glyph drawn, or the end of the string.
+        for (let k = 0; k < glyphs.length; k++)
+          glyphs[k].adv = (glyphs[k + 1]?.x ?? x) - glyphs[k].x;
+      }
       if (glyphs.length > 0) {
         const strokeOnly = gs.renderMode === 1 || gs.renderMode === 5;
         this.emit({
@@ -1425,11 +2267,25 @@ class PageRenderer {
             gs.renderMode === 1 || gs.renderMode === 2 || gs.renderMode === 5 ? gs.stroke : null,
           alpha: gs.fillAlpha,
           glyphs,
-          ...(forText ? { fontName: font.name, hidden } : {}),
+          ...(forText
+            ? {
+                fontName: font.name,
+                hidden,
+                mono: font.mono,
+                sw: (this.spaceWidth(font) / 1000) * gs.fontSize * gs.hScale,
+              }
+            : {}),
           ...(forText && this.marks.length ? { mark: this.marks[this.marks.length - 1] } : {}),
+          ...(forText && this.artifacts[this.artifacts.length - 1]
+            ? { artifact: this.artifacts[this.artifacts.length - 1] ?? undefined }
+            : {}),
         });
       }
       tm = mul([1, 0, 0, 1, x, 0], tm);
+      if (down) {
+        drift = [drift[0] - x, y];
+        driftOf = tm;
+      }
     };
 
     while (this.ops.length < MAX_OPS) {
@@ -1447,14 +2303,22 @@ class PageRenderer {
           this.emit({ t: "save" });
           break;
         case "Q": {
+          // A Q with no q of this stream before it restores nothing: a form cannot undo the
+          // state (the clip) of the stream that draws it.
           const restored = gsStack.pop();
-          if (restored) gs = restored;
-          this.emit({ t: "restore" });
+          if (restored) {
+            gs = restored;
+            this.emit({ t: "restore" });
+          }
           break;
         }
         case "cm": {
           const [a, b, c, d, e, f] = numsFromEnd(6);
-          gs.ctm = mul([a, b, c, d, e, f], gs.ctm);
+          const ctm = mul([a, b, c, d, e, f], gs.ctm);
+          // A path is in user space until it is painted or clipped: one built before the matrix
+          // changes takes the new one (`re cm W n`).
+          if (path.length > 0) path = remapPath(path, gs.ctm, ctm);
+          gs.ctm = ctm;
           break;
         }
         case "w":
@@ -1745,17 +2609,44 @@ class PageRenderer {
               const subtype = nameOf(target.d, "Subtype");
               if (subtype === "Image") {
                 if (this.options.images === false) break;
-                const image = await this.decodeImage(target, resources, gs.fill);
                 const ref = this.options.text && entry?.k === "ref" ? { ref: entry.n } : {};
+                if (this.deferred(target, gs.ctm)) {
+                  const fill = gs.fill;
+                  const width = intOf(target.d, "Width") ?? 0;
+                  const height = intOf(target.d, "Height") ?? 0;
+                  const decode = async () => {
+                    const before = this.lostParts;
+                    const partial = this.partialImages;
+                    const image = await this.decodeImage(target, resources, fill);
+                    return {
+                      image,
+                      lost: this.lostParts - before,
+                      partial: this.partialImages - partial,
+                    };
+                  };
+                  const op = { t: "image", m: gs.ctm, alpha: gs.fillAlpha, ...ref } as const;
+                  this.emit({ ...op, image: standIn(width, height), decode });
+                  break;
+                }
+                const image = await this.decodeImage(target, resources, gs.fill);
                 if (image) this.emit({ t: "image", m: gs.ctm, alpha: gs.fillAlpha, image, ...ref });
                 else this.skippedImages++;
               } else if (subtype === "Form") {
                 const open = this.marks;
+                const spans = this.spans;
+                const artifacts = this.artifacts;
                 const form = this.formNumber;
                 this.marks = open.slice(-1);
+                // A form drawn inside a pagination artifact is part of it.
+                this.artifacts = artifacts.slice(-1);
+                // A form drawn inside an /ActualText span is part of it.
+                const span = this.actualSpan();
+                this.spans = span ? [span] : [];
                 this.formNumber = entry?.k === "ref" ? entry.n : 0;
                 await this.runForm(target, resources, gs, depth);
                 this.marks = open;
+                this.spans = spans;
+                this.artifacts = artifacts;
                 this.formNumber = form;
               }
             }
@@ -1770,27 +2661,66 @@ class PageRenderer {
 
         case "BMC":
           this.marks.push(this.marks[this.marks.length - 1] ?? "");
+          this.spans.push(null);
+          this.artifacts.push(this.artifacts[this.artifacts.length - 1] ?? null);
           break;
         case "BDC": {
           const props = stack[stack.length - 1];
+          const tag = stack[stack.length - 2];
           let id: number | null = null;
+          let actual: Uint8Array | null = null;
+          // The names a pagination artifact is described by: its type, subtype and edges.
+          let kind: { type: string; subtype: string; attached: string[] } | null = null;
+          const artifact = tag?.t === "name" && tag.v === "Artifact";
           if (props?.t === "dict") {
             const v = props.v.get("MCID");
             if (v?.t === "num") id = v.v;
+            const a = props.v.get("ActualText");
+            if (a?.t === "str") actual = a.v;
+            if (artifact) {
+              const name = (t: Tok | undefined) => (t?.t === "name" ? t.v : "");
+              const edges = props.v.get("Attached");
+              kind = {
+                type: name(props.v.get("Type")),
+                subtype: name(props.v.get("Subtype")),
+                attached: edges?.t === "arr" ? edges.v.map(name) : [],
+              };
+            }
           } else if (props?.t === "name") {
             // Not `resolve`: a lost property list is not lost content.
             const look = (v: PVal | undefined) => (v?.k === "ref" ? this.objects.get(v.n) : v);
             const list = dictOf(look(resources?.v.get("Properties")));
-            const v = look(dictOf(look(list?.v.get(props.v)))?.v.get("MCID"));
+            const entry = dictOf(look(list?.v.get(props.v)));
+            const v = look(entry?.v.get("MCID"));
             if (v?.k === "num") id = v.v;
+            const a = look(entry?.v.get("ActualText"));
+            if (a?.k === "str") actual = a.v;
+            if (artifact && entry) {
+              const edges = look(entry.v.get("Attached"));
+              kind = {
+                type: nameOf(entry, "Type") ?? "",
+                subtype: nameOf(entry, "Subtype") ?? "",
+                attached: edges?.k === "arr" ? edges.v.map((e) => (e.k === "name" ? e.v : "")) : [],
+              };
+            }
           }
+          this.artifacts.push(
+            kind?.type === "Pagination"
+              ? paginationOf(kind.subtype, kind.attached)
+              : (this.artifacts[this.artifacts.length - 1] ?? null),
+          );
           const outer = this.marks[this.marks.length - 1] ?? "";
           const own = this.formNumber ? `${this.formNumber}:${id}` : String(id);
           this.marks.push(id === null ? outer : own);
+          this.spans.push(
+            actual && this.options.text ? { text: textString(actual), started: false } : null,
+          );
           break;
         }
         case "EMC":
           this.marks.pop();
+          this.spans.pop();
+          this.artifacts.pop();
           break;
 
         case "sh":
@@ -1809,8 +2739,13 @@ class PageRenderer {
           break;
       }
 
-      stack.length = 0;
+      // Emptied by popping: setting the length to 0 drops the array's storage, and the next
+      // operands would make it again.
+      while (stack.length > 0) stack.pop();
     }
+    // A q left open at the end of the stream is closed with it: the state (the clip) of a form
+    // ends with the form.
+    for (let open = gsStack.length; open > 0; open--) this.emit({ t: "restore" });
   }
 
   /** Advance for text that is not drawn, so following runs still land in the right place. */
@@ -1838,16 +2773,18 @@ class PageRenderer {
     gs: GState,
     depth: number,
   ): Promise<void> {
-    const content = await decodeStream(form, this.inflate, this.objects);
-    if (!content) {
-      this.lostParts++;
-      return;
-    }
+    const decoded = await decodeContent(form, this.inflate, this.objects);
+    if (!decoded || decoded.cut) this.lostParts++;
+    if (!decoded) return;
+    const content = decoded.data;
 
     const inner = cloneState(gs);
     const matrix = this.resolve(form.d.v.get("Matrix"));
     if (matrix?.k === "arr" && matrix.v.length === 6) {
-      const m = matrix.v.map((x) => (x.k === "num" ? x.v : 0)) as Matrix;
+      const m = matrix.v.map((x) => {
+        const n = this.resolve(x);
+        return n?.k === "num" ? n.v : 0;
+      }) as Matrix;
       inner.ctm = mul(m, inner.ctm);
     }
 
@@ -1855,7 +2792,10 @@ class PageRenderer {
 
     const bbox = this.resolve(form.d.v.get("BBox"));
     if (bbox?.k === "arr" && bbox.v.length === 4) {
-      const [a, b, c, d] = bbox.v.map((x) => (x.k === "num" ? x.v : 0));
+      const [a, b, c, d] = bbox.v.map((x) => {
+        const n = this.resolve(x);
+        return n?.k === "num" ? n.v : 0;
+      });
       const corners: Array<[number, number]> = [
         apply(inner.ctm, a, b),
         apply(inner.ctm, c, b),
@@ -1964,7 +2904,12 @@ class PageRenderer {
     const parmsDict = (tok: Tok | undefined): PVal => {
       const out: PDict = { k: "dict", v: new Map() };
       if (tok?.t === "dict")
-        for (const [key, v] of tok.v) if (v.t === "num") out.v.set(key, { k: "num", v: v.v });
+        for (const [key, v] of tok.v) {
+          if (v.t === "num") out.v.set(key, { k: "num", v: v.v });
+          // The switches of CCITT fax data (/BlackIs1, /EncodedByteAlign …).
+          else if (v.t === "op" && (v.v === "true" || v.v === "false"))
+            out.v.set(key, { k: "bool", v: v.v === "true" });
+        }
       return out;
     };
     if (parms?.t === "dict") streamDict.v.set("DecodeParms", parmsDict(parms));
@@ -1983,7 +2928,7 @@ class PageRenderer {
 
     if (this.options.images === false) return;
     const stream: PStream = { k: "stream", d: streamDict, raw: new Uint8Array(data) };
-    const image = await this.decodeImage(stream, resources, gs.fill);
+    const image = await this.decodeImage(stream, resources, gs.fill, false);
     if (image) this.emit({ t: "image", m: gs.ctm, alpha: gs.fillAlpha, image });
   }
 }
@@ -2042,6 +2987,7 @@ export async function renderPage(
   const rotate = pageRotation(entry);
 
   const renderer = new PageRenderer(doc, inflate, options);
+  renderer.pageArea = (viewBox[2] - viewBox[0]) * (viewBox[3] - viewBox[1]);
   const resources =
     dictOf(
       entry.dict.v.get("Resources")?.k === "ref"
@@ -2093,7 +3039,13 @@ export async function renderPage(
     blank: renderer.ops.every((op) => op.t === "save" || op.t === "restore" || op.t === "clip"),
     lostParts: renderer.lostParts,
     ...(options.text
-      ? { lostGlyphs: renderer.lostGlyphs, skippedImages: renderer.skippedImages }
+      ? {
+          lostGlyphs: renderer.lostGlyphs,
+          lostBy: [...renderer.lostBy.values()].sort((a, b) => b.glyphs - a.glyphs),
+          symbolGlyphs: renderer.symbolGlyphs,
+          skippedImages: renderer.skippedImages,
+          partialImages: renderer.partialImages,
+        }
       : {}),
   };
 }

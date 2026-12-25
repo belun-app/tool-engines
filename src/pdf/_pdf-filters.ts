@@ -3,9 +3,19 @@
  *
  * A stream may pass through several filters, undone in the order /Filter lists them:
  * `[/ASCII85Decode /FlateDecode]` is what reportlab writes by default. ASCII85, ASCIIHex, LZW,
- * RunLength and the predictors are decoded here; Flate goes through the injected `inflate`
- * (the browser's DecompressionStream).
+ * RunLength and the predictors are decoded here, CCITT fax by `_pdf-ccitt.ts`, JPEG 2000 by
+ * `_pdf-jpx.ts` (loaded the first time a picture needs it); Flate goes through the injected
+ * `inflate` (the browser's DecompressionStream); a picture's or a content stream's, when that one
+ * refuses a stream that is cut short or lacks its checksum, through `_pdf-inflate.ts`
+ * (`DecodeOptions.keepCut`; a content stream so kept ends at its last whole operator,
+ * `completeOperators`).
  */
+
+import { type CcittOptions, decodeCcitt } from "./_pdf-ccitt.js";
+import type { JpxPicture } from "./_pdf-jpx.js";
+
+/** The colour space a JPEG 2000 file names for itself (`JpxPicture.colorSpace`). */
+export type JpxColorSpace = JpxPicture["colorSpace"];
 
 export interface FilterParms {
   predictor: number;
@@ -15,16 +25,36 @@ export interface FilterParms {
   earlyChange: number;
 }
 
+/** The /DecodeParms of a CCITTFaxDecode step, and the rows the image has. */
+export interface CcittParms extends CcittOptions {
+  /** The image's /Height: the rows decoded, white where the data ends early; 0 when unknown. */
+  height: number;
+}
+
 /** One entry of a stream's /Filter with its own /DecodeParms. */
 export interface FilterStep {
   name: string;
   parms: FilterParms | null;
+  /** Set for a CCITTFaxDecode step. */
+  ccitt?: CcittParms;
 }
 
 export interface DecodedStream {
   data: Uint8Array;
   /** Filters left in place, from the first one this module does not undo (DCTDecode, …). */
   rest: string[];
+  /**
+   * Set when the last filter was JPXDecode: `data` holds 8-bit samples of `components`
+   * interleaved, `width` by `height`, whatever the image dictionary says; `partial` when the
+   * decoding stopped at damaged data (`JpxPicture.partial`).
+   */
+  jpx?: {
+    width: number;
+    height: number;
+    components: number;
+    colorSpace: JpxColorSpace;
+    partial?: boolean;
+  };
 }
 
 /* ------------------------------------------------------------------ *
@@ -300,15 +330,76 @@ export function applyPredictor(data: Uint8Array, parms: FilterParms): Uint8Array
  * Chain
  * ------------------------------------------------------------------ */
 
+/** The filters `decodeFilters` undoes itself. */
+const BYTE_FILTERS: ReadonlySet<string> = new Set([
+  "FlateDecode",
+  "Fl",
+  "LZWDecode",
+  "LZW",
+  "ASCII85Decode",
+  "A85",
+  "ASCIIHexDecode",
+  "AHx",
+  "RunLengthDecode",
+  "RL",
+  "CCITTFaxDecode",
+  "CCF",
+]);
+
+/** JPXDecode is undone only as the last filter, where the PDF format allows it. */
+const isLastJpx = (names: readonly string[], i: number) =>
+  names[i] === "JPXDecode" && i === names.length - 1;
+
+/**
+ * The filters `decodeFilters` would leave in `rest`, read from the names alone: nothing is
+ * decoded, so a caller can refuse a stream it cannot use before inflating it.
+ */
+export function filtersLeft(names: readonly string[]): string[] {
+  const first = names.findIndex((name, i) => !BYTE_FILTERS.has(name) && !isLastJpx(names, i));
+  return first < 0 ? [] : names.slice(first);
+}
+
+/** How `decodeFilters` takes damaged data. */
+export interface DecodeOptions {
+  /**
+   * A Flate stream the inflater refuses gives what it holds before it breaks off or loses its
+   * checksum, as other PDF readers draw such a picture or page: rows and operators that are there
+   * are worth showing. Off for everything else (object streams, fonts, other tools), where a
+   * stream cut short stays unreadable.
+   */
+  keepCut?: boolean;
+}
+
+/**
+ * Inflates with the injected inflater; when it refuses the data, with `_pdf-inflate.ts`, which
+ * keeps what a zlib stream holds before it breaks off or loses its checksum, as other PDF
+ * readers do. Throws when neither gives anything.
+ */
+async function inflateKeeping(
+  data: Uint8Array,
+  inflate: (data: Uint8Array) => Promise<Uint8Array>,
+): Promise<Uint8Array> {
+  try {
+    return await inflate(data);
+  } catch (err) {
+    const { inflateKept } = await import("./_pdf-inflate.js");
+    const kept = inflateKept(data);
+    if (!kept) throw err;
+    return kept;
+  }
+}
+
 /**
  * Undoes the filters in order and stops at the first one that is not handled here (a JPEG, for
- * one), which the caller sees in `rest`. Null means the data could not be decoded: callers must
- * not take it for an empty stream.
+ * one), which the caller sees in `rest`. CCITT fax data comes out as rows of one bit a pixel,
+ * JPEG 2000 data as 8-bit samples (`DecodedStream.jpx`). Null means the data could not be
+ * decoded: callers must not take it for an empty stream.
  */
 export async function decodeFilters(
   raw: Uint8Array,
   steps: FilterStep[],
   inflate: (data: Uint8Array) => Promise<Uint8Array>,
+  options: DecodeOptions = {},
 ): Promise<DecodedStream | null> {
   let data = raw;
   try {
@@ -316,7 +407,8 @@ export async function decodeFilters(
       let out: Uint8Array;
       if (name === "FlateDecode" || name === "Fl") {
         // A stream with no bytes at all has nothing to inflate and nothing to lose.
-        out = raw.length > 0 ? await inflate(data) : data;
+        if (raw.length === 0) out = data;
+        else out = options.keepCut ? await inflateKeeping(data, inflate) : await inflate(data);
       } else if (name === "LZWDecode" || name === "LZW") {
         out = decodeLzw(data, parms?.earlyChange ?? 1);
         // A clear code and an end code take three bytes; more than that held something.
@@ -330,6 +422,15 @@ export async function decodeFilters(
       } else if (name === "RunLengthDecode" || name === "RL") {
         data = decodeRunLength(data);
         continue;
+      } else if (name === "CCITTFaxDecode" || name === "CCF") {
+        data = decodeCcitt(data, steps[i].ccitt, steps[i].ccitt?.height);
+        continue;
+      } else if (i === steps.length - 1 && name === "JPXDecode") {
+        const { decodeJpx } = await import("./_pdf-jpx.js");
+        const picture = decodeJpx(data);
+        const { width, height, components, colorSpace, partial } = picture;
+        const jpx = { width, height, components, colorSpace, ...(partial ? { partial } : {}) };
+        return { data: picture.data, rest: [], jpx };
       } else return { data, rest: steps.slice(i).map((s) => s.name) };
 
       const undone = parms ? applyPredictor(out, parms) : out;
@@ -340,4 +441,100 @@ export async function decodeFilters(
     return null;
   }
   return { data, rest: [] };
+}
+
+/* ------------------------------------------------------------------ *
+ * Content streams cut short
+ * ------------------------------------------------------------------ */
+
+const isSpace = (c: number) =>
+  c === 0x20 || c === 0x0a || c === 0x0d || c === 0x09 || c === 0x0c || c === 0x00;
+/** ( ) < > [ ] { } / % */
+const isDelimiter = (c: number) =>
+  c === 0x28 ||
+  c === 0x29 ||
+  c === 0x3c ||
+  c === 0x3e ||
+  c === 0x5b ||
+  c === 0x5d ||
+  c === 0x7b ||
+  c === 0x7d ||
+  c === 0x2f ||
+  c === 0x25;
+const OPERAND = /^(?:[+-]?(?:\d+\.?\d*|\.\d+)|true|false|null)$/;
+
+/**
+ * The length of the part of content-stream data that ends with a whole operator: what is left of
+ * a stream cut short (`DecodeOptions.keepCut`) loses the operands, string, array or inline image
+ * it breaks off in, which would otherwise swallow the page's next stream (an open string reads
+ * on into it). 0 when no operator is complete.
+ */
+export function completeOperators(d: Uint8Array): number {
+  let i = 0;
+  let end = 0;
+  // Arrays and dictionaries open around the position: an operator only stands outside them.
+  let depth = 0;
+  let inline = false;
+  while (i < d.length) {
+    const c = d[i];
+    if (isSpace(c)) {
+      i++;
+    } else if (c === 0x25) {
+      while (i < d.length && d[i] !== 0x0a && d[i] !== 0x0d) i++;
+    } else if (c === 0x28) {
+      // A literal string: balanced parentheses, a backslash escapes the next byte.
+      let nest = 0;
+      i++;
+      for (;;) {
+        if (i >= d.length) return end;
+        const b = d[i++];
+        if (b === 0x5c) i++;
+        else if (b === 0x28) nest++;
+        else if (b === 0x29 && nest-- === 0) break;
+      }
+    } else if (c === 0x3c && d[i + 1] === 0x3c) {
+      depth++;
+      i += 2;
+    } else if (c === 0x3e && d[i + 1] === 0x3e) {
+      depth = Math.max(0, depth - 1);
+      i += 2;
+    } else if (c === 0x3c) {
+      const close = d.indexOf(0x3e, i + 1);
+      if (close < 0) return end;
+      i = close + 1;
+    } else if (c === 0x5b || c === 0x7b) {
+      depth++;
+      i++;
+    } else if (c === 0x5d || c === 0x7d) {
+      depth = Math.max(0, depth - 1);
+      i++;
+    } else if (c === 0x2f || isDelimiter(c)) {
+      // A name, or a stray delimiter: an operand at most.
+      i++;
+      while (i < d.length && !isSpace(d[i]) && !isDelimiter(d[i])) i++;
+    } else {
+      const start = i;
+      while (i < d.length && !isSpace(d[i]) && !isDelimiter(d[i])) i++;
+      // A token that reaches the end of the data may be cut short itself.
+      if (i >= d.length) return end;
+      const token = String.fromCharCode(...d.subarray(start, i));
+      if (depth > 0 || OPERAND.test(token)) continue;
+      if (token === "BI") inline = true;
+      else if (token === "ID" && inline) {
+        // The image's data runs to an EI between white space: the image is whole or dropped.
+        let k = i + 1;
+        for (;;) {
+          k = d.indexOf(0x45, k);
+          if (k < 0 || k + 1 >= d.length) return end;
+          if (d[k + 1] === 0x49 && isSpace(d[k - 1]) && (k + 2 >= d.length || isSpace(d[k + 2])))
+            break;
+          k++;
+        }
+        i = k + 2;
+        inline = false;
+        end = i;
+      } else if (!inline) end = i;
+    }
+  }
+  return end;
 }

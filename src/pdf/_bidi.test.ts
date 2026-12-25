@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { type BidiClass, bidiClass, bidiLevels, hasRtl, mirrored, visualOrder } from "./_bidi.js";
+import {
+  type BidiClass,
+  bidiClass,
+  bidiLevels,
+  hasRtl,
+  mirrored,
+  readingOrder,
+  visualOrder,
+} from "./_bidi.js";
 
 const levelsOf = (text: string, rtl: boolean) => {
   const chars = [...text];
@@ -117,5 +125,53 @@ describe("bidi levels", () => {
       levelsOf(text, true);
     }
     expect(performance.now() - started).toBeLessThan(3000);
+  });
+});
+
+describe("reading a drawn line", () => {
+  /** A line as a PDF draws it: the bidi order, each character as it is coded (no mirroring). */
+  const drawn = (text: string, rtl: boolean) => {
+    const chars = [...text];
+    return visualOrder(levelsOf(text, rtl))
+      .map((i) => chars[i])
+      .join("");
+  };
+  const read = (line: string, rtl: boolean) => {
+    const units = [...line];
+    return readingOrder(units, rtl)
+      .order.map((i) => units[i])
+      .join("");
+  };
+  const flip = (s: string) => [...s].reverse().join("");
+
+  it.each([
+    "חוק תאגידי מים וביוב (תיקון מס' 19), התשפ\"ו-2026",
+    'התקבל בכנסת ביום כ"ב בשבט התשפ"ו (9 בפברואר 2026);',
+    "1. בחוק תאגידי מים וביוב",
+    'בסעיף 6ז(ב) לחוק העיקרי, במקום "ח\' באלול"',
+    "أو محكمة الدعاوى الفيدرالية الأمريكية (U.S. Court of Federal Claims) أو",
+    "يجب عليك تقديم نموذج 8857، طلب إعفاء (Form 8857, Request for Innocent Spouse Relief).",
+    "مثل النموذجين 1099 وW-2، أو على",
+  ])("puts a right-to-left line back in reading order: %s", (text) => {
+    expect(read(drawn(text, true), true)).toBe(text);
+  });
+
+  it("puts a left-to-right line with right-to-left words back in reading order", () => {
+    const text = "the word שלום עולם and (ספר) here";
+    expect(read(drawn(text, false), false)).toBe(text);
+  });
+
+  it("ends a Latin run at the sign drawn against it", () => {
+    // The line of an Arabic paragraph broken inside an English title: the comma after "Rights"
+    // was Latin in the paragraph; on the line alone it would stand before "Publication".
+    const line = `Publication 556, Examination of Returns, Appeal Rights,( ${flip("الاسترداد")}`;
+    expect(read(line, true)).toBe(
+      "الاسترداد (Publication 556, Examination of Returns, Appeal Rights,",
+    );
+  });
+
+  it("reads a number by a Latin word as part of it, else among the line's words", () => {
+    expect(read(`Form 8857 ${flip("نموذج")}`, true)).toBe("نموذج Form 8857");
+    expect(read(`.)Form 8857( 8857 ${flip("والنموذج")}`, true)).toBe("والنموذج 8857 (Form 8857).");
   });
 });

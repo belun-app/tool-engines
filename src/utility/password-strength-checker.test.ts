@@ -2,12 +2,18 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  ATTACKS,
   DICTIONARY_SIZES,
   MAX_ANALYSED,
+  PWNED_RANGE_URL,
   SCORE_BITS,
   checkPasswordStrength,
+  countInPwnedRange,
+  crackTimes,
   parseWordList,
+  pwnedCount,
   scoreForBits,
+  sha1Hex,
 } from "./password-strength-checker.js";
 
 const YEAR = 2026;
@@ -364,5 +370,94 @@ describe("checkPasswordStrength — limits", () => {
       expect(Number.isFinite(r.guessesLog10)).toBe(true);
       expect(r.guessesLog10).toBeGreaterThanOrEqual(0);
     }
+  });
+});
+
+describe("crack time per attack", () => {
+  it("uses zxcvbn's four speeds, the last one being the score's crack time", () => {
+    expect(ATTACKS.map((a) => a.id)).toEqual([
+      "online-throttled",
+      "online",
+      "offline-slow",
+      "offline-fast",
+    ]);
+    const r = check("k#9Lm$2xQw");
+    expect(r.attacks).toHaveLength(4);
+    expect(r.attacks[3].seconds).toBeCloseTo(r.crackTimeSeconds, 6);
+    expect(r.attacks[3].crackTime).toEqual(r.crackTime);
+  });
+
+  it("divides the guesses by each speed", () => {
+    // 10^6 guesses: 36 000 000 s throttled (~1 year), 100 000 s online (1 day),
+    // 100 s offline slow (2 minutes), 0.0001 s offline fast.
+    const [throttled, online, slow, fast] = crackTimes(6);
+    expect(throttled.seconds).toBeCloseTo(3.6e7, 0);
+    expect(throttled.crackTime).toEqual({ value: 1, unit: "year" });
+    expect(online.crackTime).toEqual({ value: 1, unit: "day" });
+    expect(slow.crackTime).toEqual({ value: 2, unit: "minute" });
+    expect(fast.crackTime).toEqual({ value: 0, unit: "instant" });
+  });
+
+  it("gives the empty password instant times everywhere but the throttled login", () => {
+    const r = check("");
+    expect(r.attacks.map((a) => a.crackTime.unit)).toEqual([
+      "second",
+      "instant",
+      "instant",
+      "instant",
+    ]);
+  });
+});
+
+describe("breach check (Pwned Passwords range API)", () => {
+  // SHA-1 of "Password1!", checked with sha1sum; 585,195 hits on 2026-12-17.
+  const HASH = "32CA9FC1A0F5B6330E3F4C8C1BBECDE9BEDB9573";
+  const RANGE = [
+    "FC0FFEE0000000000000000000000000000:3",
+    "FC1A0F5B6330E3F4C8C1BBECDE9BEDB9573:585195",
+    "FC1A0F5B6330E3F4C8C1BBECDE9BEDB9574:0",
+  ].join("\r\n");
+
+  it("hashes with SHA-1 in upper-case hex, over UTF-8", async () => {
+    expect(await sha1Hex("Password1!")).toBe(HASH);
+    // printf 'пароль' | sha1sum (UTF-8 bytes)
+    expect(await sha1Hex("пароль")).toBe("5670B4358AE287FE8E74C2FF6F6293F905409077");
+  });
+
+  it("finds the suffix in a CRLF response, any case, and ignores padding rows", () => {
+    expect(countInPwnedRange(RANGE, HASH.slice(5))).toBe(585195);
+    expect(countInPwnedRange(RANGE, HASH.slice(5).toLowerCase())).toBe(585195);
+    expect(countInPwnedRange(RANGE, "FC1A0F5B6330E3F4C8C1BBECDE9BEDB9574")).toBe(0);
+    expect(countInPwnedRange(RANGE, "0000000000000000000000000000000000A")).toBe(0);
+    expect(countInPwnedRange("", HASH.slice(5))).toBe(0);
+  });
+
+  it("sends only the 5-character prefix and returns the count", async () => {
+    const urls: string[] = [];
+    const n = await pwnedCount("Password1!", async (url) => {
+      urls.push(url);
+      return RANGE;
+    });
+    expect(n).toBe(585195);
+    expect(urls).toEqual([`${PWNED_RANGE_URL}32CA9`]);
+  });
+
+  it("passes a network error on instead of reporting 'not found'", async () => {
+    await expect(
+      pwnedCount("Password1!", async () => {
+        throw new Error("offline");
+      }),
+    ).rejects.toThrow("offline");
+  });
+
+  it("does not ask for an empty password", async () => {
+    let called = false;
+    expect(
+      await pwnedCount("", async () => {
+        called = true;
+        return "";
+      }),
+    ).toBe(0);
+    expect(called).toBe(false);
   });
 });

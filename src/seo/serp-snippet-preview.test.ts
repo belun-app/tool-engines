@@ -157,4 +157,13 @@ describe("previewSerpSnippet", () => {
     });
     expect(r.keyword?.inUrl).toBe(true);
   });
+
+  it("shows an internationalised domain in Unicode, as Google does", () => {
+    const typed = previewSerpSnippet({ url: "пример.рф/кофе" });
+    expect(typed.url.domain).toBe("пример.рф");
+    expect(typed.url.breadcrumb).toBe("пример.рф › кофе");
+    const encoded = previewSerpSnippet({ url: "https://www.xn--e1afmkfd.xn--p1ai/" });
+    expect(encoded.url.domain).toBe("пример.рф");
+    expect(encoded.url.full).toBe("https://www.xn--e1afmkfd.xn--p1ai/");
+  });
 });

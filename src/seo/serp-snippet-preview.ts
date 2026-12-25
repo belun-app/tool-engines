@@ -13,6 +13,8 @@
  * U+0020..U+007E they are identical to the Helvetica widths of the Adobe Core 14 AFM.
  */
 
+import { hostToUnicode } from "./_punycode.js";
+
 export type SerpDevice = "desktop" | "mobile";
 
 export type SerpFieldStatus = "empty" | "short" | "ok" | "long";
@@ -293,7 +295,8 @@ function parseUrl(raw: string | undefined): SerpUrlPreview {
     return { valid: false, domain: "", breadcrumb: input, full: input, https: false };
   }
 
-  const domain = parsed.hostname.replace(/^www\./i, "");
+  // Google shows an internationalised domain in Unicode, not as xn--… Punycode.
+  const domain = hostToUnicode(parsed.hostname).replace(/^www\./i, "");
   const segments = parsed.pathname
     .split("/")
     .filter(Boolean)

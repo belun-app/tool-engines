@@ -51,6 +51,28 @@ export interface MemeCaptionLayout {
   empty: boolean;
 }
 
+/**
+ * The layout rules in one place, so the pages can quote the numbers the tool really uses.
+ */
+export const MEME_RULES = {
+  /** Default starting font size as a fraction of the image height. */
+  fontScale: 0.1,
+  /** A caption is shrunk until it fits this many lines. */
+  maxLines: 4,
+  /** ...and this share of the image height (top or bottom). */
+  blockShare: 0.45,
+  /** Each shrink step multiplies the font size by this factor. */
+  shrinkFactor: 0.92,
+  /** Auto-shrink never goes below this. */
+  minFontSizePx: 10,
+  /** Baseline-to-baseline distance as a multiple of the font size. */
+  lineHeight: 1.12,
+  /** Outline width outside the letters = font size / this. */
+  strokeDivisor: 12,
+  /** Longest side of the canvas and of the downloaded PNG. */
+  maxSide: 2000,
+} as const;
+
 const EMPTY_LAYOUT: MemeCaptionLayout = {
   lines: [],
   fontSizePx: 0,
@@ -141,12 +163,12 @@ export function layoutMemeCaption(
   const height = Number.isFinite(options.height) ? Math.max(1, options.height) : 1;
   const {
     position,
-    fontScale = 0.1,
+    fontScale = MEME_RULES.fontScale,
     paddingScale = 0.04,
-    lineHeight = 1.12,
+    lineHeight = MEME_RULES.lineHeight,
     uppercase = true,
-    maxLines = 4,
-    minFontSizePx = 10,
+    maxLines = MEME_RULES.maxLines,
+    minFontSizePx = MEME_RULES.minFontSizePx,
   } = options;
 
   const text = normalizeCaption(rawText, uppercase);
@@ -155,7 +177,7 @@ export function layoutMemeCaption(
   const padX = width * Math.max(0, paddingScale);
   const padY = height * 0.035;
   const maxTextWidth = Math.max(1, width - padX * 2);
-  const maxBlockHeight = height * 0.45;
+  const maxBlockHeight = height * MEME_RULES.blockShare;
 
   let size = Math.max(minFontSizePx, Math.round(height * Math.max(0.01, fontScale)));
   let lines = wrapMemeText(text, maxTextWidth, size, measure);
@@ -164,13 +186,13 @@ export function layoutMemeCaption(
     size > minFontSizePx &&
     (lines.length > maxLines || lines.length * size * lineHeight > maxBlockHeight)
   ) {
-    size = Math.max(minFontSizePx, Math.floor(size * 0.92));
+    size = Math.max(minFontSizePx, Math.floor(size * MEME_RULES.shrinkFactor));
     lines = wrapMemeText(text, maxTextWidth, size, measure);
   }
 
   const step = size * lineHeight;
   const blockHeight = lines.length * step;
-  const strokeWidthPx = Math.max(1, size / 12);
+  const strokeWidthPx = Math.max(1, size / MEME_RULES.strokeDivisor);
 
   const placed: MemeLine[] = lines.map((line, i) => {
     const y =
@@ -201,7 +223,7 @@ export function memeFontString(fontSizePx: number, fontFamily: string): string {
 export function fitWithin(
   width: number,
   height: number,
-  maxSide = 2000,
+  maxSide: number = MEME_RULES.maxSide,
 ): { width: number; height: number; scale: number } {
   const w = Number.isFinite(width) && width > 0 ? width : 1;
   const h = Number.isFinite(height) && height > 0 ? height : 1;
@@ -209,6 +231,66 @@ export function fitWithin(
   if (longest <= maxSide) return { width: Math.round(w), height: Math.round(h), scale: 1 };
   const scale = maxSide / longest;
   return { width: Math.round(w * scale), height: Math.round(h * scale), scale };
+}
+
+/**
+ * The size shown next to the buttons: the canvas size, plus the original size when the
+ * picture was reduced to fit `maxSide` (the download is the canvas, so it is smaller too).
+ */
+export function memeSizeLabel(
+  originalWidth: number,
+  originalHeight: number,
+  lang: "en" | "ru" = "en",
+  maxSide: number = MEME_RULES.maxSide,
+): string {
+  const fitted = fitWithin(originalWidth, originalHeight, maxSide);
+  const size = `${fitted.width} × ${fitted.height}`;
+  if (fitted.scale === 1) return size;
+  const from = `${Math.round(originalWidth)} × ${Math.round(originalHeight)}`;
+  return lang === "ru" ? `${size}, уменьшено с ${from}` : `${size}, reduced from ${from}`;
+}
+
+const round1 = (n: number) => Math.round(n * 10) / 10;
+
+/**
+ * The numbers of the worked example on the tool pages, from the same rules the layout uses:
+ * the canvas size, the starting font and outline, the caption zone, the height of a full
+ * `maxLines` block and the first shrink steps.
+ */
+export function memeExampleNumbers(originalWidth: number, originalHeight: number) {
+  const fitted = fitWithin(originalWidth, originalHeight);
+  const fontPx = Math.max(
+    MEME_RULES.minFontSizePx,
+    Math.round(fitted.height * MEME_RULES.fontScale),
+  );
+  const steps: number[] = [];
+  let size = fontPx;
+  for (let i = 0; i < 3 && size > MEME_RULES.minFontSizePx; i++) {
+    size = Math.max(MEME_RULES.minFontSizePx, Math.floor(size * MEME_RULES.shrinkFactor));
+    steps.push(size);
+  }
+  return {
+    width: fitted.width,
+    height: fitted.height,
+    fontPx,
+    strokePx: Math.max(1, fontPx / MEME_RULES.strokeDivisor),
+    zonePx: round1(fitted.height * MEME_RULES.blockShare),
+    fullBlockPx: round1(MEME_RULES.maxLines * fontPx * MEME_RULES.lineHeight),
+    shrinkSteps: steps,
+  };
+}
+
+/**
+ * Whether a font family is installed, by the classic width test: text set in
+ * "Family, generic" measures the same as in "generic" alone only when the family is missing.
+ * `measure` returns the width of a fixed sample string in the given font-family list.
+ */
+export function fontInstalled(family: string, measure: (fontFamily: string) => number): boolean {
+  const name = family.trim();
+  if (!name) return false;
+  return ["monospace", "serif", "sans-serif"].some(
+    (generic) => Math.abs(measure(`${name}, ${generic}`) - measure(generic)) > 0.5,
+  );
 }
 
 /** `cat.jpg` + "top text" -> `top-text-meme.png`, falling back to the source name. */

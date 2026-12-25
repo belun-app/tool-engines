@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { binaryToText, byteToBits, encodeText, textToBinary } from "./text-to-binary.js";
+import {
+  BINARY_ENCODINGS,
+  type BinaryEncoding,
+  type BinarySeparator,
+  binaryToText,
+  breakdown,
+  byteToBits,
+  encodeText,
+  suggestEncodings,
+  textScore,
+  textToBinary,
+} from "./text-to-binary.js";
 
 describe("textToBinary", () => {
   it("encodes ASCII as 8-bit groups ('A' = 65 = 01000001)", () => {
@@ -184,5 +195,320 @@ describe("binaryToText", () => {
     const s = "Съешь же ещё этих мягких французских булок";
     const bin = textToBinary(s, { encoding: "windows-1251", separator: "none" }).binary;
     expect(binaryToText(bin, { encoding: "windows-1251" }).text).toBe(s);
+  });
+});
+
+describe("more encodings", () => {
+  it("writes UTF-16 as 16-bit code units, an emoji as a surrogate pair", () => {
+    // я = U+044F
+    expect(textToBinary("я", { encoding: "utf-16" })).toMatchObject({
+      binary: "0000010001001111",
+      charCount: 1,
+      byteCount: 2,
+      bitCount: 16,
+    });
+    // U+1F600 = D83D DE00
+    expect(textToBinary("😀", { encoding: "utf-16" }).binary).toBe(
+      "1101100000111101 1101111000000000",
+    );
+    expect(encodeText("Hi", "utf-16").bytes).toEqual(Uint8Array.of(0, 0x48, 0, 0x69));
+  });
+
+  it("reads UTF-16 groups and long runs of 16-bit units", () => {
+    expect(binaryToText("0000010001001111 0000000001001000", { encoding: "utf-16" })).toMatchObject(
+      {
+        text: "яH",
+        byteCount: 4,
+        isValid: true,
+      },
+    );
+    expect(binaryToText("00000100010011110000000001001000", { encoding: "utf-16" }).text).toBe(
+      "яH",
+    );
+    // A short group is a code unit with its leading zeros left off.
+    expect(binaryToText("1001000", { encoding: "utf-16" }).text).toBe("H");
+    // 24 bits are not whole 16-bit units.
+    expect(binaryToText("1".repeat(24), { encoding: "utf-16" }).issues).toEqual([
+      { kind: "not-whole-bytes", group: "1".repeat(24), bits: 24 },
+    ]);
+  });
+
+  it("replaces a lone UTF-16 surrogate and says so", () => {
+    const r = binaryToText("1101100000111101 0000000001001000", { encoding: "utf-16" });
+    expect(r.text).toBe("\uFFFDH");
+    expect(r.issues).toEqual([{ kind: "invalid-utf16" }]);
+  });
+
+  it("encodes KOI8-R and CP866 from the platform decoder (я = D1 and EF)", () => {
+    expect(textToBinary("я", { encoding: "koi8-r" }).binary).toBe("11010001");
+    expect(textToBinary("я", { encoding: "ibm866" }).binary).toBe("11101111");
+    expect(textToBinary("А", { encoding: "ibm866" }).binary).toBe("10000000");
+    const s = "Съешь же ещё этих мягких французских булок";
+    for (const encoding of ["koi8-r", "ibm866"] as const) {
+      const bin = textToBinary(s, { encoding }).binary;
+      expect(binaryToText(bin, { encoding }).text).toBe(s);
+    }
+  });
+
+  it("names № as missing from KOI8-R, which Windows-1251 and CP866 have", () => {
+    expect(textToBinary("№", { encoding: "koi8-r" }).unencodable).toEqual(["№"]);
+    expect(textToBinary("№", { encoding: "windows-1251" }).binary).toBe("10111001");
+    expect(textToBinary("№", { encoding: "ibm866" }).binary).toBe("11111100");
+  });
+
+  it("writes code points in base 2, at least 8 digits, never without a separator", () => {
+    expect(textToBinary("Hя", { encoding: "code-points" })).toEqual({
+      binary: "01001000 10001001111",
+      charCount: 2,
+      byteCount: null,
+      bitCount: 19,
+      unencodable: [],
+    });
+    expect(textToBinary("Hя", { encoding: "code-points", separator: "none" }).binary).toBe(
+      "01001000 10001001111",
+    );
+    expect(textToBinary("😀", { encoding: "code-points" }).binary).toBe("11111011000000000");
+  });
+
+  it("reads code points, including the unpadded form other converters write", () => {
+    expect(binaryToText("1001000 10001001111", { encoding: "code-points" })).toEqual({
+      text: "Hя",
+      charCount: 2,
+      byteCount: null,
+      bitCount: 18,
+      isValid: true,
+      issues: [],
+    });
+    const r = binaryToText(`1101100000111101 1 ${"1".repeat(22)}`, {
+      encoding: "code-points",
+    });
+    expect(r.issues).toEqual([
+      { kind: "not-code-point", group: "1101100000111101" },
+      { kind: "not-code-point", group: "1".repeat(22) },
+    ]);
+    expect(r.text).toBe("\u0001");
+  });
+
+  it("round-trips mixed text in every encoding that can hold it", () => {
+    const s = "Hello, мир! 2026";
+    for (const encoding of BINARY_ENCODINGS) {
+      for (const separator of ["space", "none", "newline"] as const) {
+        const bin = textToBinary(s, { encoding, separator }).binary;
+        expect(binaryToText(bin, { encoding }).text, `${encoding}/${separator}`).toBe(s);
+      }
+    }
+  });
+
+  it("decodes a megabit run without separators (no stack overflow)", () => {
+    const s = "Привет, мир! ".repeat(80000);
+    const bin = textToBinary(s, { separator: "none" }).binary;
+    expect(bin.length).toBeGreaterThan(10_000_000);
+    expect(binaryToText(bin).text).toBe(s);
+  });
+});
+
+describe("breakdown", () => {
+  it("lists each character with its code point and groups", () => {
+    expect(breakdown("Hя", "utf-8")).toEqual({
+      rows: [
+        { char: "H", codePoint: 72, groups: ["01001000"] },
+        { char: "я", codePoint: 1103, groups: ["11010001", "10001111"] },
+      ],
+      total: 2,
+    });
+    expect(breakdown("😀", "utf-16").rows[0].groups).toEqual([
+      "1101100000111101",
+      "1101111000000000",
+    ]);
+    // A character the code page lacks has no groups.
+    expect(breakdown("я😀", "windows-1251").rows.map((r) => r.groups)).toEqual([["11111111"], []]);
+  });
+
+  it("stops at the limit but counts every character", () => {
+    const r = breakdown("a".repeat(100), "utf-8", 64);
+    expect(r.rows).toHaveLength(64);
+    expect(r.total).toBe(100);
+  });
+});
+
+describe("suggestEncodings", () => {
+  const bin = (s: string, encoding: BinaryEncoding, separator: BinarySeparator = "space") =>
+    textToBinary(s, { encoding, separator }).binary;
+  const suggest = (binary: string, current: BinaryEncoding) =>
+    suggestEncodings(binary, current, binaryToText(binary, { encoding: current }));
+  const CODE_PAGES = ["windows-1251", "koi8-r", "ibm866"] as const;
+
+  it("finds the Cyrillic code page of bytes that are not UTF-8", () => {
+    for (const encoding of CODE_PAGES) {
+      expect(suggest(bin("Привет, мир", encoding), "utf-8")).toEqual([
+        { encoding, text: "Привет, мир" },
+      ]);
+      expect(suggest(bin("ПРИВЕТ", encoding), "utf-8")[0]?.encoding).toBe(encoding);
+    }
+  });
+
+  // Regression: the old letter-share test picked KOI8-R for «дом» in Windows-1251.
+  const WORDS = (
+    "дом мама папа мир код байт кофе компьютер буква привет пока нет хорошо спасибо человек " +
+    "время жизнь работа слово друг голова вопрос вода город земля отец женщина ночь машина " +
+    "любовь школа книга стол окно дверь улица небо солнце море лес снег хлеб молоко чай " +
+    "кошка собака утро вечер зима лето музыка песня фильм урок учитель текст файл число " +
+    "память экран телефон семья брат сестра бабушка тест ответ задача счастье дорога ёлка"
+  ).split(" ");
+  const PHRASES = ["Я тебя люблю", "Ты лучший", "С днём рождения", "Мама мыла раму", "Москва"];
+
+  it("tells Windows-1251, KOI8-R and CP866 apart on short words, never a wrong page first", () => {
+    const counts: string[] = [];
+    const items = [...WORDS, ...PHRASES];
+    for (const encoding of CODE_PAGES) {
+      for (const current of ["utf-8", ...CODE_PAGES.filter((e) => e !== encoding)] as const) {
+        let alone = 0;
+        for (const w of items) {
+          const s = suggest(bin(w, encoding), current).map((x) => x.encoding);
+          // The right page alone, the right page among close candidates, or silence.
+          if (s.length) expect(s, `${w}: ${encoding} read as ${current}`).toContain(encoding);
+          if (s.length === 1) alone++;
+        }
+        counts.push(`${encoding} as ${current}: ${alone}/${items.length}`);
+      }
+    }
+    // Measured 2026-12-21: the right page alone for 72–76 of 76 in every pair.
+    for (const c of counts) {
+      const [alone, total] = c.split(": ")[1].split("/").map(Number);
+      expect(alone / total, counts.join("; ")).toBeGreaterThanOrEqual(0.9);
+    }
+    expect(suggest(bin("дом", "windows-1251"), "utf-8")).toEqual([
+      { encoding: "windows-1251", text: "дом" },
+    ]);
+    expect(suggest(bin("мама", "koi8-r"), "utf-8")).toEqual([{ encoding: "koi8-r", text: "мама" }]);
+    expect(suggest(bin("Я тебя люблю", "koi8-r"), "windows-1251")[0]?.encoding).toBe("koi8-r");
+    expect(suggest(bin("Ты лучший", "windows-1251"), "koi8-r")[0]?.encoding).toBe("windows-1251");
+  });
+
+  it("stays quiet when the chosen encoding already reads right", () => {
+    const extra = [
+      "Hello",
+      "café",
+      "über",
+      "£5",
+      "€",
+      "😀",
+      "你好世界",
+      "сам",
+      "там",
+      "сон",
+      "Київ",
+    ];
+    for (const encoding of BINARY_ENCODINGS) {
+      for (const w of [...WORDS, ...PHRASES, ...extra]) {
+        const r = textToBinary(w, { encoding });
+        if (r.unencodable.length) continue;
+        expect(suggest(r.binary, encoding), `${w} in ${encoding}`).toEqual([]);
+      }
+    }
+  });
+
+  // Note: CP866 «сам» is E1 A0 AC, valid UTF-8 for the Mongolian ᠬ.
+  it("does not offer UTF-8 for a code-page word that is UTF-8 by accident", () => {
+    expect(binaryToText(bin("сам", "ibm866")).isValid).toBe(true);
+    expect(suggest(bin("сам", "ibm866"), "ibm866")).toEqual([]);
+  });
+
+  // Regression: é as a code point is one byte, 11101001, and the old version
+  // answered with KOI8-R «cafИ».
+  it("reads Latin-1 / code-point bytes of accented Latin text as code points", () => {
+    for (const w of [
+      "café",
+      "résumé",
+      "naïve",
+      "Hi é",
+      "señor",
+      "über",
+      "garçon",
+      "München",
+      "déjà vu",
+    ]) {
+      expect(suggest(bin(w, "code-points"), "utf-8"), w).toEqual([
+        { encoding: "code-points", text: w },
+      ]);
+    }
+    expect(suggest(bin("£5", "code-points"), "utf-8")[0]).toEqual({
+      encoding: "code-points",
+      text: "£5",
+    });
+  });
+
+  it("offers code points for 9–21-bit groups other converters write", () => {
+    expect(suggest("10000111111 10001000000 10000111000", "utf-8")).toEqual([
+      { encoding: "code-points", text: "при" },
+    ]);
+  });
+
+  // Note: € as a code point is 14 bits, which also reads as two 7-bit characters.
+  it("offers code points for a 14-bit group that UTF-8 mode reads as 7-bit ASCII", () => {
+    expect(binaryToText("10000010101100").text).toBe("A,");
+    expect(suggest("10000010101100", "utf-8")).toEqual([{ encoding: "code-points", text: "€" }]);
+  });
+
+  it("offers UTF-16 when 16-bit groups read as control characters", () => {
+    expect(suggest(bin("привет", "utf-16"), "utf-8")).toEqual([
+      { encoding: "utf-16", text: "привет" },
+    ]);
+    expect(suggest(bin("Hi", "utf-16"), "utf-8")).toEqual([{ encoding: "utf-16", text: "Hi" }]);
+  });
+
+  it("offers UTF-8 back from every other encoding", () => {
+    for (const current of ["windows-1251", "koi8-r", "ibm866", "utf-16", "code-points"] as const) {
+      expect(suggest(bin("привет", "utf-8"), current), current).toEqual([
+        { encoding: "utf-8", text: "привет" },
+      ]);
+    }
+  });
+
+  it("lists every candidate when one byte could be a letter in several code pages", () => {
+    const s = suggest(bin("Я", "koi8-r"), "utf-8");
+    expect(s.length).toBeGreaterThan(1);
+    expect(s.map((x) => x.encoding)).toContain("koi8-r");
+  });
+
+  // Regression: the old 2,048-group sample cut a two-byte letter in half, so valid
+  // UTF-8 got a Windows-1251 suggestion and the way back from Windows-1251 was lost.
+  it("never cuts a character when it samples a long input", () => {
+    const base = "Привет, мир! Это проверка. ".repeat(100);
+    const s = base.slice(0, 1177);
+    for (const separator of ["space", "none", "newline"] as const) {
+      const binary = bin(s, "utf-8", separator);
+      const full = binaryToText(binary);
+      expect(full.isValid).toBe(true);
+      expect(full.text).toBe(s);
+      expect(suggestEncodings(binary, "utf-8", full)).toEqual([]);
+      expect(suggestEncodings(binary, "utf-8")).toEqual([]);
+      expect(suggest(binary, "windows-1251")[0]?.encoding).toBe("utf-8");
+    }
+    for (let n = 1150; n < 1250; n++) {
+      expect(suggestEncodings(bin(base.slice(0, n), "utf-8"), "utf-8"), String(n)).toEqual([]);
+    }
+  });
+
+  it("stays fast on a megabyte of binary", () => {
+    const text = "Съешь же ещё этих мягких французских булок, да выпей чаю. ".repeat(20000);
+    const binary = bin(text, "koi8-r", "none");
+    const t0 = performance.now();
+    expect(suggestEncodings(binary, "utf-8")[0]?.encoding).toBe("koi8-r");
+    expect(performance.now() - t0).toBeLessThan(500);
+  });
+
+  it("ignores input that is not binary", () => {
+    expect(suggest("01001000 2", "utf-8")).toEqual([]);
+    expect(suggest("", "utf-8")).toEqual([]);
+  });
+});
+
+describe("textScore", () => {
+  it("scores real words above their misread forms", () => {
+    expect(textScore("кофе")).toBeGreaterThan(textScore("ЙНТЕ"));
+    expect(textScore("café")).toBeGreaterThan(textScore("cafИ"));
+    expect(textScore("Привет")).toBeGreaterThan(textScore("РџСЂРёРІРµС‚"));
+    expect(textScore("эхо")).toBeGreaterThan(textScore("¤їю"));
   });
 });

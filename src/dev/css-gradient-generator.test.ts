@@ -33,7 +33,7 @@ describe("buildGradient", () => {
     });
   });
 
-  it("writes stops in position order, whatever the row order (review B1/B2)", () => {
+  it("writes stops in position order, whatever the row order", () => {
     // "+ Add stop" used to append #22d3ee 50% after the 100% stop: CSS clamps it to 100%.
     const added = buildGradient({
       ...base,
@@ -316,7 +316,7 @@ describe("parseGradient", () => {
 });
 
 describe("colorAlphaSource (stop code field)", () => {
-  it("never takes alpha from the 4-digit prefix of a code being typed (acceptance blocker)", () => {
+  it("never takes alpha from the 4-digit prefix of a code being typed", () => {
     // Typing #ff0000 key by key passes through #ff00, a valid #rgba with alpha 0.
     for (const prefix of ["#ff00", "1e3a", "#63ab"])
       expect(colorAlphaSource(prefix)).toBe("short-hex");

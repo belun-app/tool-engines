@@ -10,11 +10,17 @@ export type DashMode = "keep" | "comma" | "hyphen" | "space";
 export type QuoteMode = "keep" | "straight" | "guillemets";
 
 export interface AiTextCleanerOptions {
-  /** What to do with em dashes (—), horizontal bars (―), and leftover en dashes (–). */
+  /**
+   * What to do with em dashes (—), horizontal bars (―) and spaced en dashes (–). Ranges
+   * (1990—2000), word links (Monday–Friday) and lines that open with a dash are kept apart.
+   */
   dashMode: DashMode;
   /** Straight typewriter quotes, Russian/French «guillemets», or leave them alone. */
   quoteMode: QuoteMode;
-  /** Delete zero-width spaces, soft hyphens, and byte-order marks. */
+  /**
+   * Delete zero-width spaces and non-joiners, word joiners, soft hyphens, byte-order marks and
+   * direction marks. A non-joiner that spells a word (Persian, Indic scripts) stays.
+   */
   removeZeroWidth: boolean;
   /** Turn non-breaking, thin, and ideographic spaces into a plain space. */
   fixUnicodeSpaces: boolean;
@@ -26,7 +32,7 @@ export interface AiTextCleanerOptions {
   removeBoldMarkers: boolean;
   /** Remove emoji and pictographs. */
   removeEmoji: boolean;
-  /** Collapse runs of spaces and trim the end of every line. */
+  /** Collapse runs of spaces inside a line and trim spaces at its end; indentation and tabs stay. */
   tidyWhitespace: boolean;
 }
 
@@ -70,19 +76,30 @@ export const DEFAULT_OPTIONS: AiTextCleanerOptions = {
 const EM_DASH = /[—―]/g;
 const EN_DASH = /–/g;
 const SMART_QUOTE = /[‘’‚‛“”„‟′″]/g;
-// Written as an alternation: a zero-width joiner inside a character class would
-// also match the glue that holds multi-codepoint emoji together.
-const ZERO_WIDTH = /​|‌|⁠|﻿|­/g;
+// Zero-width space, zero-width non-joiner, word joiner, byte-order mark, soft hyphen and the
+// left-to-right / right-to-left marks. Written as an alternation: a zero-width joiner inside a
+// character class would also match the glue that holds multi-codepoint emoji together.
+const ZERO_WIDTH = /​|‌|⁠|﻿|­|‎|‏/g;
+const ZWNJ = "‌";
+// Scripts where the zero-width non-joiner is spelling, not junk: Persian "می‌خواهم",
+// Kurdish, Urdu and the Indic scripts use it inside words.
+const ZWNJ_SCRIPT =
+  /[\p{Script=Arabic}\p{Script=Syriac}\p{Script=Devanagari}\p{Script=Bengali}\p{Script=Gurmukhi}\p{Script=Gujarati}\p{Script=Oriya}\p{Script=Tamil}\p{Script=Telugu}\p{Script=Kannada}\p{Script=Malayalam}\p{Script=Sinhala}]/u;
 const UNICODE_SPACE = /[   -   　᠎]/g;
 const ELLIPSIS = /…/g;
 const BULLET_LINE = /^[^\S\n]*[•‣▪●◦∙⁃·][^\S\n]*/gm;
 const BOLD_MARKER = /\*\*(?=\S)([\s\S]*?\S)\*\*|__(?=\S)([\s\S]*?\S)__/g;
 const ITALIC_MARKER = /(^|[^*\w])\*(?=\S)([^*\n]*?\S)\*(?!\*)/g;
-// A pictograph with its skin-tone modifiers, FE0F and ZWJ-joined parts; a flag (a pair of
-// regional indicators, which are not Extended_Pictographic); or a stray skin-tone modifier.
+// _word_ only at word borders, as Markdown reads it: snake_case and file_name_v2 stay.
+const UNDERSCORE_ITALIC = /(^|[^\p{L}\p{N}_])_(?=[^\s_])([^_\n]*?[^\s_])_(?![\p{L}\p{N}_])/gu;
+// A pictograph with its skin-tone modifiers, FE0F and ZWJ-joined parts; a keycap (1️⃣, #️⃣);
+// a flag (a pair of regional indicators, which are not Extended_Pictographic); or a stray
+// skin-tone modifier.
 const EMOJI =
-  /\p{Extended_Pictographic}(?:\p{Emoji_Modifier}|️|‍\p{Extended_Pictographic})*|\p{Regional_Indicator}{1,2}|\p{Emoji_Modifier}/gu;
-const DOUBLE_SPACE = /[^\S\n]{2,}/g;
+  /\p{Extended_Pictographic}(?:\p{Emoji_Modifier}|️|‍\p{Extended_Pictographic})*|[0-9#*]️?⃣|\p{Regional_Indicator}{1,2}|\p{Emoji_Modifier}/gu;
+// Two or more plain spaces after a visible character. Indentation at the start of a line and
+// tabs (code, nested lists, tab-separated tables) are not touched.
+const DOUBLE_SPACE = /(?<=\S) {2,}/g;
 // Trademark and copyright signs are pictographs by Unicode's definition but
 // nobody wants them stripped out of a document.
 const KEEP_PICTOGRAPHS = new Set(["©", "®", "™"]);
@@ -133,11 +150,14 @@ export function countAiMarkers(text: string): AiMarkerCounts {
     emDashes: countMatches(text, EM_DASH),
     enDashes: countMatches(text, EN_DASH),
     smartQuotes: countMatches(text, SMART_QUOTE),
-    zeroWidth: countMatches(text, ZERO_WIDTH),
+    zeroWidth: countZeroWidth(text),
     unicodeSpaces: countMatches(text, UNICODE_SPACE),
     ellipses: countMatches(text, ELLIPSIS),
     bullets: countMatches(text, BULLET_LINE),
-    boldMarkers: countMatches(text, BOLD_MARKER) + countMatches(text, ITALIC_MARKER),
+    boldMarkers:
+      countMatches(text, BOLD_MARKER) +
+      countMatches(text, ITALIC_MARKER) +
+      countMatches(text, UNDERSCORE_ITALIC),
     emoji: countEmoji(text),
     doubleSpaces: countMatches(text, DOUBLE_SPACE),
   };
@@ -158,73 +178,98 @@ export function totalMarkers(counts: AiMarkerCounts): number {
   );
 }
 
-/** True when nothing but spaces sits between the start of the line and `offset`. */
-function atLineStart(full: string, offset: number): boolean {
-  for (let i = offset - 1; i >= 0; i -= 1) {
-    const char = full[i];
-    if (char === "\n") return true;
-    if (char !== " " && char !== "\t") return false;
-  }
-  return true;
-}
+/** A line that opens with a dash is dialogue (Russian, French, Spanish) or a list item. */
+const DIALOGUE_LINE = /^[^\S\n]*[–—―]/;
+// An unspaced dash between two digits is a range: 1990—2000, 1—2—3. The lookarounds let a
+// chain convert in one pass. The minus sign (U+2212) is not a dash and is never touched.
+const DIGIT_RANGE = /(?<=\d)[–—―](?=\d)/g;
+// An unspaced en dash between two words links them: Monday–Friday, New York–London, A–Z.
+const WORD_LINK = /(?<=[\p{L}\p{N}])–(?=[\p{L}\p{N}])/gu;
+const SENTENCE_DASH = /[^\S\n]*[–—―][^\S\n]*/g;
 
-function atLineEnd(full: string, offset: number): boolean {
-  for (let i = offset; i < full.length; i += 1) {
-    const char = full[i];
-    if (char === "\n") return true;
-    if (char !== " " && char !== "\t") return false;
-  }
-  return true;
-}
+function rewriteLineDashes(line: string, mode: DashMode): string {
+  // In a dialogue line the dashes around the author's words are punctuation too:
+  // «— Привет, — сказал он. — Как дела?» keeps every one of them.
+  if (DIALOGUE_LINE.test(line)) return line;
 
-function lastVisibleChar(full: string, offset: number): string {
-  for (let i = offset - 1; i >= 0; i -= 1) {
-    const char = full[i];
-    if (char !== " " && char !== "\t") return char;
-  }
-  return "";
+  const out = line.replace(DIGIT_RANGE, "-").replace(WORD_LINK, "-");
+  const replacement = mode === "comma" ? ", " : mode === "hyphen" ? " - " : " ";
+
+  return out.replace(SENTENCE_DASH, (match: string, offset: number) => {
+    // A dangling dash at the end of a line gets dropped, commas included:
+    // "the point was, \n" reads worse than "the point was\n".
+    if (offset + match.length >= out.length) return "";
+    const prev = out[offset - 1] ?? "";
+    const next = out[offset + match.length] ?? "";
+    // A spaced dash between numbers may be a range ("pages 5 – 10") or a pause
+    // ("В 2020 — 15 человек"). A spaced hyphen reads right either way; a comma or
+    // a glued "2020-15" would not.
+    if (/\d/.test(prev) && /\d/.test(next)) return " - ";
+    // Already punctuated: "wait, — he said" only needs the space.
+    if (mode === "comma" && prev && ",;:.!?…".includes(prev)) return " ";
+    return replacement;
+  });
 }
 
 function rewriteDashes(text: string, mode: DashMode): string {
   if (mode === "keep") return text;
-
-  // A dash between two numbers is a range. Turning "1990—2000" into "1990, 2000"
-  // changes the meaning, so ranges always collapse to a plain hyphen instead.
-  let out = text.replace(
-    /(\d)[^\S\n]*[–—―−][^\S\n]*(\d)/g,
-    (_match, left: string, right: string) => `${left}-${right}`,
-  );
-
-  const replacement = mode === "comma" ? ", " : mode === "hyphen" ? " - " : " ";
-
-  out = out.replace(/[^\S\n]*[–—―][^\S\n]*/g, (match, offset: number) => {
-    // A dash opening a line is dialogue punctuation in Russian, French, and
-    // Spanish, and a list marker in plain-text notes. Both stay as they are.
-    if (atLineStart(out, offset)) return match;
-    // A dangling dash at the end of a line gets dropped, commas included —
-    // "the point was, \n" reads worse than "the point was\n".
-    if (atLineEnd(out, offset + match.length)) return "";
-    if (mode === "comma") {
-      const prev = lastVisibleChar(out, offset);
-      // Already punctuated: "wait, — he said" only needs the space.
-      if (prev && ",;:.!?…".includes(prev)) return " ";
-    }
-    return replacement;
-  });
-
-  return out;
+  return text
+    .split("\n")
+    .map((line) => rewriteLineDashes(line, mode))
+    .join("\n");
 }
 
 /**
- * Straight double quotes become «…». Which half to use is decided by the
- * previous character rather than by alternating, so one unbalanced quote
- * earlier in the text does not flip every pair after it.
+ * Straight double quotes become «…», with „…“ for a quote inside a quote. Opening or
+ * closing is decided by the previous character rather than by alternating, so one
+ * unbalanced quote earlier in the text does not flip every pair after it. A quote right
+ * after a digit with no quote open is an inch mark (5" wide) and stays straight. The
+ * nesting level resets at every line break.
  */
 function toGuillemets(text: string): string {
-  return text.replace(/"/g, (_match, offset: number) => {
-    const prev = offset > 0 ? text[offset - 1] : "";
-    return prev === "" || /[\s([{«—–-]/.test(prev) ? "«" : "»";
-  });
+  let out = "";
+  let depth = 0;
+  for (const char of text) {
+    if (char === "\n") depth = 0;
+    if (char !== '"') {
+      out += char;
+      continue;
+    }
+    const prev = out.length > 0 ? out[out.length - 1] : "";
+    if (prev === "" || /[\s([{«„—–-]/.test(prev)) {
+      out += depth === 0 ? "«" : "„";
+      depth += 1;
+    } else if (depth === 0) {
+      out += /\d/.test(prev) ? '"' : "»";
+    } else {
+      depth -= 1;
+      out += depth === 0 ? "»" : "“";
+    }
+  }
+  return out;
+}
+
+/** A zero-width non-joiner between two letters of a script that spells with it. */
+function isSpellingZwnj(full: string, offset: number): boolean {
+  return (
+    full[offset] === ZWNJ &&
+    ZWNJ_SCRIPT.test(full[offset - 1] ?? "") &&
+    ZWNJ_SCRIPT.test(full[offset + 1] ?? "")
+  );
+}
+
+function removeZeroWidth(text: string): string {
+  return text.replace(ZERO_WIDTH, (char: string, offset: number, full: string) =>
+    isSpellingZwnj(full, offset) ? char : "",
+  );
+}
+
+function countZeroWidth(text: string): number {
+  let total = 0;
+  for (const match of text.matchAll(ZERO_WIDTH)) {
+    if (!isSpellingZwnj(text, match.index ?? 0)) total += 1;
+  }
+  return total;
 }
 
 function stripEmoji(text: string): string {
@@ -238,7 +283,7 @@ export function cleanAiText(text: string, options: AiTextCleanerOptions): string
   let out = text.replace(/\r\n?/g, "\n");
 
   if (options.removeZeroWidth) {
-    out = out.replace(ZERO_WIDTH, "");
+    out = removeZeroWidth(out);
   }
 
   if (options.fixUnicodeSpaces) {
@@ -275,15 +320,13 @@ export function cleanAiText(text: string, options: AiTextCleanerOptions): string
       .replace(BOLD_MARKER, (_match, bold?: string, underscored?: string) =>
         bold !== undefined ? bold : (underscored ?? ""),
       )
-      .replace(ITALIC_MARKER, (_match, lead: string, inner: string) => `${lead}${inner}`);
+      .replace(ITALIC_MARKER, (_match, lead: string, inner: string) => `${lead}${inner}`)
+      .replace(UNDERSCORE_ITALIC, (_match, lead: string, inner: string) => `${lead}${inner}`);
   }
 
   if (options.tidyWhitespace) {
-    out = out
-      .replace(DOUBLE_SPACE, " ")
-      .split("\n")
-      .map((line) => line.replace(/[^\S\n]+$/, ""))
-      .join("\n");
+    // Runs of spaces inside a line and spaces at its end. Indentation and tabs stay.
+    out = out.replace(DOUBLE_SPACE, " ").replace(/ +$/gm, "");
   }
 
   return out;

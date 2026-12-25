@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { htmlDocument, markdownToHtml, sanitizeHref } from "./markdown-to-html.js";
+import {
+  DOCUMENT_CSS,
+  decodeTextFile,
+  headingSlug,
+  htmlDocument,
+  htmlFileName,
+  markdownToHtml,
+  sanitizeHref,
+} from "./markdown-to-html.js";
 
 const html = (md: string) => markdownToHtml(md).html;
 
@@ -60,8 +68,8 @@ describe("markdownToHtml basics", () => {
   });
 });
 
-// The cases of review finding B1/B2 (2026-12-02): these came out as broken HTML before.
-describe("nested and multi-line blocks (review B1, B2)", () => {
+// Nested and multi-line blocks: these came out as broken HTML before.
+describe("nested and multi-line blocks", () => {
   it("keeps a nested list inside its parent item", () => {
     expect(html("- fruit\n  - apple\n  - pear\n- veg")).toBe(
       "<ul>\n<li>fruit\n<ul>\n<li>apple</li>\n<li>pear</li>\n</ul>\n</li>\n<li>veg</li>\n</ul>",
@@ -130,8 +138,8 @@ describe("nested and multi-line blocks (review B1, B2)", () => {
   });
 });
 
-// Review findings M1/M3: everyday syntax that used to come out as literal text.
-describe("CommonMark syntax (review M1, M3)", () => {
+// Everyday syntax that used to come out as literal text.
+describe("CommonMark syntax", () => {
   it("honours backslash escapes", () => {
     expect(html("\\*not em\\*")).toBe("<p>*not em*</p>");
     expect(html("\\# not a heading")).toBe("<p># not a heading</p>");
@@ -284,6 +292,14 @@ describe("htmlDocument", () => {
     expect(doc).toContain("<body>\n<p>Привет</p>\n</body>");
     expect(htmlDocument("", "  ")).toContain("<title>Document</title>");
   });
+
+  it("adds the stylesheet only when asked", () => {
+    expect(htmlDocument("<p>x</p>", "T")).not.toContain("<style>");
+    const styled = htmlDocument("<p>x</p>", "T", "en", true);
+    expect(styled).toContain(`<style>\n${DOCUMENT_CSS}</style>\n</head>`);
+    expect(styled).toContain("<body>\n<p>x</p>\n</body>");
+    expect(DOCUMENT_CSS).toContain("prefers-color-scheme: dark");
+  });
 });
 
 describe("link safety", () => {
@@ -388,5 +404,121 @@ describe("large and hostile inputs", () => {
       '## Section\n\nSome *text* with a [link](https://example.com "t") and `code`.\n\n- one\n  - two\n- three\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```js\nlet x = 1;\n```\n\n> quote\n> more\n\n';
     const out = timed(section.repeat(2000));
     expect(out.split("<table>").length - 1).toBe(2000);
+  });
+});
+
+describe("option: line breaks as <br>", () => {
+  it("keeps CommonMark soft breaks by default", () => {
+    expect(html("one\ntwo")).toBe("<p>one\ntwo</p>");
+  });
+
+  it("turns every soft break into <br> when asked", () => {
+    expect(markdownToHtml("one\ntwo\nthree", { breaks: true }).html).toBe(
+      "<p>one<br>\ntwo<br>\nthree</p>",
+    );
+    // A hard break stays a single <br>; list items and quotes get them too.
+    expect(markdownToHtml("a  \nb", { breaks: true }).html).toBe("<p>a<br>\nb</p>");
+    expect(markdownToHtml("- a\n  b", { breaks: true }).html).toBe(
+      "<ul>\n<li>a<br>\nb</li>\n</ul>",
+    );
+    expect(markdownToHtml("> a\n> b", { breaks: true }).html).toBe(
+      "<blockquote>\n<p>a<br>\nb</p>\n</blockquote>",
+    );
+  });
+
+  it("does not touch code", () => {
+    expect(markdownToHtml("```\na\nb\n```", { breaks: true }).html).toBe(
+      "<pre><code>a\nb\n</code></pre>",
+    );
+  });
+});
+
+describe("option: heading ids", () => {
+  const ids = (md: string) => markdownToHtml(md, { headingIds: true }).html;
+
+  it("gives no ids by default", () => {
+    expect(html("## Getting started")).toBe("<h2>Getting started</h2>");
+  });
+
+  it("uses GitHub's slug rules", () => {
+    expect(ids("## Getting started")).toBe('<h2 id="getting-started">Getting started</h2>');
+    expect(headingSlug("What's new in v2.1?")).toBe("whats-new-in-v21");
+    expect(headingSlug("C++ & C#")).toBe("c--c");
+    expect(headingSlug("snake_case and kebab-case")).toBe("snake_case-and-kebab-case");
+    expect(headingSlug("Привет, мир!")).toBe("привет-мир");
+    expect(headingSlug("Ёлка  2")).toBe("ёлка--2");
+  });
+
+  it("slugs the visible text: markup and code count, images do not", () => {
+    expect(ids("## The `npm i` **step** [link](https://e.x)")).toBe(
+      '<h2 id="the-npm-i-step-link">The <code>npm i</code> <strong>step</strong> <a href="https://e.x">link</a></h2>',
+    );
+    expect(ids("# ![logo](l.png) Title")).toBe(
+      '<h1 id="-title"><img src="l.png" alt="logo"> Title</h1>',
+    );
+    expect(ids("Setext\nheading\n===")).toBe('<h1 id="setext-heading">Setext\nheading</h1>');
+  });
+
+  it("numbers repeats as GitHub does", () => {
+    expect(ids("# A\n# A\n# A\n# A-1")).toBe(
+      '<h1 id="a">A</h1>\n<h1 id="a-1">A</h1>\n<h1 id="a-2">A</h1>\n<h1 id="a-1-1">A-1</h1>',
+    );
+  });
+
+  it("leaves out an empty id and escapes nothing unsafe into it", () => {
+    expect(ids("## !!!")).toBe("<h2>!!!</h2>");
+    expect(ids('## "><script>')).toBe('<h2 id="script">&quot;&gt;&lt;script&gt;</h2>');
+  });
+
+  it("a table of contents link reaches its heading", () => {
+    const out = ids("[Setup](#setup)\n\n## Setup");
+    expect(out).toContain('<a href="#setup">Setup</a>');
+    expect(out).toContain('<h2 id="setup">Setup</h2>');
+  });
+});
+
+describe("decodeTextFile", () => {
+  const bytes = (...b: number[]) => new Uint8Array(b);
+  const utf8 = (s: string) => new TextEncoder().encode(s);
+
+  it("reads UTF-8 and drops a BOM", () => {
+    expect(decodeTextFile(utf8("# Привет"))).toEqual({ text: "# Привет", encoding: "utf-8" });
+    expect(decodeTextFile(bytes(0xef, 0xbb, 0xbf, 0x23, 0x20, 0x41))?.text).toBe("# A");
+  });
+
+  it("reads UTF-16 with a BOM", () => {
+    expect(decodeTextFile(bytes(0xff, 0xfe, 0x41, 0x00, 0x1f, 0x04))).toEqual({
+      text: "AП",
+      encoding: "utf-16le",
+    });
+    expect(decodeTextFile(bytes(0xfe, 0xff, 0x00, 0x41))?.text).toBe("A");
+  });
+
+  it("falls back to the given code page for bytes that are not UTF-8", () => {
+    // "Привет" in Windows-1251.
+    const cp1251 = bytes(0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2);
+    expect(decodeTextFile(cp1251, "windows-1251")).toEqual({
+      text: "Привет",
+      encoding: "windows-1251",
+    });
+    expect(decodeTextFile(bytes(0x63, 0x61, 0x66, 0xe9))).toEqual({
+      text: "café",
+      encoding: "windows-1252",
+    });
+  });
+
+  it("refuses a binary file", () => {
+    expect(decodeTextFile(bytes(0x89, 0x50, 0x4e, 0x47, 0x00, 0x00))).toBeNull();
+  });
+});
+
+describe("htmlFileName", () => {
+  it("swaps a Markdown extension for .html", () => {
+    expect(htmlFileName("README.md")).toBe("README.html");
+    expect(htmlFileName("notes.Markdown")).toBe("notes.html");
+    expect(htmlFileName("draft.txt")).toBe("draft.html");
+    expect(htmlFileName("v1.2.md")).toBe("v1.2.html");
+    expect(htmlFileName("")).toBe("markdown.html");
+    expect(htmlFileName(".md")).toBe("markdown.html");
   });
 });

@@ -3,6 +3,8 @@
  * headings, lists and columns as it does on any other page, and finds the pictures of a scan.
  */
 
+import { centreInside, centreX, centreY } from "./_pdf-geom.js";
+import { measurePage, median } from "./_pdf-metrics.js";
 import {
   type Box,
   type Glyph,
@@ -11,7 +13,6 @@ import {
   type TextStyle,
   type Word,
   hasRtl,
-  median,
 } from "./_pdf-page.js";
 
 /** Positions are in points on the upright page, from the top left. */
@@ -40,6 +41,9 @@ export interface OcrPage {
 
 /** The x-height of common text faces is about half of the type size. */
 const X_HEIGHT = 0.49;
+
+/** A word space of common text faces, in em (Times 0.25, Helvetica 0.28). */
+const OCR_SPACE_EM = 0.25;
 
 /** Letters as high as an x, and letters as high as a capital. */
 const SMALL = /^[acemnorsuvwxzавгежзиклмнопстхчшъыьэюяαεικνοπσςτυω]$/u;
@@ -168,9 +172,7 @@ export function ocrContent(
   // Words on a picture are part of it.
   let drawnWords = 0;
   const free = (w: OcrWord) => {
-    const cx = (w.x0 + w.x1) / 2;
-    const cy = (w.y0 + w.y1) / 2;
-    const on = page.pictures.some((p) => cx > p.x0 && cx < p.x1 && cy > p.y0 && cy < p.y1);
+    const on = page.pictures.some((p) => centreInside(w, p));
     if (on) drawnWords++;
     return !on;
   };
@@ -180,7 +182,9 @@ export function ocrContent(
     .filter(({ line }) => line.words.length > 0);
   const marks = bullets(lines);
   const rows: Row[] = [];
+  const all: Glyph[] = [];
   let chars = 0;
+  let runs = 0;
   for (const { line, size } of lines) {
     const style: TextStyle = {
       font: look.font,
@@ -195,17 +199,40 @@ export function ocrContent(
       link: "",
     };
     const b = line.baseline;
-    const y = turn((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2)[1];
+    const y = turn(centreX(b), centreY(b))[1];
     const words: Word[] = line.words.map((w) => {
       const text = marks.has(w) ? "•" : w.text.trim();
       const letters = [...text];
       const [x0] = turn(w.x0, w.y1);
       const x1 = x0 + (w.x1 - w.x0);
       const step = (x1 - x0) / letters.length;
-      const glyphs = letters.map(
-        (c, k): Glyph => ({ c, x: x0 + k * step, y, w: step, style, mono: false, hidden: false }),
-      );
+      const glyphs = letters.map((c, k): Glyph => {
+        // Recognised letters are the glyphs of the page now, numbered in reading order.
+        const glyph: Glyph = {
+          id: all.length,
+          c,
+          x: x0 + k * step,
+          y,
+          w: step,
+          style,
+          mono: false,
+          hidden: false,
+          tag: undefined,
+          // Each recognised word is a run of its own, its letters spaced evenly.
+          run: runs,
+          adv: step,
+          sw: OCR_SPACE_EM * size,
+          // The fields of every glyph of a page, unset (see readOps in _pdf-page.ts).
+          unmapped: undefined,
+          rise: undefined,
+          hostY: undefined,
+          note: undefined,
+        };
+        all.push(glyph);
+        return glyph;
+      });
       chars += text.length;
+      runs++;
       return { glyphs, x0, x1, y, size, text, grid: -1, cell: -1 };
     });
     if (words.some((w) => hasRtl(w.text))) {
@@ -219,8 +246,10 @@ export function ocrContent(
   return {
     ...page,
     rows,
-    grids: [],
     rules: [],
+    vrules: [],
+    bars: [],
+    frames: [],
     turned: [],
     chars,
     scanned: false,
@@ -228,6 +257,9 @@ export function ocrContent(
     drawnWords: page.drawnWords + drawnWords,
     stamped: false,
     recognized: true,
+    metrics: measurePage(rows),
+    glyphs: all,
+    dropped: [],
   };
 }
 
@@ -343,11 +375,7 @@ export function scanPictures(image: PagePixels, words: Box[]): Box[] {
       x1: (f.c1 + 1) * cell,
       y1: (f.r1 + 1) * cell,
     };
-    const inside = words.filter((o) => {
-      const cx = (o.x0 + o.x1) / 2;
-      const cy = (o.y0 + o.y1) / 2;
-      return cx > box.x0 && cx < box.x1 && cy > box.y0 && cy < box.y1;
-    });
+    const inside = words.filter((o) => centreInside(o, box));
     const covered = inside.reduce((n, o) => n + (o.x1 - o.x0) * (o.y1 - o.y0), 0);
     if (inside.length > 5 && covered > 0.06 * (box.x1 - box.x0) * (box.y1 - box.y0)) continue;
     // Lines drawn around nothing: a frame, a form, a signature box.

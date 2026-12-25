@@ -72,7 +72,7 @@ describe("diffTexts", () => {
     expect(plain(r.lines)).toEqual([{ type: "added", text: "a" }]);
   });
 
-  // Review N1/N4: "a\n" vs "a" showed an empty removed line.
+  // "a\n" vs "a" showed an empty removed line.
   it("ignores one trailing line break", () => {
     const r = diffTexts("a\nb\n", "a\nb");
     expect([r.additions, r.deletions, r.equal]).toEqual([0, 0, 2]);
@@ -87,7 +87,7 @@ describe("diffTexts", () => {
     expect(r.additions + r.deletions).toBe(0);
   });
 
-  // Review B1/B2: texts over 2,000 lines were cut silently and reported as unchanged.
+  // Texts over 2,000 lines were once cut silently and reported as unchanged.
   it("finds a change in line 2,400 of 2,500-line texts", () => {
     const a = Array.from({ length: 2500 }, (_, i) => `line ${i + 1}`);
     const b = [...a];
@@ -162,7 +162,7 @@ describe("diffTexts", () => {
     expect(r.lines.filter((l) => l.type !== "removed").map((l) => l.text)).toEqual(b);
   });
 
-  // Review M1/M2: one changed word coloured two whole paragraphs.
+  // One changed word once coloured two whole paragraphs.
   it("marks the changed word inside a changed paragraph", () => {
     const a =
       "The quick brown fox jumps over the lazy dog while the farmer watches from the porch and the sun goes down behind the hills.";

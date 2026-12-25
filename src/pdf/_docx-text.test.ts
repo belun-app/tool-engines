@@ -54,4 +54,11 @@ describe("docxText", () => {
     expect(r.text).toBe("Body text");
     expect(r.notes).toBe("A note here.");
   });
+
+  it("writes an equation in the linear notation, inside its sentence", async () => {
+    const r = (s: string) => `<m:r><m:t>${s}</m:t></m:r>`;
+    const omml = `<m:oMath><m:f><m:fPr><m:type m:val="noBar"/></m:fPr><m:num>${r("n")}</m:num><m:den>${r("k")}</m:den></m:f>${r("+")}<m:rad><m:deg>${r("3")}</m:deg><m:e>${r("x")}</m:e></m:rad>${r("+")}<m:d><m:dPr><m:begChr m:val="["/><m:endChr m:val="]"/></m:dPr><m:e>${r("a")}</m:e></m:d><m:func><m:fName>${r("sin")}</m:fName><m:e>${r("y")}</m:e></m:func></m:oMath>`;
+    const body = `<w:p><w:r><w:t xml:space="preserve">So </w:t></w:r>${omml}<w:r><w:t xml:space="preserve"> holds.</w:t></w:r></w:p>`;
+    expect((await open(body)).text).toBe("So n¦k+√(3&x)+[a]sin y holds.");
+  });
 });

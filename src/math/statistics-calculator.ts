@@ -51,20 +51,166 @@ const EMPTY: StatisticsResult = {
   sorted: [],
 };
 
-/**
- * Split a free-form string into numbers. Commas, semicolons, spaces, tabs, and
- * newlines all count as separators, so pasted spreadsheet columns just work.
- */
-export function parseNumberList(input: string): number[] {
-  if (!input) return [];
+export type ParseLang = "en" | "ru";
 
-  const out: number[] = [];
-  for (const token of input.split(/[\s,;]+/)) {
-    if (!token) continue;
-    const value = Number.parseFloat(token);
-    if (Number.isFinite(value)) out.push(value);
+/**
+ * Why the input was read the way it was, for a hint under the field:
+ * - `commasAsSeparators` (EN): one run like "100,200,300" could be a 1,000-style
+ *   number, but with nothing else to separate the numbers the commas split it.
+ * - `commaList` (RU): "1,5,2" has more than one comma without a space, so the
+ *   commas split it into numbers instead of being decimal commas.
+ * - `spaceGroups`: a standalone "000"-like group, as in "1 000" typed with an
+ *   ordinary space, which separates numbers.
+ * - `tooLarge`: a value beyond ±MAX_ABS_VALUE was skipped.
+ */
+export type ParseNote = "commasAsSeparators" | "commaList" | "spaceGroups" | "tooLarge";
+
+export interface ParsedNumbers {
+  values: number[];
+  /** Entries that were not read as numbers, in input order */
+  ignored: string[];
+  notes: ParseNote[];
+}
+
+/**
+ * Larger values are skipped: their squares would overflow a double and turn the
+ * variance and the mean into Infinity.
+ */
+export const MAX_ABS_VALUE = 1e150;
+
+const CURRENCY = "$€£¥₽₸₴₹₩¢";
+// No-break, figure, thin and narrow no-break spaces and apostrophes group digits
+// ("1 000" copied from a Russian spreadsheet or from this page's own output).
+const GROUP_CHARS = "\u00a0\u2007\u2009\u202f'’";
+const TOKEN = new RegExp(
+  `^([+\\-\u2212\u2013]?)[${CURRENCY}]?([+\\-\u2212\u2013]?)([0-9.,${GROUP_CHARS} eE+\\-]+?)[${CURRENCY}]?%?$`,
+);
+const EXP = "(?:[eE][+-]?\\d+)?";
+const PLAIN_EN = new RegExp(`^(?:\\d+(?:\\.\\d*)?|\\.\\d+)${EXP}$`);
+const PLAIN_RU = new RegExp(`^(?:\\d+(?:[.,]\\d*)?|[.,]\\d+)${EXP}$`);
+const COMMA_GROUPED = /^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/;
+const SPACE_GROUPED_EN = /^\d{1,3}(?: \d{3})+(?:\.\d+)?$/;
+const SPACE_GROUPED_RU = /^\d{1,3}(?: \d{3})+(?:[.,]\d+)?$/;
+
+type Read = { ok: true; value: number } | { ok: false; tooLarge?: boolean };
+
+/**
+ * Reads one entry: an optional sign (also the typographic minus U+2212), an
+ * optional currency sign before or after, an optional trailing "%", and a number
+ * in the page's notation. RU takes "3,5" as 3.5; EN takes "1,000" as 1000 only
+ * when `commaGrouping` is set. Anything else, such as "12abc" or "1.2.3", is
+ * rejected whole, never cut to its leading digits.
+ */
+function readNumber(raw: string, lang: ParseLang, commaGrouping: boolean): Read {
+  const m = TOKEN.exec(raw);
+  if (!m || (m[1] && m[2])) return { ok: false };
+  const negative = /[-\u2212\u2013]/.test(m[1] || m[2]);
+  let body = m[3].replace(new RegExp(`[${GROUP_CHARS}]`, "g"), " ");
+
+  let normalized: string | null = null;
+  if (body.includes(" ")) {
+    const grouped = lang === "ru" ? SPACE_GROUPED_RU : SPACE_GROUPED_EN;
+    if (grouped.test(body)) normalized = body.replace(/ /g, "").replace(",", ".");
+  } else if (lang === "ru") {
+    if (PLAIN_RU.test(body)) normalized = body.replace(",", ".");
+  } else if (PLAIN_EN.test(body)) {
+    normalized = body;
+  } else if (commaGrouping && COMMA_GROUPED.test(body)) {
+    normalized = body.replace(/,/g, "");
   }
-  return out;
+  if (normalized === null) return { ok: false };
+
+  body = normalized;
+  const value = Number(body);
+  if (!Number.isFinite(value) || Math.abs(value) > MAX_ABS_VALUE) {
+    return { ok: false, tooLarge: true };
+  }
+  // "-0" would print as "-0" in the sorted list.
+  return { ok: true, value: negative && value !== 0 ? -value : value };
+}
+
+/**
+ * Splits a free-form list into numbers and reports what was skipped.
+ *
+ * Separators: line breaks, tabs and semicolons first; then ordinary spaces; then a
+ * comma that is not part of a number. What counts as part of a number depends on
+ * the page language:
+ * - EN: "1,000" and "$40,000" are one number when the numbers are also separated
+ *   by spaces or line breaks (or the entry has a currency sign or a decimal point);
+ *   "1,2,3" and "12, 15" are lists.
+ * - RU: a single comma between digits is the decimal comma ("3,5 4,5" and
+ *   "3,5; 4,5" are two numbers); a comma followed by a space separates numbers
+ *   ("3,5, 4,5"); "1,5,2" with two commas is a list of three.
+ * - Both: "1 000" is one number when it sits alone on its line (or between
+ *   semicolons), or when it is grouped with a no-break space as spreadsheets copy it.
+ */
+export function parseNumberInput(input: string, lang: ParseLang = "en"): ParsedNumbers {
+  const values: number[] = [];
+  const ignored: string[] = [];
+  const notes = new Set<ParseNote>();
+  if (!input) return { values, ignored, notes: [] };
+
+  const pieces = input
+    .split(/[\r\n\t;]+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const multiPiece = pieces.length > 1;
+
+  // A whole piece such as "1 000" or "−1 250,5" is one number in a list that uses
+  // line breaks or semicolons; otherwise the piece is split on spaces.
+  const chunks: string[] = [];
+  for (const piece of pieces) {
+    if (multiPiece && piece.includes(" ")) {
+      const r = readNumber(piece, lang, true);
+      if (r.ok) {
+        chunks.push(piece.replace(/ /g, "\u00a0"));
+        continue;
+      }
+    }
+    for (const part of piece.split(
+      /[ \f\v\u1680\u2000-\u2006\u2008\u200a\u2028\u2029\u205f\u3000]+/,
+    )) {
+      const chunk = part.replace(/^,+|,+$/g, "");
+      if (chunk) chunks.push(chunk);
+    }
+  }
+  const multiChunk = chunks.length > 1;
+
+  const skip = (entry: string, r: Read) => {
+    ignored.push(entry);
+    if (!r.ok && r.tooLarge) notes.add("tooLarge");
+  };
+
+  for (const chunk of chunks) {
+    const decorated = /[.%]/.test(chunk) || new RegExp(`[${CURRENCY}]`).test(chunk);
+    const whole = readNumber(chunk, lang, multiChunk || decorated);
+    if (whole.ok) {
+      values.push(whole.value);
+      if (/^0\d{2}$/.test(chunk)) notes.add("spaceGroups");
+      continue;
+    }
+    if (!chunk.includes(",")) {
+      skip(chunk, whole);
+      continue;
+    }
+
+    // The commas separate numbers inside this chunk.
+    if (lang === "en" && readNumber(chunk, "en", true).ok) notes.add("commasAsSeparators");
+    if (lang === "ru" && /\d,\d+,\d/.test(chunk)) notes.add("commaList");
+    for (const part of chunk.split(",")) {
+      if (!part) continue;
+      const r = readNumber(part, lang, false);
+      if (r.ok) values.push(r.value);
+      else skip(part, r);
+    }
+  }
+
+  return { values, ignored, notes: [...notes] };
+}
+
+/** The numbers of a free-form list; see `parseNumberInput` for the rules. */
+export function parseNumberList(input: string, lang: ParseLang = "en"): number[] {
+  return parseNumberInput(input, lang).values;
 }
 
 /** Linear-interpolation percentile, the same method Excel's QUARTILE.INC uses. */
@@ -161,6 +307,9 @@ export function calculateStatistics(values: number[]): StatisticsResult {
 }
 
 /** Convenience wrapper: parse a raw string and run the full calculation. */
-export function calculateStatisticsFromText(input: string): StatisticsResult {
-  return calculateStatistics(parseNumberList(input));
+export function calculateStatisticsFromText(
+  input: string,
+  lang: ParseLang = "en",
+): StatisticsResult {
+  return calculateStatistics(parseNumberList(input, lang));
 }

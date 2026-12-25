@@ -3,7 +3,9 @@ import {
   type RoomInput,
   areaToSqFt,
   calculateSquareFootage,
+  feetToLength,
   formatFeetInches,
+  parseFeetInches,
   sqFtToArea,
 } from "./square-footage-calculator.js";
 
@@ -153,5 +155,74 @@ describe("area helpers", () => {
     expect(formatFeetInches(10)).toBe(`10'`);
     expect(formatFeetInches(0)).toBe(`0'`);
     expect(formatFeetInches(-3)).toBe(`0'`);
+  });
+});
+
+describe("waste allowance, quantities and feet-and-inches input", () => {
+  it("a 10% allowance on round areas is exact, not rounded up by float noise", () => {
+    // 100 × 1.1 is 110.00000000000001 in floating point; a ceiling on that gave 111.
+    const ft = calculateSquareFootage([room({ a: 10, b: 10 })], { wastePercent: 10 });
+    expect(ft.materials.orderSqFt).toBe(110);
+    expect(Math.ceil(ft.materials.orderSqFt)).toBe(110);
+    const m16 = calculateSquareFootage([room({ unit: "m", a: 4, b: 4 })], { wastePercent: 10 });
+    expect(m16.materials.orderSqM).toBe(17.6);
+    const m14 = calculateSquareFootage([room({ unit: "m", a: 3.5, b: 4 })], { wastePercent: 10 });
+    expect(m14.materials.orderSqM).toBe(15.4);
+  });
+
+  it("rejects a fractional, zero or negative quantity instead of rounding it", () => {
+    for (const quantity of [2.5, 0, -1, "abc"]) {
+      const r = calculateSquareFootage([room({ a: 10, b: 10, quantity })]);
+      expect(r.rooms[0].problem, String(quantity)).toBe("quantity");
+      expect(r.totalSqFt).toBe(0);
+      expect(r.hasProblem).toBe(true);
+    }
+    expect(calculateSquareFootage([room({ a: 10, b: 10, quantity: "" })]).totalSqFt).toBe(100);
+    expect(calculateSquareFootage([room({ a: 10, b: 10, quantity: 3 })]).totalSqFt).toBe(300);
+  });
+
+  it("refuses a waste allowance outside 0–100%", () => {
+    for (const wastePercent of [150, -5]) {
+      const r = calculateSquareFootage([room({ a: 10, b: 10 })], { wastePercent });
+      expect(r.materials.wasteInvalid, String(wastePercent)).toBe(true);
+      expect(r.materials.orderSqFt).toBe(0);
+      expect(r.totalSqFt).toBe(100);
+    }
+    const ok = calculateSquareFootage([room({ a: 10, b: 10 })], { wastePercent: 100 });
+    expect(ok.materials.wasteInvalid).toBe(false);
+    expect(ok.materials.orderSqFt).toBe(200);
+  });
+
+  it("counts rooms whose perimeter cannot be derived", () => {
+    const trap = calculateSquareFootage([room({ shape: "trapezoid", a: 10, b: 6, c: 4 })]);
+    expect(trap.roomsWithoutPerimeter).toBe(1);
+    expect(trap.totalPerimeterFt).toBe(0);
+    const mixed = calculateSquareFootage([
+      room({ shape: "trapezoid", a: 10, b: 6, c: 4 }),
+      room({ a: 10, b: 10 }),
+    ]);
+    expect(mixed.roomsWithoutPerimeter).toBe(1);
+    expect(mixed.totalPerimeterFt).toBe(40);
+    expect(calculateSquareFootage([room({ a: 10, b: 10 })]).roomsWithoutPerimeter).toBe(0);
+  });
+
+  it("reads 12'6\" as feet and inches, never as 126", () => {
+    expect(parseFeetInches(`12'6"`)).toBe(12.5);
+    expect(parseFeetInches("12' 6")).toBe(12.5);
+    expect(parseFeetInches("12′6″")).toBe(12.5);
+    expect(parseFeetInches("12 ft 6 in")).toBe(12.5);
+    expect(parseFeetInches("12'6,5\"")).toBeCloseTo(12 + 6.5 / 12, 10);
+    expect(parseFeetInches(`12'13"`)).toBeNull();
+    expect(parseFeetInches("12")).toBeNull();
+    expect(parseFeetInches("12'")).toBeNull();
+    expect(parseFeetInches("abc")).toBeNull();
+
+    // Engine string input: 12'6" × 10 ft = 125 ft², whatever unit the row is in.
+    expect(calculateSquareFootage([room({ a: `12'6"`, b: "10" })]).totalSqFt).toBe(125);
+    expect(calculateSquareFootage([room({ unit: "ftin", a: `12'6"`, b: 10 })]).totalSqFt).toBe(125);
+    // The mount converts a parsed 12'6" into the row's unit before calling the engine.
+    expect(feetToLength(12.5, "in")).toBe(150);
+    expect(feetToLength(3, "yd")).toBe(1);
+    expect(feetToLength(1, "m")).toBeCloseTo(0.3048, 12);
   });
 });

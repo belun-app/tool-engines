@@ -33,7 +33,10 @@ export interface RoomInput {
   bIn?: string | number;
   cIn?: string | number;
   dIn?: string | number;
-  /** How many identical rooms like this one. Blank or 0 is read as 1. */
+  /**
+   * How many identical rooms like this one. Blank is read as 1; anything but a whole
+   * number of 1 or more is reported as the "quantity" problem, never rounded silently.
+   */
   quantity?: string | number;
   /** Ceiling height in the room's unit; drives the wall-area readout for paint. */
   ceilingHeight?: string | number;
@@ -45,7 +48,8 @@ export type RoomProblem =
   | "missing"
   | "negative"
   | "impossible-triangle"
-  | "cutout-too-big";
+  | "cutout-too-big"
+  | "quantity";
 
 export interface RoomResult {
   name: string;
@@ -105,6 +109,8 @@ export interface MaterialResult {
   costPerSqFt: number;
   /** Either a pack size or a price was entered, so the estimate means something. */
   hasEstimate: boolean;
+  /** The waste allowance is outside 0–100%: no estimate is made from it. */
+  wasteInvalid: boolean;
 }
 
 export interface SquareFootageResult {
@@ -121,6 +127,8 @@ export interface SquareFootageResult {
   /** Summed perimeter of every room whose outline is known, in feet. */
   totalPerimeterFt: number;
   totalPerimeterM: number;
+  /** Good rooms whose outline cannot be derived (trapezoids): left out of perimeter and walls. */
+  roomsWithoutPerimeter: number;
   /** Wall area across the project — perimeter × ceiling height. */
   totalWallSqFt: number;
   totalWallSqM: number;
@@ -157,13 +165,37 @@ const SQ_FT_TO_SQ_M = 0.09290304;
 const round2 = (n: number) => Math.round(n * 100) / 100;
 const round4 = (n: number) => Math.round(n * 10000) / 10000;
 
+/**
+ * Feet-and-inches notation as decimal feet: 12'6", 12' 6, 12′6″, 12 ft 6 in -> 12.5.
+ * Returns null for anything else, including a plain number and inches of 12 or more.
+ * Both parts accept a decimal point or comma.
+ */
+export function parseFeetInches(text: string): number | null {
+  const m =
+    /^\s*(\d+(?:[.,]\d+)?)\s*(?:'|′|ft\.?)\s*(\d+(?:[.,]\d+)?)\s*(?:"|″|''|in\.?)?\s*$/i.exec(text);
+  if (!m) return null;
+  const feet = Number.parseFloat(m[1].replace(",", "."));
+  const inches = Number.parseFloat(m[2].replace(",", "."));
+  if (!Number.isFinite(feet) || !Number.isFinite(inches) || inches >= 12) return null;
+  return feet + inches / 12;
+}
+
+/** A length in feet expressed in `unit` (feet + inches counts as feet). */
+export function feetToLength(feet: number, unit: LengthUnit): number {
+  return feet / FEET_PER_UNIT[unit];
+}
+
 function toNumber(value: string | number | undefined, fallback = 0): number {
   if (value === undefined || value === null) return fallback;
   if (typeof value === "number") return Number.isFinite(value) ? value : fallback;
   const raw = String(value).trim();
   if (!raw) return fallback;
-  // Accept a decimal comma, and the foot-inch marks people type out of habit.
-  const cleaned = raw.replace(/[\s'"″′]/g, "").replace(",", ".");
+  // Accept a decimal comma, and a trailing foot or inch mark typed out of habit.
+  // Marks inside the number are not stripped: 12'6" must never read as 126.
+  const cleaned = raw
+    .replace(/\s/g, "")
+    .replace(/['"″′]+$/, "")
+    .replace(",", ".");
   const parsed = Number.parseFloat(cleaned);
   return Number.isFinite(parsed) ? parsed : fallback;
 }
@@ -183,7 +215,9 @@ function toFeet(
   inches: string | number | undefined,
   unit: LengthUnit,
 ): number {
-  const main = toNumber(whole, 0) * FEET_PER_UNIT[unit];
+  // 12'6" names its own unit, so it is read as feet whatever the row is measured in.
+  const ftIn = typeof whole === "string" ? parseFeetInches(whole) : null;
+  const main = ftIn ?? toNumber(whole, 0) * FEET_PER_UNIT[unit];
   if (unit !== "ftin") return main;
   return main + toNumber(inches, 0) / 12;
 }
@@ -314,6 +348,7 @@ function emptyMaterials(): MaterialResult {
     totalCost: 0,
     costPerSqFt: 0,
     hasEstimate: false,
+    wasteInvalid: false,
   };
 }
 
@@ -345,8 +380,8 @@ export function calculateSquareFootage(
     const { area, perimeter, perimeterKnown, problem } = shapeArea(shape, dims);
     if (problem) return emptyRoom(name, shape, problem);
 
-    const quantityRaw = Math.floor(toNumber(room.quantity, 1));
-    const quantity = quantityRaw > 0 ? quantityRaw : 1;
+    const quantity = isBlank(room.quantity) ? 1 : toNumber(room.quantity, Number.NaN);
+    if (!Number.isInteger(quantity) || quantity < 1) return emptyRoom(name, shape, "quantity");
 
     const ceilingFt = toFeet(room.ceilingHeight, room.ceilingHeightIn, unit);
     const wallAreaSqFt = perimeterKnown && ceilingFt > 0 ? perimeter * ceilingFt * quantity : 0;
@@ -384,7 +419,10 @@ export function calculateSquareFootage(
   const totalWallSqFt = good.reduce((sum, r) => sum + r.wallAreaSqFt, 0);
 
   // Materials.
-  const wastePercent = Math.max(0, toNumber(materials.wastePercent, 0));
+  const wastePercent = toNumber(materials.wastePercent, 0);
+  // An allowance above 100% orders more than twice the floor; below 0 orders less than it.
+  // Both are typos, so they get a message instead of an estimate.
+  const wasteInvalid = !(wastePercent >= 0 && wastePercent <= 100);
   const coverageUnit = materials.coverageUnit ?? "sqft";
   const priceUnit = materials.priceUnit ?? "sqft";
   const coveragePerPack = Math.max(0, toNumber(materials.coveragePerPack, 0));
@@ -407,8 +445,9 @@ export function calculateSquareFootage(
 
   const hasEstimate = sellsByPack || pricePerArea > 0 || wastePercent > 0;
 
-  const materialResult: MaterialResult =
-    totalSqFt > 0
+  const materialResult: MaterialResult = wasteInvalid
+    ? { ...emptyMaterials(), wasteInvalid: true }
+    : totalSqFt > 0
       ? {
           orderSqFt: round2(orderSqFt),
           orderSqM: round2(orderSqFt * SQ_FT_TO_SQ_M),
@@ -420,6 +459,7 @@ export function calculateSquareFootage(
           totalCost: round2(totalCost),
           costPerSqFt: totalSqFt > 0 ? round2(totalCost / totalSqFt) : 0,
           hasEstimate,
+          wasteInvalid: false,
         }
       : emptyMaterials();
 
@@ -434,6 +474,7 @@ export function calculateSquareFootage(
     totalAcres: round4(totalSqFt / 43560),
     totalPerimeterFt: round2(totalPerimeterFt),
     totalPerimeterM: round2(totalPerimeterFt * 0.3048),
+    roomsWithoutPerimeter: good.filter((r) => !r.perimeterKnown).length,
     totalWallSqFt: round2(totalWallSqFt),
     totalWallSqM: round2(totalWallSqFt * SQ_FT_TO_SQ_M),
     equivalentSquareSideFt: round2(Math.sqrt(totalSqFt)),

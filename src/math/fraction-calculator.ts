@@ -34,6 +34,17 @@ export type FractionErrorCode =
 export type FractionStep =
   | { kind: "mixed"; text: string; whole: string; num: string; den: string; n: string }
   | { kind: "decimal"; text: string; n: string; d: string; sn: string; sd: string }
+  | {
+      kind: "repeating";
+      text: string;
+      /** The digits up to the end of the first period and before it, as whole numbers. */
+      upTo: string;
+      before: string;
+      n: string;
+      d: string;
+      sn: string;
+      sd: string;
+    }
   | { kind: "whole"; text: string }
   | { kind: "lcd"; d1: string; d2: string; lcd: string }
   | { kind: "same-denominator"; d: string }
@@ -60,9 +71,22 @@ export type FractionStep =
       n: string;
       d: string;
     }
+  | {
+      kind: "factor";
+      n: string;
+      d: string;
+      /** Prime factors with repeats, smallest first. */
+      nf: string[];
+      df: string[];
+      common: string[];
+      gcd: string;
+    }
   | { kind: "simplify"; n: string; d: string; gcd: string; rn: string; rd: string }
   | { kind: "lowest"; n: string; d: string }
   | { kind: "mixed-result"; n: string; d: string; whole: string; rem: string };
+
+/** How an operand was written. */
+export type OperandKind = "whole" | "fraction" | "mixed" | "decimal" | "repeating";
 
 export interface FractionResult {
   valid: boolean;
@@ -83,13 +107,19 @@ export interface FractionResult {
   mixedText: string;
   /**
    * The decimal with a "." separator and no grouping: in full when it terminates within
-   * {@link MAX_EXACT_PLACES} places ("0.0078125"), otherwise rounded to six places.
+   * {@link MAX_EXACT_PLACES} places ("0.0078125"), with the period in brackets when it repeats
+   * and fits in {@link MAX_REPEAT_DIGITS} digits ("0.1(6)"), otherwise rounded to six places.
    */
   decimalText: string;
   /** True when `decimalText` is the exact value (no rounding). */
   decimalExact: boolean;
-  /** The two operands as read, normalised: "1 1/2", "-3/4", "0.75" ("½" becomes "1/2"). */
-  operands: [string, string];
+  /**
+   * The operands as read, normalised: "1 1/2", "-3/4", "0.75", "0.(3)" ("½" becomes "1/2").
+   * One operand when the result is {@link simplifyFraction}'s.
+   */
+  operands: string[];
+  /** How each operand was written, in the order of `operands`. */
+  kinds: OperandKind[];
   /** The working, first line to last. Empty when invalid. */
   steps: FractionStep[];
 }
@@ -98,6 +128,16 @@ export interface FractionResult {
 export const MAX_EXACT_PLACES = 12;
 /** Places a repeating (or very long) decimal is rounded to. */
 export const ROUNDED_PLACES = 6;
+/**
+ * A repeating decimal is shown exactly, with its period in brackets, when the digits before
+ * the period and one period fit in this many places: 1/7 = 0.(142857), 1/17 has a 16-digit
+ * period; 1/23 (22 digits) is rounded.
+ */
+export const MAX_REPEAT_DIGITS = 20;
+/** Decimal places accepted on input, the period included ("0.12(345)" has five). */
+export const MAX_INPUT_PLACES = 9;
+/** Prime factors are listed in the working for numbers up to this size. */
+export const MAX_FACTOR = 1_000_000_000;
 
 function invalidResult(error: FractionErrorCode): FractionResult {
   return {
@@ -112,7 +152,8 @@ function invalidResult(error: FractionErrorCode): FractionResult {
     mixedText: "",
     decimalText: "",
     decimalExact: false,
-    operands: ["", ""],
+    operands: [],
+    kinds: [],
     steps: [],
   };
 }
@@ -169,14 +210,17 @@ const isSafe = (v: bigint) => v <= MAX_SAFE && v >= -MAX_SAFE;
 
 /** An operand as typed: the value used in the working (`n`/`d`, not reduced for a/b). */
 interface Operand extends BigFraction {
-  kind: "whole" | "fraction" | "mixed" | "decimal";
+  kind: OperandKind;
   /** Normalised text with a "." decimal separator. */
   text: string;
-  /** Mixed numbers: the parts as typed. Decimals: the unreduced n/10^k. */
+  /** Mixed numbers: the parts as typed. Decimals: the unreduced n/10^k (or n/99…900). */
   whole?: bigint;
   num?: bigint;
   rawN?: bigint;
   rawD?: bigint;
+  /** Repeating decimals: the digits up to the end of the first period, and before it. */
+  upTo?: bigint;
+  before?: bigint;
 }
 
 type ParseOutcome = { ok: true; value: Operand } | { ok: false; error: FractionErrorCode };
@@ -262,6 +306,35 @@ function parseOperand(input: string, lang: FractionLang): ParseOutcome {
     return { ok: true, value: { kind: "fraction", n, d, text: `${n}/${d}` } };
   }
 
+  // A repeating decimal in school notation: 0.(3), 0,1(6), 2.(142857).
+  const repeating = text.match(/^([+-]?)(\d*)[.,](\d*) ?\( ?(\d+) ?\)$/);
+  if (repeating) {
+    const [, signText, intText, fixed, period] = repeating;
+    if (fixed.length + period.length > MAX_INPUT_PLACES) return { ok: false, error: "bad-input" };
+    const sign = signText === "-" ? -1n : 1n;
+    const int = intText || "0";
+    const upTo = BigInt(int + fixed + period);
+    const before = BigInt(int + fixed);
+    const rawD = BigInt("9".repeat(period.length) + "0".repeat(fixed.length));
+    const rawN = sign * (upTo - before);
+    const reduced = simplifyBig(rawN, rawD);
+    const intPart = int.replace(/^0+(?=\d)/, "");
+    const neg = sign < 0n && rawN !== 0n ? "-" : "";
+    return {
+      ok: true,
+      value: {
+        kind: "repeating",
+        n: reduced.n,
+        d: reduced.d,
+        rawN,
+        rawD,
+        upTo,
+        before,
+        text: `${neg}${intPart}.${fixed}(${period})`,
+      },
+    };
+  }
+
   const decimal = text.match(/^([+-]?)(\d*)([.,])(\d*)$/);
   if (decimal && (decimal[2] || decimal[4])) {
     const [, signText, intText, sep, fracText] = decimal;
@@ -275,7 +348,7 @@ function parseOperand(input: string, lang: FractionLang): ParseOutcome {
       const n = BigInt(signText === "-" ? `-${intText}${fracText}` : `${intText}${fracText}`);
       return { ok: true, value: { kind: "whole", n, d: 1n, text: String(n) } };
     }
-    if (fracText.length > 9) return { ok: false, error: "bad-input" };
+    if (fracText.length > MAX_INPUT_PLACES) return { ok: false, error: "bad-input" };
     const sign = signText === "-" ? -1n : 1n;
     const rawD = 10n ** BigInt(fracText.length);
     const rawN = sign * (BigInt(intText || "0") * rawD + BigInt(fracText || "0"));
@@ -321,11 +394,18 @@ export function parseFraction(input: string, lang: FractionLang = "en"): Fractio
 }
 
 /**
- * The decimal value of n/d (d > 0) with a "." separator: exact when the fraction terminates
- * within `MAX_EXACT_PLACES` places, otherwise rounded half away from zero to
- * `ROUNDED_PLACES` places with trailing zeros dropped.
+ * The decimal value of n/d (d > 0) with a "." separator, reduced first:
+ * - exact when it terminates within {@link MAX_EXACT_PLACES} places: 1/128 = "0.0078125";
+ * - exact with the period in brackets when the digits before the period and one period fit
+ *   in {@link MAX_REPEAT_DIGITS} places: 1/6 = "0.1(6)", `repeating` is true;
+ * - otherwise rounded half away from zero to {@link ROUNDED_PLACES} places, trailing zeros
+ *   dropped, `exact` false.
  */
-export function decimalExpansion(n: bigint, d: bigint): { text: string; exact: boolean } {
+export function decimalExpansion(
+  num: bigint,
+  den: bigint,
+): { text: string; exact: boolean; repeating: boolean } {
+  const { n, d } = simplifyBig(num, den);
   let rest = d;
   let twos = 0;
   let fives = 0;
@@ -337,25 +417,72 @@ export function decimalExpansion(n: bigint, d: bigint): { text: string; exact: b
     rest /= 5n;
     fives++;
   }
-  const terminating = rest === 1n;
   const places = Math.max(twos, fives);
-  const exact = terminating && places <= MAX_EXACT_PLACES;
+  const abs = absBig(n);
+  const sign = n < 0n ? "-" : "";
+
+  if (rest !== 1n) {
+    const period = periodLength(rest, MAX_REPEAT_DIGITS - places);
+    if (period > 0) {
+      let rem = abs % d;
+      let digits = "";
+      for (let i = 0; i < places + period; i++) {
+        rem *= 10n;
+        digits += String(rem / d);
+        rem %= d;
+      }
+      const text = `${sign}${abs / d}.${digits.slice(0, places)}(${digits.slice(places)})`;
+      return { text, exact: true, repeating: true };
+    }
+  }
+
+  const exact = rest === 1n && places <= MAX_EXACT_PLACES;
   const shown = exact ? places : ROUNDED_PLACES;
   const scale = 10n ** BigInt(shown);
-  const a = absBig(n) * scale;
+  const a = abs * scale;
   // Exact division when `exact`; otherwise round half up on the absolute value.
   const q = exact ? a / d : (a * 2n + d) / (2n * d);
   const digits = q.toString().padStart(shown + 1, "0");
   const intPart = digits.slice(0, digits.length - shown);
   const fracPart = digits.slice(digits.length - shown).replace(/0+$/, "");
   const zero = intPart === "0" && fracPart === "";
-  const sign = n < 0n && !zero ? "-" : "";
-  return { text: `${sign}${intPart}${fracPart ? `.${fracPart}` : ""}`, exact };
+  return {
+    text: `${zero ? "" : sign}${intPart}${fracPart ? `.${fracPart}` : ""}`,
+    exact,
+    repeating: false,
+  };
 }
 
-/** "-1234.5" → "-1,234.5" (EN) or "-1 234,5" (RU, no-break spaces). */
+/** The length of the period of 1/m (m > 1, coprime to 10), or 0 when it exceeds `limit`. */
+function periodLength(m: bigint, limit: number): number {
+  let r = 10n % m;
+  for (let k = 1; k <= limit; k++) {
+    if (r === 1n) return k;
+    r = (r * 10n) % m;
+  }
+  return 0;
+}
+
+/** Prime factors of a positive integer up to {@link MAX_FACTOR}, smallest first. */
+export function primeFactors(value: number): number[] {
+  const out: number[] = [];
+  let v = value;
+  for (let p = 2; p * p <= v; p += p === 2 ? 1 : 2) {
+    while (v % p === 0) {
+      out.push(p);
+      v /= p;
+    }
+  }
+  if (v > 1) out.push(v);
+  return out;
+}
+
+/**
+ * "-1234.5" → "-1,234.5" (EN) or "-1 234,5" (RU, no-break spaces); a period in brackets is
+ * kept: "0.1(6)" → "0,1(6)" on RU.
+ */
 export function localizeDecimal(text: string, lang: FractionLang): string {
-  const m = text.match(/^(-?)(\d+)(?:\.(\d+))?$/);
+  const m = text.match(/^(-?)(\d+)(?:\.(\d*(?:\(\d+\))?))?$/);
   if (!m) return text;
   const int = formatNumber(Number(m[2]), lang, { maxDecimals: 0 });
   const sep = lang === "ru" ? "," : ".";
@@ -371,7 +498,8 @@ function frac(n: bigint, d: bigint): string {
   return d === 1n ? String(n) : `${n}/${d}`;
 }
 
-function operandSteps(op: Operand): FractionStep[] {
+/** The steps that turn an operand into a fraction; `reduce` also simplifies a decimal there. */
+function operandSteps(op: Operand, reduce = true): FractionStep[] {
   if (op.kind === "mixed") {
     return [
       {
@@ -384,15 +512,22 @@ function operandSteps(op: Operand): FractionStep[] {
       },
     ];
   }
+  const sn = String(reduce ? op.n : op.rawN);
+  const sd = String(reduce ? op.d : op.rawD);
   if (op.kind === "decimal") {
+    return [{ kind: "decimal", text: op.text, n: String(op.rawN), d: String(op.rawD), sn, sd }];
+  }
+  if (op.kind === "repeating") {
     return [
       {
-        kind: "decimal",
+        kind: "repeating",
         text: op.text,
+        upTo: String(op.upTo),
+        before: String(op.before),
         n: String(op.rawN),
         d: String(op.rawD),
-        sn: String(op.n),
-        sd: String(op.d),
+        sn,
+        sd,
       },
     ];
   }
@@ -403,6 +538,31 @@ function operandSteps(op: Operand): FractionStep[] {
 function finishSteps(steps: FractionStep[], n: bigint, d: bigint): BigFraction {
   const g = gcdBig(n, d);
   const r = { n: n / g, d: d / g };
+  const an = absBig(n);
+  // Factoring is shown when it explains something: 12/18 (2 · 2 · 3 and 2 · 3 · 3), not 5/10.
+  const nf =
+    g > 1n && an <= BigInt(MAX_FACTOR) && d <= BigInt(MAX_FACTOR) ? primeFactors(Number(an)) : [];
+  const df = nf.length > 1 ? primeFactors(Number(d)) : [];
+  if (df.length > 1) {
+    const left = [...df];
+    const common: number[] = [];
+    for (const p of nf) {
+      const i = left.indexOf(p);
+      if (i >= 0) {
+        common.push(p);
+        left.splice(i, 1);
+      }
+    }
+    steps.push({
+      kind: "factor",
+      n: String(an),
+      d: String(d),
+      nf: nf.map(String),
+      df: df.map(String),
+      common: common.map(String),
+      gcd: String(g),
+    });
+  }
   if (g > 1n) {
     steps.push({
       kind: "simplify",
@@ -495,7 +655,7 @@ function solve(a: Operand, operation: FractionOperation, b: Operand): FractionSt
 
 function buildResult(
   fraction: BigFraction,
-  operands: [Operand, Operand],
+  operands: Operand[],
   steps: FractionStep[],
 ): FractionResult {
   const { n, d } = simplifyBig(fraction.n, fraction.d);
@@ -526,7 +686,8 @@ function buildResult(
     mixedText,
     decimalText: expansion.text,
     decimalExact: expansion.exact,
-    operands: [operands[0].text, operands[1].text],
+    operands: operands.map((o) => o.text),
+    kinds: operands.map((o) => o.kind),
     steps,
   };
 }
@@ -574,7 +735,35 @@ export function calculateFractions(
   }
 }
 
+/**
+ * One number brought to lowest terms, with the working: a fraction ("12/18"), a mixed number,
+ * a decimal ("0.75") or a repeating decimal ("0.(3)") becomes the simplified fraction, the
+ * mixed number and the decimal. The GCD is found by prime factors when the numbers are small
+ * enough to factor quickly ({@link MAX_FACTOR}).
+ */
+export function simplifyFraction(input: string, lang: FractionLang = "en"): FractionResult {
+  if (typeof input !== "string") return invalidResult("bad-input");
+  const parsed = parseOperand(input, lang);
+  if (!parsed.ok) return invalidResult(parsed.error);
+  const op = parsed.value;
+  const n = op.rawN ?? op.n;
+  const d = op.rawD ?? op.d;
+  const steps = operandSteps(op, false);
+  // A whole number needs no working beyond "5 = 5/1".
+  if (op.kind !== "whole") finishSteps(steps, n, d);
+  return buildResult({ n, d }, [op], steps);
+}
+
 const p = (v: string) => (v.startsWith("-") ? `(${v})` : v);
+
+/** "2 · 2 · 3", or "2⁵ · 3" with `powers`. */
+function factorText(primes: string[], powers: boolean): string {
+  if (!powers) return primes.join(" · ");
+  const sup = (k: number) => [...String(k)].map((c) => SUPERSCRIPT[Number(c)]).join("");
+  const counts = new Map<string, number>();
+  for (const x of primes) counts.set(x, (counts.get(x) ?? 0) + 1);
+  return [...counts].map(([x, k]) => (k === 1 ? x : `${x}${sup(k)}`)).join(" · ");
+}
 const f = (n: string, d: string) => (d === "1" ? n : `${n}/${d}`);
 
 /** The working as sentences in the page language, one string per step. */
@@ -595,6 +784,14 @@ export function describeSteps(steps: FractionStep[], lang: FractionLang): string
         return ru
           ? `Десятичную дробь записываем обыкновенной: ${expr}`
           : `Decimal to a fraction: ${expr}`;
+      }
+      case "repeating": {
+        const neg = s.n.startsWith("-") ? "-" : "";
+        const reduced = s.n === s.sn ? "" : ` = ${f(s.sn, s.sd)}`;
+        const expr = `${localizeOperand(s.text, lang)} = ${neg}(${s.upTo} - ${s.before})/${s.d} = ${s.n}/${s.d}${reduced}`;
+        return ru
+          ? `Периодическую дробь записываем обыкновенной: ${expr}`
+          : `Repeating decimal to a fraction: ${expr}`;
       }
       case "whole":
         return ru
@@ -640,6 +837,15 @@ export function describeSteps(steps: FractionStep[], lang: FractionLang): string
         return ru
           ? `Умножаем числитель на числитель, знаменатель на знаменатель: ${expr}`
           : `Multiply the numerators and the denominators: ${expr}`;
+      }
+      case "factor": {
+        // Powers for the whole line once one list is long: 1024 = 2¹⁰, not ten 2s.
+        const pw = Math.max(s.nf.length, s.df.length) > 6;
+        const g = s.common.length > 1 ? `${factorText(s.common, pw)} = ${s.gcd}` : s.gcd;
+        const expr = `${s.n} = ${factorText(s.nf, pw)}; ${s.d} = ${factorText(s.df, pw)}`;
+        return ru
+          ? `Раскладываем на простые множители: ${expr}; НОД = ${g}`
+          : `Prime factors: ${expr}; GCD = ${g}`;
       }
       case "simplify": {
         const res = f(s.rn, s.rd);

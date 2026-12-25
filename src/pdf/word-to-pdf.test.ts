@@ -622,6 +622,75 @@ describe("readDocx — text properties", () => {
   });
 });
 
+describe("readDocx — equations, in the linear notation Word → PDF writes", () => {
+  const r = (s: string) => `<m:r><m:t>${s}</m:t></m:r>`;
+  const eq = async (omml: string) =>
+    texts(para((await read(p(`<m:oMath>${omml}</m:oMath>`))).sections[0].blocks[0]))[0];
+  const mark = (c: number) => String.fromCharCode(c);
+
+  it("writes a stack without a bar with UnicodeMath's ¦", async () => {
+    const f = `<m:f><m:fPr><m:type m:val="noBar"/></m:fPr><m:num>${r("n")}</m:num><m:den>${r("k")}</m:den></m:f>`;
+    expect(await eq(f)).toBe("n¦k");
+  });
+
+  it("keeps the index of a root, and leaves a hidden one out", async () => {
+    expect(await eq(`<m:rad><m:deg>${r("3")}</m:deg><m:e>${r("x")}</m:e></m:rad>`)).toBe("√(3&x)");
+    const hidden = `<m:rad><m:radPr><m:degHide m:val="1"/></m:radPr><m:deg/><m:e>${r("x")}</m:e></m:rad>`;
+    expect(await eq(hidden)).toBe("√(x)");
+  });
+
+  it("writes the delimiters a fence names, either side possibly none", async () => {
+    const both = `<m:d><m:dPr><m:begChr m:val="["/><m:endChr m:val="]"/></m:dPr><m:e>${r("a")}</m:e><m:e>${r("b")}</m:e></m:d>`;
+    expect(await eq(both)).toBe("[a, b]");
+    expect(await eq(`<m:d><m:e>${r("x")}</m:e></m:d>`)).toBe("(x)");
+    const open = `<m:d><m:dPr><m:begChr m:val="{"/><m:endChr m:val=""/></m:dPr><m:e>${r("x")}</m:e></m:d>`;
+    expect(await eq(open)).toBe("{x");
+  });
+
+  it("writes a function, limits under and over, and an n-ary operator", async () => {
+    expect(await eq(`<m:func><m:fName>${r("sin")}</m:fName><m:e>${r("x")}</m:e></m:func>`)).toBe(
+      "sin x",
+    );
+    expect(await eq(`<m:limLow><m:e>${r("max")}</m:e><m:lim>${r("i")}</m:lim></m:limLow>`)).toBe(
+      "max_i",
+    );
+    expect(await eq(`<m:limUpp><m:e>${r("x")}</m:e><m:lim>${r("k")}</m:lim></m:limUpp>`)).toBe(
+      "x^k",
+    );
+    const nary = `<m:nary><m:sub>${r("0")}</m:sub><m:sup>${r("1")}</m:sup><m:e>${r("f")}</m:e></m:nary>`;
+    expect(await eq(nary)).toBe("∫_0^1 f");
+  });
+
+  it("writes accents and bars as combining marks after their base", async () => {
+    expect(await eq(`<m:acc><m:e>${r("x")}</m:e></m:acc>`)).toBe(`x${mark(0x302)}`);
+    const tilde = `<m:acc><m:accPr><m:chr m:val="${mark(0x303)}"/></m:accPr><m:e>${r("x")}</m:e></m:acc>`;
+    expect(await eq(tilde)).toBe(`x${mark(0x303)}`);
+    const over = `<m:bar><m:barPr><m:pos m:val="top"/></m:barPr><m:e>${r("z")}</m:e></m:bar>`;
+    expect(await eq(over)).toBe(`z${mark(0x305)}`);
+    expect(await eq(`<m:bar><m:e>${r("z")}</m:e></m:bar>`)).toBe(`z${mark(0x332)}`);
+  });
+
+  it("writes a matrix row by row, every row as wide as the widest (the end trimmed)", async () => {
+    const m = `<m:m><m:mr><m:e>${r("1")}</m:e><m:e>${r("0")}</m:e></m:mr><m:mr><m:e>${r("0")}</m:e></m:mr></m:m>`;
+    expect(await eq(m)).toBe("1, 0; 0,");
+  });
+
+  it("drops the filler of an empty argument and brackets nested parts", async () => {
+    const empty = `<m:sSup><m:e>${r("x")}</m:e><m:sup>${r(mark(0x200b))}</m:sup></m:sSup>`;
+    expect(await eq(empty)).toBe("x");
+    const tower = `<m:sSup><m:e>${r("x")}</m:e><m:sup><m:sSup><m:e>${r("y")}</m:e><m:sup>${r("z")}</m:sup></m:sSup></m:sup></m:sSup>`;
+    expect(await eq(tower)).toBe("x^(y^z)");
+    const nested = `<m:f><m:num><m:f><m:num>${r("a")}</m:num><m:den>${r("b")}</m:den></m:f></m:num><m:den>${r("c")}</m:den></m:f>`;
+    expect(await eq(nested)).toBe("(a/b)/c");
+  });
+
+  it("lays the linear text out on the page", async () => {
+    const fence = `<m:d><m:dPr><m:begChr m:val="["/><m:endChr m:val="]"/></m:dPr><m:e>${r("a")}</m:e><m:e>${r("b")}</m:e></m:d>`;
+    const omml = `<m:oMath>${r("y=")}${fence}<m:func><m:fName>${r("sin")}</m:fName><m:e>${r("x")}</m:e></m:func></m:oMath>`;
+    const [page] = await pages(p(omml));
+    expect(lines(page).join(" ")).toContain("y=[a, b]sin x");
+  });
+});
 describe("readDocx — lists", () => {
   it("formats numbers the way Word does", () => {
     expect([1, 4, 9, 40, 1999].map((n) => formatListNumber(n, "lowerRoman"))).toEqual([

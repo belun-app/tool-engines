@@ -84,6 +84,8 @@ export interface PasswordStrengthResult {
   /** Seconds for an offline attacker at 10 billion guesses a second (Infinity if huge). */
   crackTimeSeconds: number;
   crackTime: CrackTime;
+  /** The crack time under each of the four attacks of ATTACKS, in that order. */
+  attacks: AttackTime[];
   /** The cheapest split of the password into patterns. */
   sequence: Match[];
   feedback: PasswordFeedback[];
@@ -92,6 +94,29 @@ export interface PasswordStrengthResult {
 }
 
 export const GUESSES_PER_SECOND = 1e10;
+
+export type AttackId = "online-throttled" | "online" | "offline-slow" | "offline-fast";
+
+/**
+ * zxcvbn's four attack speeds (Wheeler 2016, crack_times_seconds): a login form that locks
+ * after a few tries (100 guesses an hour), one with no limit (10 a second), a stolen database
+ * of slow hashes such as bcrypt (10 000 a second) and of fast ones such as MD5 or SHA-1
+ * (10 billion a second, the speed used for the score's crack time).
+ */
+export const ATTACKS: readonly { id: AttackId; guessesPerSecond: number }[] = [
+  { id: "online-throttled", guessesPerSecond: 100 / 3600 },
+  { id: "online", guessesPerSecond: 10 },
+  { id: "offline-slow", guessesPerSecond: 1e4 },
+  { id: "offline-fast", guessesPerSecond: GUESSES_PER_SECOND },
+];
+
+export interface AttackTime {
+  id: AttackId;
+  guessesPerSecond: number;
+  /** Seconds to try the estimated number of guesses at this speed (Infinity if huge). */
+  seconds: number;
+  crackTime: CrackTime;
+}
 /** Score boundaries in bits: below 30 very weak, below 45 weak, 60 fair, 80 strong. */
 export const SCORE_BITS = [30, 45, 60, 80] as const;
 /** Longer inputs are analysed on their first part only. */
@@ -247,6 +272,14 @@ function bucketCrackTime(seconds: number): CrackTime {
   return { value: 0, unit: "instant" };
 }
 
+/** The crack time of log10(guesses) under each attack of ATTACKS. */
+export function crackTimes(guessesLog10: number): AttackTime[] {
+  return ATTACKS.map(({ id, guessesPerSecond }) => {
+    const seconds = 10 ** (guessesLog10 - Math.log10(guessesPerSecond));
+    return { id, guessesPerSecond, seconds, crackTime: bucketCrackTime(seconds) };
+  });
+}
+
 export function scoreForBits(bits: number): PasswordScore {
   let score = 0;
   for (const boundary of SCORE_BITS) if (bits >= boundary) score++;
@@ -330,6 +363,7 @@ export function checkPasswordStrength(
       label: "very-weak",
       crackTimeSeconds: 0,
       crackTime: { value: 0, unit: "instant" },
+      attacks: crackTimes(0),
       sequence: [],
       feedback: [],
       truncated: false,
@@ -356,8 +390,56 @@ export function checkPasswordStrength(
     label,
     crackTimeSeconds,
     crackTime: bucketCrackTime(crackTimeSeconds),
+    attacks: crackTimes(log10),
     sequence,
     feedback: buildFeedback(analysed, sequence, score, length),
     truncated,
   };
+}
+
+/**
+ * Breach check against Have I Been Pwned's Pwned Passwords by k-anonymity: only the first
+ * 5 of the 40 hex characters of the password's SHA-1 leave the device; the service returns
+ * every breached hash with that prefix (about a thousand, padded with zero-count decoys when
+ * asked) and the match is made here.
+ * https://haveibeenpwned.com/API/v3#SearchingPwnedPasswordsByRange
+ */
+export const PWNED_RANGE_URL = "https://api.pwnedpasswords.com/range/";
+
+/** Upper-case hex SHA-1 of the UTF-8 bytes (Web Crypto: browsers on HTTPS, Node 18+). */
+export async function sha1Hex(text: string): Promise<string> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) throw new Error("no-crypto");
+  const digest = await subtle.digest("SHA-1", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0"))
+    .join("")
+    .toUpperCase();
+}
+
+/** How many times the hash suffix appears in a range response ("SUFFIX:COUNT" lines). */
+export function countInPwnedRange(body: string, suffix: string): number {
+  const want = suffix.toUpperCase();
+  for (const line of body.split("\n")) {
+    const colon = line.indexOf(":");
+    if (colon < 0) continue;
+    if (line.slice(0, colon).trim().toUpperCase() !== want) continue;
+    const count = Number.parseInt(line.slice(colon + 1), 10);
+    return Number.isFinite(count) && count > 0 ? count : 0;
+  }
+  return 0;
+}
+
+/**
+ * Times the password appears in breach data (0 = not found).
+ * @param getRange fetches the range body for a 5-character prefix; it throws on a network or
+ *   HTTP error, which is passed on.
+ */
+export async function pwnedCount(
+  password: string,
+  getRange: (url: string) => Promise<string>,
+): Promise<number> {
+  if (!password) return 0;
+  const hash = await sha1Hex(password);
+  const body = await getRange(PWNED_RANGE_URL + hash.slice(0, 5));
+  return countInPwnedRange(body, hash.slice(5));
 }

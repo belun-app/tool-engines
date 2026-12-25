@@ -1,4 +1,5 @@
 import { formatNumber } from "../_num.js";
+import { pluralForm } from "../_plural.js";
 /**
  * Layout maths for the Merge Images tool.
  *
@@ -544,4 +545,49 @@ function slugifyName(value: string): string {
       .replace(/^-+|-+$/g, "")
       .slice(0, 48) || "images"
   );
+}
+
+/**
+ * Format the download starts on. A collage of JPEG photos saved as PNG is
+ * many times heavier for no visible gain, so JPEG sources get JPEG; anything
+ * else (screenshots, PNG with transparency, GIF, WebP) keeps lossless PNG.
+ */
+export function defaultFormatFor(mimeTypes: string[]): MergeFormat {
+  if (mimeTypes.length === 0) return DEFAULT_OPTIONS.format;
+  const allJpeg = mimeTypes.every((m) => /^image\/(jpeg|jpg|pjpeg)$/i.test((m ?? "").trim()));
+  return allJpeg ? "jpeg" : DEFAULT_OPTIONS.format;
+}
+
+const COUNT_FORMS: Record<MergeLang, string> = {
+  en: "image|images",
+  ru: "изображение|изображения|изображений",
+};
+
+/** "1 image", "2 images"; «1 изображение», «2 изображения», «5 изображений». */
+export function countLabel(count: number, lang: MergeLang = "en"): string {
+  const n = Number.isFinite(count) ? Math.max(0, Math.round(count)) : 0;
+  return `${formatNumber(n, lang)} ${pluralForm(n, COUNT_FORMS[lang] ?? COUNT_FORMS.en, lang)}`;
+}
+
+/** Megapixel label before anything is loaded, in the page language ("0.0 MP" / «0,0 Мп»). */
+export function emptyMegapixels(lang: MergeLang = "en"): string {
+  return describePlan(EMPTY_PLAN, "horizontal", lang).megapixels;
+}
+
+/**
+ * The message for files left out of a batch, naming each one:
+ * "Skipped 2 files the browser could not open: a.jpg, b.heic."
+ */
+export function skippedFilesMessage(names: string[], lang: MergeLang = "en"): string {
+  const list = names.map((n) => (n ?? "").trim()).filter((n) => n.length > 0);
+  if (list.length === 0) return "";
+  const joined = list.join(", ");
+  if (lang === "ru") {
+    return list.length === 1
+      ? `Не удалось открыть файл ${joined}: он повреждён или это не изображение.`
+      : `Не удалось открыть ${list.length} ${pluralForm(list.length, "файл|файла|файлов", "ru")}: ${joined}. Они повреждены или это не изображения.`;
+  }
+  return list.length === 1
+    ? `Could not open ${joined}: the file is damaged or not an image.`
+    : `Could not open ${list.length} files: ${joined}. They are damaged or not images.`;
 }

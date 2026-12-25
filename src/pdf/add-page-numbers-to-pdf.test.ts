@@ -1,7 +1,15 @@
+import { existsSync, readFileSync } from "node:fs";
 import { inflateSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { type PdfDocument, dictOf, nameOf, parseDocument } from "./_pdf-lib.js";
-import { addPageNumbers, pageNumberLabel, readPdfInfo } from "./add-page-numbers-to-pdf.js";
+import { type PVal, type PdfDocument, dictOf, nameOf, parseDocument } from "./_pdf-lib.js";
+import { parseFont } from "./_sfnt.js";
+import {
+  addPageNumbers,
+  clampedValues,
+  needsUnicodeFont,
+  pageNumberLabel,
+  readPdfInfo,
+} from "./add-page-numbers-to-pdf.js";
 
 const inflate = async (d: Uint8Array) => new Uint8Array(inflateSync(d));
 const latin1 = (s: string) => Uint8Array.from(Buffer.from(s, "latin1"));
@@ -9,6 +17,7 @@ const latin1 = (s: string) => Uint8Array.from(Buffer.from(s, "latin1"));
 interface TestPage {
   box?: [number, number];
   rotate?: number;
+  crop?: [number, number, number, number];
 }
 
 function makePdf(pages: TestPage[]) {
@@ -19,7 +28,9 @@ function makePdf(pages: TestPage[]) {
     kids.push(`${pageNum} 0 R`);
     const box = ` /MediaBox [0 0 ${p.box?.[0] ?? 612} ${p.box?.[1] ?? 792}]`;
     const rot = p.rotate !== undefined ? ` /Rotate ${p.rotate}` : "";
-    bodies[pageNum] = `<< /Type /Page /Parent 2 0 R${box}${rot} /Contents ${pageNum + 1} 0 R >>`;
+    const crop = p.crop ? ` /CropBox [${p.crop.join(" ")}]` : "";
+    bodies[pageNum] =
+      `<< /Type /Page /Parent 2 0 R${box}${crop}${rot} /Contents ${pageNum + 1} 0 R >>`;
     const s = `BT (p${i + 1}) Tj ET`;
     bodies[pageNum + 1] = `<< /Length ${s.length} >>\nstream\n${s}\nendstream`;
   });
@@ -52,6 +63,99 @@ async function stamps(
 }
 
 const hex = (s: string) => Buffer.from(s, "latin1").toString("hex");
+
+const fromBase64 = (b64: string) => new Uint8Array(Buffer.from(b64, "base64"));
+
+/**
+ * Made with PyMuPDF 1.27: one page "Payslip May", title "Payslip", one bookmark, AES-128,
+ * owner password "owner". OWNER_ONLY opens without a password (printing allowed only);
+ * USER_PW needs the user password "secret".
+ */
+const OWNER_ONLY =
+  "JVBERi0xLjcKJcK1wrYKJSBXcml0dGVuIGJ5IE11UERGIDEuMjcuMgoKMSAwIG9iago8PC9UeXBlL0NhdGFsb2cvUGFn" +
+  "ZXMgMiAwIFIvSW5mbzw8L1Byb2R1Y2VyPDQ4MjkxQkQ1NjRBNkIxNDVCODZEMDNCMjRGRkZDQTFCNEFGMUFFN0Q0MDYz" +
+  "OTc0RDgzQkY4NTExQ0ZFNkNBQTM+Pj4vT3V0bGluZXMgOCAwIFI+PgplbmRvYmoKCjIgMCBvYmoKPDwvVHlwZS9QYWdl" +
+  "cy9Db3VudCAxL0tpZHNbNCAwIFJdPj4KZW5kb2JqCgozIDAgb2JqCjw8L0ZvbnQ8PC9oZWx2IDUgMCBSPj4+PgplbmRv" +
+  "YmoKCjQgMCBvYmoKPDwvVHlwZS9QYWdlL01lZGlhQm94WzAgMCAyMDAgMjAwXS9Sb3RhdGUgMC9SZXNvdXJjZXMgMyAw" +
+  "IFIvUGFyZW50IDIgMCBSL0NvbnRlbnRzWzYgMCBSXT4+CmVuZG9iagoKNSAwIG9iago8PC9UeXBlL0ZvbnQvU3VidHlw" +
+  "ZS9UeXBlMS9CYXNlRm9udC9IZWx2ZXRpY2EvRW5jb2RpbmcvV2luQW5zaUVuY29kaW5nPj4KZW5kb2JqCgo2IDAgb2Jq" +
+  "Cjw8L0xlbmd0aCA5Ni9GaWx0ZXIvRmxhdGVEZWNvZGU+PgpzdHJlYW0K6KxDSn1Ty2NxRRKcVUj/C2ZrHawTrvqdZa/z" +
+  "vqJVNuSrNVSZeyE+WC/u0xOEKA6sMHdVL/VF5aKnwgkTh2M91ErcAHjhvS9xwVE7ZeuP24pCwia/MBkty+cyWn7KtQl2" +
+  "CmVuZHN0cmVhbQplbmRvYmoKCjcgMCBvYmoKPDwvVGl0bGU8NTdCNzIwOUE0N0M3Q0MxODQ3RTREODZBMEYzQUYyREZD" +
+  "OUE2QjZFOUE2REU0REM3OEU2RUJERTREM0VBODZEMD4+PgplbmRvYmoKCjggMCBvYmoKPDwvVHlwZS9PdXRsaW5lcy9D" +
+  "b3VudCAxL0ZpcnN0IDkgMCBSL0xhc3QgOSAwIFI+PgplbmRvYmoKCjkgMCBvYmoKPDwvQTw8L1MvR29Uby9EWzQgMCBS" +
+  "L1hZWiA3MiAxNjQgMF0+Pi9QYXJlbnQgOCAwIFIvVGl0bGU8REE0RjlEQTFGMUNEQzk0NkQyNUUwRTg2RkRCMDg1MDhD" +
+  "OTAzQkI1QTIyNDBBNUE3Qjk0NkQxQTJDNThGNDQ5RT4+PgplbmRvYmoKCnhyZWYKMCAxMAowMDAwMDAwMDAwIDY1NTM1" +
+  "IGYgCjAwMDAwMDAwNDIgMDAwMDAgbiAKMDAwMDAwMDE4NyAwMDAwMCBuIAowMDAwMDAwMjM5IDAwMDAwIG4gCjAwMDAw" +
+  "MDAyODAgMDAwMDAgbiAKMDAwMDAwMDM4NyAwMDAwMCBuIAowMDAwMDAwNDc2IDAwMDAwIG4gCjAwMDAwMDA2NDAgMDAw" +
+  "MDAgbiAKMDAwMDAwMDczMyAwMDAwMCBuIAowMDAwMDAwNzk5IDAwMDAwIG4gCgp0cmFpbGVyCjw8L1NpemUgMTAvSW5m" +
+  "byA3IDAgUi9Sb290IDEgMCBSL0lEWzw3QjQ5NUZDMzgyQzJBRDBCMEVDM0FGNjc1RDNEQzI4Qz48RDA0QTVEODY2RjEy" +
+  "MEVGRTI3NjY4RjY1MjBBMjEwQkY+XS9FbmNyeXB0PDwvRmlsdGVyL1N0YW5kYXJkL1IgNC9WIDQvTGVuZ3RoIDEyOC9Q" +
+  "IC0zOTAwL0VuY3J5cHRNZXRhZGF0YSB0cnVlL1N0bUYvU3RkQ0YvU3RyRi9TdGRDRi9DRjw8L1N0ZENGPDwvQXV0aEV2" +
+  "ZW50L0RvY09wZW4vQ0ZNL0FFU1YyL0xlbmd0aCAxNj4+Pj4vTzw1NjZGQTg3M0VFMzNDNzk3Q0QzQjkwNEZEQURGODE0" +
+  "QUZBMzRERjlBMzhGNkVENDFCOTg0RTJDNkRBMkFBNkY1Pi9VPEY1Rjk4MTZEOTU4Q0U2QTE4MjcxNDY5NTg2REMyNUFC" +
+  "MjhCRjRFNUU0RTc1OEE0MTY0MDA0RTU2RkZGQTAxMDg+Pj4+PgpzdGFydHhyZWYKOTQwCiUlRU9GCg==";
+const USER_PW =
+  "JVBERi0xLjcKJcK1wrYKJSBXcml0dGVuIGJ5IE11UERGIDEuMjcuMgoKMSAwIG9iago8PC9UeXBlL0NhdGFsb2cvUGFn" +
+  "ZXMgMiAwIFIvSW5mbzw8L1Byb2R1Y2VyPDA3NkU1NzQ4NjAyQ0JBNDlFRjk4RkRBMTQ5QUMzOUMyNjk0NkQwM0ZFRTQz" +
+  "RUM4MzdFREI1MjYxMUNCRUJBOEY+Pj4vT3V0bGluZXMgOCAwIFI+PgplbmRvYmoKCjIgMCBvYmoKPDwvVHlwZS9QYWdl" +
+  "cy9Db3VudCAxL0tpZHNbNCAwIFJdPj4KZW5kb2JqCgozIDAgb2JqCjw8L0ZvbnQ8PC9oZWx2IDUgMCBSPj4+PgplbmRv" +
+  "YmoKCjQgMCBvYmoKPDwvVHlwZS9QYWdlL01lZGlhQm94WzAgMCAyMDAgMjAwXS9Sb3RhdGUgMC9SZXNvdXJjZXMgMyAw" +
+  "IFIvUGFyZW50IDIgMCBSL0NvbnRlbnRzWzYgMCBSXT4+CmVuZG9iagoKNSAwIG9iago8PC9UeXBlL0ZvbnQvU3VidHlw" +
+  "ZS9UeXBlMS9CYXNlRm9udC9IZWx2ZXRpY2EvRW5jb2RpbmcvV2luQW5zaUVuY29kaW5nPj4KZW5kb2JqCgo2IDAgb2Jq" +
+  "Cjw8L0xlbmd0aCA5Ni9GaWx0ZXIvRmxhdGVEZWNvZGU+PgpzdHJlYW0KIeT6Gdv63J2uyb6IdFOmI9QMnJeGRLVagXtO" +
+  "ERUqYm6FWFIjNOtOpyHWzbSubK5hWYGsLCjcwhvuLx3vDejlEYLNnn6k1wMdOL164ljAm+le7eLavomjlvZvXBGthNJe" +
+  "CmVuZHN0cmVhbQplbmRvYmoKCjcgMCBvYmoKPDwvVGl0bGU8MTFERTMxQjk3RTM5QjVBRDcxMUNGNUE4QUJBRDdGRUE4" +
+  "MDg1MUIzMTU5MDI5NTUzMTY3MTMyQkI3MzlCM0I1Qj4+PgplbmRvYmoKCjggMCBvYmoKPDwvVHlwZS9PdXRsaW5lcy9D" +
+  "b3VudCAxL0ZpcnN0IDkgMCBSL0xhc3QgOSAwIFI+PgplbmRvYmoKCjkgMCBvYmoKPDwvQTw8L1MvR29Uby9EWzQgMCBS" +
+  "L1hZWiA3MiAxNjQgMF0+Pi9QYXJlbnQgOCAwIFIvVGl0bGU8REQxRkE2QzIzODc1MTgxOTkwNjUxQjI4MkI1NzY4NEE5" +
+  "Mzc1QUVGNTczMjIyRjNGNjQ1MzlDRjk1MDlGNjhDNz4+PgplbmRvYmoKCnhyZWYKMCAxMAowMDAwMDAwMDAwIDY1NTM1" +
+  "IGYgCjAwMDAwMDAwNDIgMDAwMDAgbiAKMDAwMDAwMDE4NyAwMDAwMCBuIAowMDAwMDAwMjM5IDAwMDAwIG4gCjAwMDAw" +
+  "MDAyODAgMDAwMDAgbiAKMDAwMDAwMDM4NyAwMDAwMCBuIAowMDAwMDAwNDc2IDAwMDAwIG4gCjAwMDAwMDA2NDAgMDAw" +
+  "MDAgbiAKMDAwMDAwMDczMyAwMDAwMCBuIAowMDAwMDAwNzk5IDAwMDAwIG4gCgp0cmFpbGVyCjw8L1NpemUgMTAvSW5m" +
+  "byA3IDAgUi9Sb290IDEgMCBSL0lEWzw1QUMyOTg0MzU1NEE1MjczQzNBRTQ4QzNBNjBGNzgzQz48NUNENjNFQ0ZCRjYz" +
+  "MUQyRTgwRDNENkU5OEIzRDM2Qjk+XS9FbmNyeXB0PDwvRmlsdGVyL1N0YW5kYXJkL1IgNC9WIDQvTGVuZ3RoIDEyOC9Q" +
+  "IC0zOTAwL0VuY3J5cHRNZXRhZGF0YSB0cnVlL1N0bUYvU3RkQ0YvU3RyRi9TdGRDRi9DRjw8L1N0ZENGPDwvQXV0aEV2" +
+  "ZW50L0RvY09wZW4vQ0ZNL0FFU1YyL0xlbmd0aCAxNj4+Pj4vTzwwREI1ODU1RkM1MzI2NTY5RTc2NTkwNkNBRjY0RTQ0" +
+  "MjlBNEMyMEQ2RTk5NkZERUY5NjNFOUI1MDgwRjlFMDgzPi9VPDdBNkQ1NzdDNTEyOUVGNDI2QjBBRUM2RTk4RTU2NTEy" +
+  "MjhCRjRFNUU0RTc1OEE0MTY0MDA0RTU2RkZGQTAxMDg+Pj4+PgpzdGFydHhyZWYKOTQwCiUlRU9GCg==";
+
+// A TrueType face with Latin, Cyrillic and some symbols, for the labels the standard fonts
+// cannot print (the page loads one). It does not ship with the package: point SANS_FONT_FILE
+// at a .ttf to run the tests that need it; without it they are skipped.
+const FONT_FILE = process.env.SANS_FONT_FILE ?? "";
+const SANS =
+  FONT_FILE !== "" && existsSync(FONT_FILE) ? new Uint8Array(readFileSync(FONT_FILE)) : null;
+
+const resolve = (doc: PdfDocument, v: PVal | undefined): PVal | undefined =>
+  v?.k === "ref" ? doc.objects.get(v.n) : v;
+
+/** The stamp font of page `i` as a dictionary. */
+function stampFont(doc: PdfDocument, i: number) {
+  const fonts = dictOf(resolve(doc, dictOf(doc.pages[i].dict.v.get("Resources"))?.v.get("Font")));
+  const ref = fonts?.v.get("PageNumberFont");
+  return { ref: ref?.k === "ref" ? ref.n : null, dict: dictOf(resolve(doc, ref)) };
+}
+
+/** Two pages with a bookmark, a link and a form field on page 1, and a title and author. */
+function richPdf() {
+  const o: Record<number, string> = {
+    1: "<< /Type /Catalog /Pages 2 0 R /Outlines 20 0 R /PageMode /UseOutlines /AcroForm << /Fields [30 0 R] >> >>",
+    2: "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+    3: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [30 0 R 31 0 R] /Contents 5 0 R >>",
+    4: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R >>",
+    5: "<< /Length 11 >>\nstream\nBT (a) Tj ET\nendstream",
+    6: "<< /Length 11 >>\nstream\nBT (b) Tj ET\nendstream",
+    20: "<< /Type /Outlines /First 21 0 R /Last 21 0 R /Count 1 >>",
+    21: "<< /Title (Chapter 2) /Parent 20 0 R /Dest [4 0 R /Fit] >>",
+    30: "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (typed value) /Rect [60 700 300 730] /P 3 0 R >>",
+    31: "<< /Type /Annot /Subtype /Link /Rect [72 600 300 630] /Dest [4 0 R /Fit] >>",
+    40: "<< /Title (Annual report) /Author (A. Writer) >>",
+  };
+  let out = "%PDF-1.7\n";
+  for (const [n, body] of Object.entries(o)) out += `${n} 0 obj\n${body}\nendobj\n`;
+  return latin1(`${out}trailer\n<< /Root 1 0 R /Info 40 0 R >>\n%%EOF\n`);
+}
 
 describe("pageNumberLabel", () => {
   it("fills {n} and {total}", () => {
@@ -96,15 +200,59 @@ describe("pageNumberLabel", () => {
     expect(pageNumberLabel({ format: "— {n} —", startNumber: 10 }, 1, 3)).toBe("— 11 —");
   });
 
-  it("strips characters the built-in fonts cannot draw", () => {
-    expect(pageNumberLabel({ format: "Стр. {n}" }, 0, 1)).toBe(". 1");
+  it("keeps Cyrillic in the preview and drops control characters", () => {
+    expect(pageNumberLabel({ format: "Стр. {n}" }, 0, 1)).toBe("Стр. 1");
+    expect(pageNumberLabel({ format: "Страница {n} из {total}" }, 2, 12)).toBe("Страница 3 из 12");
+    expect(pageNumberLabel({ format: "{n}\u0007\tx" }, 0, 1)).toBe("1 x");
+  });
+});
+
+describe("clampedValues", () => {
+  it("returns the size, margin and first number the engine will really use", () => {
+    expect(clampedValues({ fontSize: 500, margin: 9999, startNumber: -3 })).toEqual({
+      fontSize: 72,
+      margin: 200,
+      startNumber: 0,
+    });
+    expect(clampedValues({ fontSize: 1, margin: -4, startNumber: 2.6 })).toEqual({
+      fontSize: 4,
+      margin: 0,
+      startNumber: 3,
+    });
+    expect(clampedValues({})).toEqual({ fontSize: 11, margin: 36, startNumber: 1 });
   });
 });
 
 describe("readPdfInfo", () => {
-  it("counts pages and rejects empty input", async () => {
-    expect(await readPdfInfo(nPages(2), inflate)).toEqual({ ok: true, pageCount: 2 });
-    expect((await readPdfInfo(new Uint8Array(), inflate)).ok).toBe(false);
+  it("counts pages, gives their visible size and rejects empty input", async () => {
+    expect(await readPdfInfo(nPages(2), inflate)).toEqual({
+      ok: true,
+      pageCount: 2,
+      pages: [
+        { width: 612, height: 792 },
+        { width: 612, height: 792 },
+      ],
+      restricted: false,
+    });
+    const cropped = await readPdfInfo(
+      makePdf([{ crop: [100, 150, 500, 700], rotate: 90 }]),
+      inflate,
+    );
+    expect(cropped.pages).toEqual([{ width: 550, height: 400 }]);
+    expect((await readPdfInfo(new Uint8Array(), inflate)).error).toBe("empty");
+  });
+
+  it("opens a file that only restricts printing or copying, and says so", async () => {
+    const info = await readPdfInfo(fromBase64(OWNER_ONLY), inflate);
+    expect(info.ok).toBe(true);
+    expect(info.pageCount).toBe(1);
+    expect(info.restricted).toBe(true);
+    expect((await readPdfInfo(fromBase64(USER_PW), inflate)).error).toBe("password");
+  });
+
+  it("names the error with a code the page translates", async () => {
+    expect((await readPdfInfo(latin1("hello, not a pdf"), inflate)).error).toBe("not_pdf");
+    expect((await readPdfInfo(latin1("%PDF-1.7 nothing"), inflate)).error).toBe("damaged");
   });
 });
 
@@ -114,7 +262,7 @@ describe("addPageNumbers", () => {
     expect(r.ok).toBe(true);
     expect(r.numberedCount).toBe(3);
     expect([r.firstLabel, r.lastLabel]).toEqual(["1", "3"]);
-    expect(r.warning).toBeUndefined();
+    expect(r.embeddedFont).toBe(false);
     expect(r.sizeBytes).toBe(r.bytes.length);
     const { doc, stamps: s } = await stamps(r.bytes);
     // "1" is 556/1000 em -> 6.116 pt wide at 11 pt; x = (612 - 6.116) / 2 = 302.942
@@ -188,19 +336,164 @@ describe("addPageNumbers", () => {
     expect(s[2]).toContain(`<${hex("12")}>`);
   });
 
-  it("warns when characters had to be dropped", async () => {
-    const r = await addPageNumbers(nPages(1), { format: "Страница {n}" }, inflate);
-    expect(r.ok).toBe(true);
-    expect(r.firstLabel).toBe(" 1");
-    expect(r.warning).toMatch(/Latin alphabet/);
+  it("rejects a format without {n}, empty input, bad ranges and broken files", async () => {
+    expect((await addPageNumbers(nPages(1), { format: "Page" }, inflate)).error).toBe("no_n");
+    expect((await addPageNumbers(new Uint8Array(), {}, inflate)).error).toBe("empty");
+    const bad = await addPageNumbers(nPages(2), { ranges: "5-9" }, inflate);
+    expect(bad.error).toBe("out_of_range");
+    expect(bad.pageCount).toBe(2);
+    const token = await addPageNumbers(nPages(2), { ranges: "1, x" }, inflate);
+    expect([token.error, token.errorToken]).toEqual(["bad_range", "x"]);
+    expect((await addPageNumbers(latin1("%PDF-1.7 nothing"), {}, inflate)).error).toBe("damaged");
+    expect((await addPageNumbers(fromBase64(USER_PW), {}, inflate)).error).toBe("password");
   });
 
-  it("rejects a format without {n}, empty input, bad ranges and broken files", async () => {
-    expect((await addPageNumbers(nPages(1), { format: "Page" }, inflate)).error).toMatch(/\{n\}/);
-    expect((await addPageNumbers(new Uint8Array(), {}, inflate)).error).toBe("add a PDF first");
-    const bad = await addPageNumbers(nPages(2), { ranges: "5-9" }, inflate);
-    expect(bad.error).toBe("no pages in range (this PDF has 2)");
-    expect(bad.pageCount).toBe(2);
-    expect((await addPageNumbers(latin1("%PDF-1.7 nothing"), {}, inflate)).ok).toBe(false);
+  it("numbers a file that only has an owner password, writing it unencrypted", async () => {
+    const r = await addPageNumbers(fromBase64(OWNER_ONLY), {}, inflate);
+    expect(r.ok).toBe(true);
+    expect(Buffer.from(r.bytes).toString("latin1")).not.toContain("/Encrypt");
+    const { stamps: s } = await stamps(r.bytes);
+    expect(s[0]).toContain(`<${hex("1")}> Tj`);
   });
+});
+
+describe("cropped pages", () => {
+  it("places the number inside the CropBox, not the MediaBox", async () => {
+    const r = await addPageNumbers(
+      makePdf([{ crop: [100, 150, 500, 700] }, {}]),
+      { position: "bottom-left" },
+      inflate,
+    );
+    const s = (await stamps(r.bytes)).stamps;
+    // The crop's corner is the origin: 36 pt in from its left edge and up from its bottom.
+    expect(s[0]).toContain("1 0 0 1 100 150 cm");
+    expect(s[0]).toContain("\n36 36 Td");
+    expect(s[1]).toContain("1 0 0 1 0 0 cm");
+  });
+
+  it("centres on the visible part when the CropBox overhangs the MediaBox", async () => {
+    const r = await addPageNumbers(makePdf([{ crop: [-50, 0, 400, 900] }]), {}, inflate);
+    const s = (await stamps(r.bytes)).stamps[0] ?? "";
+    // Visible: 0..400 x 0..792. "1" is 6.116 pt: x = (400 - 6.116) / 2 = 196.942.
+    expect(s).toContain("1 0 0 1 0 0 cm");
+    expect(s).toContain("196.94 36 Td");
+  });
+
+  it("ignores a CropBox outside the MediaBox, as viewers do", async () => {
+    const r = await addPageNumbers(makePdf([{ crop: [700, 0, 900, 100] }]), {}, inflate);
+    expect((await stamps(r.bytes)).stamps[0]).toContain("302.94 36 Td");
+  });
+});
+
+describe("document parts", () => {
+  it("keeps bookmarks, internal links, form fields and the title", async () => {
+    const r = await addPageNumbers(richPdf(), {}, inflate);
+    expect(r.ok).toBe(true);
+    const { doc } = await stamps(r.bytes);
+    const catalog = dictOf(resolve(doc, { k: "ref", n: doc.root ?? 0 }));
+    expect(nameOf(catalog, "PageMode")).toBe("UseOutlines");
+    const page2 = doc.pages[1].num;
+
+    const outlines = dictOf(resolve(doc, catalog?.v.get("Outlines")));
+    const first = dictOf(resolve(doc, outlines?.v.get("First")));
+    const dest = resolve(doc, first?.v.get("Dest"));
+    expect(dest?.k === "arr" && dest.v[0]).toEqual({ k: "ref", n: page2 });
+
+    const annots = resolve(doc, doc.pages[0].dict.v.get("Annots"));
+    const link = annots?.k === "arr" ? annots.v.map((a) => dictOf(resolve(doc, a))) : [];
+    const linkDest = resolve(doc, link.find((a) => nameOf(a, "Subtype") === "Link")?.v.get("Dest"));
+    expect(linkDest?.k === "arr" && linkDest.v[0]).toEqual({ k: "ref", n: page2 });
+
+    const form = dictOf(resolve(doc, catalog?.v.get("AcroForm")));
+    const fields = resolve(doc, form?.v.get("Fields"));
+    expect(fields?.k === "arr" && fields.v.length).toBe(1);
+
+    const info = dictOf(resolve(doc, doc.info));
+    const title = info?.v.get("Title");
+    expect(title?.k === "str" && Buffer.from(title.v).toString("latin1")).toBe("Annual report");
+  });
+});
+
+describe("labels outside Latin-1", () => {
+  it("knows which formats need the embedded font", () => {
+    expect(needsUnicodeFont("Стр. {n}")).toBe(true);
+    expect(needsUnicodeFont("Σελίδα {n}")).toBe(true);
+    expect(needsUnicodeFont("Page {n} of {total}")).toBe(false);
+    expect(needsUnicodeFont("— {n} —")).toBe(false);
+    expect(needsUnicodeFont("Página {n}")).toBe(false);
+  });
+
+  it("refuses instead of printing what is left when no font is given", async () => {
+    const r = await addPageNumbers(nPages(2), { format: "Стр. {n}" }, inflate);
+    expect([r.ok, r.error]).toEqual([false, "font"]);
+    const bad = await addPageNumbers(
+      nPages(1),
+      { format: "Стр. {n}", unicodeFont: latin1("not a font") },
+      inflate,
+    );
+    expect(bad.error).toBe("font");
+  });
+
+  it.skipIf(!SANS)("embeds a font subset and prints «Страница 3 из 12» as text", async () => {
+    const font = SANS as Uint8Array;
+    const r = await addPageNumbers(
+      nPages(3),
+      { format: "Страница {n} из {total}", unicodeFont: font },
+      inflate,
+    );
+    expect(r.ok).toBe(true);
+    expect(r.embeddedFont).toBe(true);
+    expect([r.firstLabel, r.lastLabel]).toEqual(["Страница 1 из 3", "Страница 3 из 3"]);
+    expect(r.bytes.length).toBeLessThan(font.length);
+
+    const { doc, stamps: s } = await stamps(r.bytes);
+    const f0 = stampFont(doc, 0);
+    expect(f0.ref).not.toBeNull();
+    expect(stampFont(doc, 2).ref).toBe(f0.ref);
+    expect(nameOf(f0.dict, "Subtype")).toBe("Type0");
+    expect(nameOf(f0.dict, "Encoding")).toBe("Identity-H");
+    expect(nameOf(f0.dict, "BaseFont")).toMatch(/^[A-Z]{6}\+BelunSans-Regular$/);
+    const kids = resolve(doc, f0.dict?.v.get("DescendantFonts"));
+    const cid = dictOf(resolve(doc, kids?.k === "arr" ? kids.v[0] : undefined));
+    expect(nameOf(cid, "Subtype")).toBe("CIDFontType2");
+    const desc = dictOf(resolve(doc, cid?.v.get("FontDescriptor")));
+    const file = resolve(doc, desc?.v.get("FontFile2"));
+    // A TrueType program (glyph numbers kept, unused outlines dropped), smaller than the face.
+    const program = file?.k === "stream" ? file.raw : new Uint8Array();
+    expect(Buffer.from(program.subarray(0, 4)).toString("hex")).toBe("00010000");
+    expect(program.length).toBeLessThan(font.length / 2);
+    const cmap = resolve(doc, f0.dict?.v.get("ToUnicode"));
+    // С (U+0421) is mapped back for copy and search.
+    expect(cmap?.k === "stream" && Buffer.from(cmap.raw).toString("latin1")).toContain("<0421>");
+
+    // The string is 2-byte glyph numbers, centred with the font's own widths.
+    const ttf = parseFont(font);
+    if (!ttf) throw new Error("font");
+    const label = "Страница 1 из 3";
+    const gids = Array.from(label, (ch) => ttf.glyphOf(ch.codePointAt(0) ?? 0));
+    const width = gids.reduce((sum, g) => sum + ttf.advance(g) * 11, 0);
+    const x = Math.round(((612 - width) / 2) * 100) / 100;
+    const body = gids.map((g) => g.toString(16).padStart(4, "0")).join("");
+    expect(s[0]).toContain(`<${body}> Tj`);
+    expect(s[0]).toContain(`${Number.isInteger(x) ? x : x.toFixed(2)} 36 Td`);
+  });
+
+  it.skipIf(!SANS)("names the characters the font has no glyph for", async () => {
+    const r = await addPageNumbers(
+      nPages(1),
+      { format: "第{n}页", unicodeFont: SANS as Uint8Array },
+      inflate,
+    );
+    expect([r.ok, r.error, r.errorToken]).toEqual([false, "glyphs", "第页"]);
+  });
+
+  it.skipIf(!SANS)(
+    "keeps Latin labels on the built-in font even when a font is given",
+    async () => {
+      const r = await addPageNumbers(nPages(1), { unicodeFont: SANS as Uint8Array }, inflate);
+      const { doc } = await stamps(r.bytes);
+      expect(r.embeddedFont).toBe(false);
+      expect(nameOf(stampFont(doc, 0).dict, "BaseFont")).toBe("Helvetica");
+    },
+  );
 });

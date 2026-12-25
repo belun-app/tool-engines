@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   type MarkdownTableOptions,
+  detectDelimiter,
+  displayWidth,
+  fitTable,
   generateMarkdownTable,
   isColumnAlign,
+  parseDelimited,
   parseTable,
 } from "./markdown-table-generator.js";
 
@@ -78,14 +82,20 @@ describe("generateMarkdownTable", () => {
     expect(r.markdown.split("\n")[0]).toBe("|a|b|");
   });
 
-  it("measures width in code points (Cyrillic)", () => {
+  it("measures width in columns (Cyrillic is one column per letter)", () => {
     const r = generateMarkdownTable(opts({ rows: [["Имя"], ["Анна-Мария"]], aligns: [] }));
     expect(r.markdown.split("\n")[0]).toBe("| Имя        |");
     expect(r.markdown.split("\n")[1]).toBe("| ---------- |");
   });
 
   it("returns the invalid result for no rows or no columns", () => {
-    const invalid = { markdown: "", rowCount: 0, columnCount: 0, valid: false };
+    const invalid = {
+      markdown: "",
+      rowCount: 0,
+      columnCount: 0,
+      valid: false,
+      outerPipesKept: false,
+    };
     expect(generateMarkdownTable(opts({ rows: [] }))).toEqual(invalid);
     expect(generateMarkdownTable(opts({ rows: [[]] }))).toEqual(invalid);
   });
@@ -128,16 +138,216 @@ describe("parseTable", () => {
     ]);
   });
 
-  it("treats pipe lines without a delimiter row as CSV", () => {
-    expect(parseTable("a|b\nc|d").source).toBe("delimited");
+  it("splits pipe lines without a delimiter row on the pipes", () => {
+    const r = parseTable("| a | b |\n| c | d |");
+    expect(r).toMatchObject({ source: "delimited", delimiter: "|" });
+    expect(r.rows).toEqual([
+      ["a", "b"],
+      ["c", "d"],
+    ]);
   });
 
   it("returns empty for blank input", () => {
-    expect(parseTable("  \n\n ")).toEqual({ rows: [], aligns: [], source: "empty" });
+    expect(parseTable("  \n\n ")).toEqual({
+      rows: [],
+      aligns: [],
+      source: "empty",
+      delimiter: "",
+    });
   });
 
   it("keeps an empty first cell in TSV", () => {
     expect(parseTable("A\tB\n\tx").rows[1]).toEqual(["", "x"]);
+  });
+});
+
+describe("multi-line cells, outer pipes and single-column input", () => {
+  const gen = (over: Partial<MarkdownTableOptions>) =>
+    generateMarkdownTable(opts({ aligns: [], ...over })).markdown.split("\n");
+
+  it("a quoted CSV field with a line break stays one cell, written as <br>", () => {
+    const r = parseTable('Name,Note\n"line one\nline two",x\nB,y');
+    expect(r.rows).toEqual([
+      ["Name", "Note"],
+      ["line one<br>line two", "x"],
+      ["B", "y"],
+    ]);
+    expect(gen({ rows: r.rows, pretty: false })[2]).toBe("|line one<br>line two|x|");
+  });
+
+  it("a multi-line cell copied from Excel (quoted TSV, CRLF) stays one cell", () => {
+    expect(parseTable('A\tB\r\n"one\r\ntwo"\t3\r\n').rows).toEqual([
+      ["A", "B"],
+      ["one<br>two", "3"],
+    ]);
+  });
+
+  it("reads an unclosed quote as a character instead of swallowing the rest", () => {
+    expect(parseDelimited('a,"b\nc,d', ",")).toEqual([
+      ["a", '"b'],
+      ["c", "d"],
+    ]);
+  });
+
+  it("keeps outer pipes for a one-column table", () => {
+    const r = generateMarkdownTable(
+      opts({ rows: [["Only"], ["one"], ["two"]], aligns: [], outerPipes: false }),
+    );
+    expect(r.markdown.split("\n")[0]).toBe("| Only |");
+    expect(r.outerPipesKept).toBe(true);
+  });
+
+  it("keeps outer pipes when a first or last cell is empty", () => {
+    expect(
+      gen({
+        rows: [
+          ["A", "B"],
+          ["", "x"],
+        ],
+        outerPipes: false,
+      })[2],
+    ).toBe("|     | x   |");
+    expect(
+      gen({
+        rows: [
+          ["A", "B"],
+          ["", "x"],
+        ],
+        outerPipes: false,
+        pretty: false,
+      })[2],
+    ).toBe("||x|");
+    expect(
+      gen({
+        rows: [
+          ["A", ""],
+          ["x", "y"],
+        ],
+        outerPipes: false,
+        pretty: false,
+      })[0],
+    ).toBe("|A||");
+  });
+
+  it("keeps outer pipes when a first cell would start a heading, list or code block", () => {
+    for (const first of ["# Title", "- item", "1. step", "> quote", "```js", "<div>"]) {
+      const r = generateMarkdownTable(
+        opts({
+          rows: [
+            ["A", "B"],
+            [first, "x"],
+          ],
+          aligns: [],
+          outerPipes: false,
+        }),
+      );
+      expect(r.outerPipesKept, first).toBe(true);
+    }
+    // Four spaces of right-aligned padding would start an indented code block.
+    const padded = generateMarkdownTable(
+      opts({
+        rows: [
+          ["Amount", "B"],
+          ["1", "x"],
+        ],
+        aligns: ["right", "none"],
+        outerPipes: false,
+      }),
+    );
+    expect(padded.outerPipesKept).toBe(true);
+  });
+
+  it("leaves the pipes out when the table is safe without them", () => {
+    const r = generateMarkdownTable(opts({ outerPipes: false, pretty: false, aligns: [] }));
+    expect(r.outerPipesKept).toBe(false);
+    expect(r.markdown.split("\n")[0]).toBe("Name|Qty|Price");
+    expect(parseTable("-5|x\n---|---\n1.50|y").rows[1][0]).toBe("1.50");
+    expect(
+      generateMarkdownTable(
+        opts({
+          rows: [
+            ["A", "B"],
+            ["-5", "1.50"],
+          ],
+          aligns: [],
+          outerPipes: false,
+        }),
+      ).outerPipesKept,
+    ).toBe(false);
+  });
+
+  it("a compact cell ending in a backslash does not escape the next pipe", () => {
+    const lines = gen({
+      rows: [
+        ["Path", "Dir", "Notes"],
+        ["a", "C:\\dir\\", "build"],
+      ],
+      pretty: false,
+    });
+    expect(lines[2]).toBe("|a|C:\\dir\\ |build|");
+    expect(parseTable(lines.join("\n")).rows[1]).toEqual(["a", "C:\\dir\\", "build"]);
+    const noOuter = gen({
+      rows: [
+        ["Path", "Dir"],
+        ["C:\\dir\\", "x\\"],
+      ],
+      pretty: false,
+      outerPipes: false,
+    });
+    expect(noOuter[2]).toBe("C:\\dir\\ |x\\");
+  });
+
+  it("reads semicolon CSV saved by Excel with Russian settings", () => {
+    const r = parseTable("Имя;Возраст;Город\nАня;30;Минск\nБорис;41;Гродно");
+    expect(r.delimiter).toBe(";");
+    expect(r.rows[2]).toEqual(["Борис", "41", "Гродно"]);
+    // A decimal comma inside a semicolon file is not a separator.
+    expect(parseTable("a;b\n1,5;2,25").rows[1]).toEqual(["1,5", "2,25"]);
+  });
+
+  it("detects the separator outside quotes", () => {
+    expect(detectDelimiter('a,b\n"x;y",z')).toBe(",");
+    expect(detectDelimiter("a\tb,c\nd\te")).toBe("\t");
+    expect(detectDelimiter("one\ntwo")).toBe("");
+  });
+
+  it("one line without a separator is not a table; several lines make one column", () => {
+    expect(parseTable("hello world").source).toBe("empty");
+    expect(parseTable("apple\npear\nplum")).toMatchObject({
+      source: "delimited",
+      delimiter: "",
+      rows: [["apple"], ["pear"], ["plum"]],
+    });
+  });
+
+  it("fitTable cuts to the limits and reports what was left out", () => {
+    const rows = Array.from({ length: 76 }, (_, r) =>
+      Array.from({ length: 15 }, (_, c) => `r${r}c${c + 1}`),
+    );
+    const fit = fitTable(rows, [], 61, 12);
+    expect(fit.rows).toHaveLength(61);
+    expect(fit.rows[0]).toHaveLength(12);
+    expect(fit.aligns).toHaveLength(12);
+    expect(fit).toMatchObject({ droppedRows: 15, droppedColumns: 3 });
+    expect(fitTable(rows.slice(0, 3), ["left"], 61, 20)).toMatchObject({
+      droppedRows: 0,
+      droppedColumns: 0,
+      aligns: ["left", ...new Array(14).fill("none")],
+    });
+  });
+
+  it("pads by display width, so CJK and emoji line up", () => {
+    expect(displayWidth("漢字😀")).toBe(6);
+    expect(displayWidth("e\u0301")).toBe(1);
+    expect(displayWidth("👩‍💻")).toBe(2);
+    const lines = gen({
+      rows: [
+        ["spaced", "x"],
+        ["漢字😀", "y"],
+      ],
+    });
+    expect(lines[0]).toBe("| spaced | x   |");
+    expect(lines[2]).toBe("| 漢字😀 | y   |");
   });
 });
 

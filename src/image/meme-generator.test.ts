@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  MEME_RULES,
   type MemeMeasure,
   fitWithin,
+  fontInstalled,
   layoutMemeCaption,
+  memeExampleNumbers,
   memeFileName,
   memeFontString,
+  memeSizeLabel,
   normalizeCaption,
   wrapMemeText,
 } from "./meme-generator.js";
@@ -141,5 +145,87 @@ describe("memeFileName", () => {
   it("caps the caption part at 40 characters without a trailing dash", () => {
     const name = memeFileName(`${"a".repeat(39)} bcd`);
     expect(name).toBe(`${"a".repeat(39)}-meme.png`);
+  });
+});
+
+// Regression: a photo reduced to 2000 px was shown only with its new size.
+describe("memeSizeLabel", () => {
+  it("names the original size when the picture was reduced", () => {
+    expect(memeSizeLabel(4032, 3024)).toBe("2000 × 1500, reduced from 4032 × 3024");
+    expect(memeSizeLabel(1200, 4000, "ru")).toBe("600 × 2000, уменьшено с 1200 × 4000");
+  });
+
+  it("shows only the size when nothing was reduced", () => {
+    expect(memeSizeLabel(2000, 1500)).toBe("2000 × 1500");
+    expect(memeSizeLabel(640, 480, "ru")).toBe("640 × 480");
+  });
+});
+
+// Impact is missing on Android; the mount loads a look-alike then.
+describe("fontInstalled", () => {
+  // Each generic family has its own width; an installed family has a width of its own.
+  const widths: Record<string, number> = { monospace: 600, serif: 520, "sans-serif": 540 };
+  const measureWith =
+    (installed: string[]) =>
+    (stack: string): number => {
+      const [first, generic] = stack.split(",").map((f) => f.trim());
+      if (generic === undefined) return widths[first];
+      return installed.includes(first) ? 480 : widths[generic];
+    };
+
+  it("detects an installed family", () => {
+    expect(fontInstalled("Impact", measureWith(["Impact"]))).toBe(true);
+  });
+
+  it("reports a missing family, which falls back to the generic widths", () => {
+    expect(fontInstalled("Impact", measureWith([]))).toBe(false);
+  });
+
+  it("is installed when the family differs from just one generic", () => {
+    const measure = (stack: string) =>
+      stack === "Impact, serif" ? 600 : (widths[stack.split(", ").pop() ?? ""] ?? 0);
+    expect(fontInstalled("Impact", measure)).toBe(true);
+  });
+
+  it("treats an empty name as not installed", () => {
+    expect(fontInstalled("  ", measureWith(["Impact"]))).toBe(false);
+  });
+});
+
+describe("memeExampleNumbers (the worked example on the pages)", () => {
+  it("matches the layout of a 4032 × 3024 photo", () => {
+    const ex = memeExampleNumbers(4032, 3024);
+    expect(ex).toEqual({
+      width: 2000,
+      height: 1500,
+      fontPx: 150,
+      strokePx: 12.5,
+      zonePx: 675,
+      fullBlockPx: 672,
+      shrinkSteps: [138, 126, 115],
+    });
+  });
+
+  it("agrees with layoutMemeCaption on the starting size and the outline", () => {
+    const ex = memeExampleNumbers(4032, 3024);
+    const r = layoutMemeCaption("HI", mono, { width: 2000, height: 1500, position: "top" });
+    expect(r.fontSizePx).toBe(ex.fontPx);
+    expect(r.strokeWidthPx).toBe(ex.strokePx);
+  });
+
+  it("four full lines fit the zone at the starting size, a fifth shrinks the font", () => {
+    const four = layoutMemeCaption("A\nB\nC\nD", mono, {
+      width: 2000,
+      height: 1500,
+      position: "top",
+    });
+    expect(four.fontSizePx).toBe(150);
+    const five = layoutMemeCaption("A\nB\nC\nD\nE", mono, {
+      width: 2000,
+      height: 1500,
+      position: "top",
+    });
+    expect(five.fontSizePx).toBeLessThan(150);
+    expect(five.fontSizePx).toBeGreaterThanOrEqual(MEME_RULES.minFontSizePx);
   });
 });

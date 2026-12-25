@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  MAX_ABS_VALUE,
   calculateStatistics,
   calculateStatisticsFromText,
+  parseNumberInput,
   parseNumberList,
   percentile,
 } from "./statistics-calculator.js";
@@ -12,6 +14,87 @@ describe("parseNumberList", () => {
     expect(parseNumberList("-1.5 abc 2e3")).toEqual([-1.5, 2000]);
     expect(parseNumberList("")).toEqual([]);
     expect(parseNumberList(" ,, ; ")).toEqual([]);
+  });
+});
+
+describe("parseNumberInput — decimal commas, grouping and skipped entries", () => {
+  it("RU reads a comma between digits as the decimal comma", () => {
+    expect(parseNumberInput("3,5 4,5 5,5", "ru").values).toEqual([3.5, 4.5, 5.5]);
+    expect(parseNumberInput("3,5; 4,5; 5,5", "ru").values).toEqual([3.5, 4.5, 5.5]);
+    expect(parseNumberInput("3,5\n4,5\n5,5", "ru").values).toEqual([3.5, 4.5, 5.5]);
+    // A comma followed by a space separates numbers.
+    expect(parseNumberInput("3,5, 4,5", "ru").values).toEqual([3.5, 4.5]);
+    // The page's own sample and its own sorted-list output read back.
+    expect(parseNumberList("12, 15, 15, 18", "ru")).toEqual([12, 15, 15, 18]);
+    expect(parseNumberList("3,5; 4,5; 12", "ru")).toEqual([3.5, 4.5, 12]);
+    const r = calculateStatisticsFromText("3,5 4,5 5,5", "ru");
+    expect(r).toMatchObject({ count: 3, mean: 4.5, median: 4.5, mode: [], outliers: [] });
+  });
+
+  it("RU: several commas without spaces are a list, with a note", () => {
+    const r = parseNumberInput("1,5,2", "ru");
+    expect(r.values).toEqual([1, 5, 2]);
+    expect(r.notes).toContain("commaList");
+  });
+
+  it("RU: grouped thousands copied with no-break spaces, or one per line", () => {
+    expect(parseNumberList("1\u00a0000 2\u00a0500", "ru")).toEqual([1000, 2500]);
+    expect(parseNumberList("1 000\n2 500,5", "ru")).toEqual([1000, 2500.5]);
+    expect(parseNumberList("1 000; 2 500", "ru")).toEqual([1000, 2500]);
+    // On one line ordinary spaces separate numbers, and the tool says so.
+    const r = parseNumberInput("1 000 2 500", "ru");
+    expect(r.values).toEqual([1, 0, 2, 500]);
+    expect(r.notes).toContain("spaceGroups");
+  });
+
+  it("EN reads 1,000-style numbers and currency signs", () => {
+    expect(parseNumberList("1,000 2,000 3,000")).toEqual([1000, 2000, 3000]);
+    expect(parseNumberList("$40,000 $50,000")).toEqual([40000, 50000]);
+    expect(parseNumberList("$40,000\n$5,000,000")).toEqual([40000, 5000000]);
+    expect(parseNumberList("1,000, 2,000")).toEqual([1000, 2000]);
+    expect(parseNumberList("1,234.5")).toEqual([1234.5]);
+    expect(parseNumberList("€12 £7 15%")).toEqual([12, 7, 15]);
+    const r = calculateStatisticsFromText("1,000 2,000 3,000");
+    expect(r).toMatchObject({ count: 3, mean: 2000 });
+  });
+
+  it("EN keeps comma lists as lists and says when 1,000-style was not assumed", () => {
+    expect(parseNumberList("1,2,3,4")).toEqual([1, 2, 3, 4]);
+    expect(parseNumberList("12, 15, 15, 18")).toEqual([12, 15, 15, 18]);
+    expect(parseNumberList("3,5 4,5")).toEqual([3, 5, 4, 5]);
+    const r = parseNumberInput("100,200,300");
+    expect(r.values).toEqual([100, 200, 300]);
+    expect(r.notes).toEqual(["commasAsSeparators"]);
+  });
+
+  it("accepts the typographic minus and reports every skipped entry", () => {
+    for (const lang of ["en", "ru"] as const) {
+      const minus = parseNumberInput("\u22125 \u22123 0 3 5", lang);
+      expect(minus.values).toEqual([-5, -3, 0, 3, 5]);
+      expect(minus.ignored).toEqual([]);
+      expect(calculateStatistics(minus.values)).toMatchObject({ count: 5, mean: 0 });
+
+      const junk = parseNumberInput("12abc 15kg 7%", lang);
+      expect(junk.values).toEqual([7]);
+      expect(junk.ignored).toEqual(["12abc", "15kg"]);
+    }
+    const dots = parseNumberInput("1.2.3 4");
+    expect(dots.values).toEqual([4]);
+    expect(dots.ignored).toEqual(["1.2.3"]);
+    expect(parseNumberInput("-0").values).toEqual([0]);
+    expect(Object.is(parseNumberInput("-0").values[0], -0)).toBe(false);
+    expect(parseNumberInput("--5 5-").ignored).toEqual(["--5", "5-"]);
+  });
+
+  it("skips values too large to square, with a note, so the mean stays finite", () => {
+    const r = parseNumberInput("1e308 1e308 1e308 2");
+    expect(r.values).toEqual([2]);
+    expect(r.ignored).toEqual(["1e308", "1e308", "1e308"]);
+    expect(r.notes).toEqual(["tooLarge"]);
+    expect(parseNumberInput(`${MAX_ABS_VALUE}`).values).toEqual([MAX_ABS_VALUE]);
+    const big = calculateStatisticsFromText("1e150 -1e150 1e150");
+    expect(Number.isFinite(big.mean)).toBe(true);
+    expect(Number.isFinite(big.sampleVariance)).toBe(true);
   });
 });
 

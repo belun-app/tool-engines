@@ -6,9 +6,12 @@ import {
   clampColumns,
   clampPadding,
   clampSpacing,
+  countLabel,
+  defaultFormatFor,
   defaultOptions,
   describeLayout,
   describePlan,
+  emptyMegapixels,
   formatFileSize,
   getLimitScale,
   getMergeFormat,
@@ -18,6 +21,7 @@ import {
   planMerge,
   sanitizeOptions,
   scalePlan,
+  skippedFilesMessage,
 } from "./merge-images.js";
 
 // Bitmap decoding and drawImage are in the mount; the layout plan is tested here.
@@ -295,5 +299,63 @@ describe("formatFileSize / mergedFilename", () => {
   it("falls back to a count-based name", () => {
     expect(mergedFilename(["a.jpg", "b.jpg"], "grid", "png")).toBe("merged-2-images-grid.png");
     expect(mergedFilename([], "vertical", "webp")).toBe("merged-1-images-vertical.webp");
+  });
+});
+
+describe("default sizing, counts, output format and skipped files", () => {
+  it("the default sizing already matches heights (4032×3024 + 1200×1600 → 3345×1600)", () => {
+    const plan = planMerge(
+      [
+        { width: 4032, height: 3024 },
+        { width: 1200, height: 1600 },
+      ],
+      defaultOptions(),
+    );
+    expect(defaultOptions().sizing).toBe("smallest");
+    expect(plan.canvas).toEqual({ width: 3345, height: 1600 });
+    expect(plan.placements.map((p) => p.height)).toEqual([1600, 1600]);
+  });
+
+  it("counts images with the right plural form", () => {
+    expect(countLabel(1)).toBe("1 image");
+    expect(countLabel(2)).toBe("2 images");
+    expect(countLabel(0)).toBe("0 images");
+    expect(countLabel(1, "ru")).toBe("1 изображение");
+    expect(countLabel(2, "ru")).toBe("2 изображения");
+    expect(countLabel(4, "ru")).toBe("4 изображения");
+    expect(countLabel(5, "ru")).toBe("5 изображений");
+    expect(countLabel(11, "ru")).toBe("11 изображений");
+    expect(countLabel(21, "ru")).toBe("21 изображение");
+    expect(countLabel(22, "ru")).toBe("22 изображения");
+  });
+
+  it("the empty megapixel label is localised", () => {
+    expect(emptyMegapixels("en")).toBe("0.0 MP");
+    expect(emptyMegapixels("ru")).toBe("0,0 Мп");
+  });
+
+  it("JPEG sources default to JPG, anything else to PNG", () => {
+    expect(defaultFormatFor(["image/jpeg", "image/jpeg"])).toBe("jpeg");
+    expect(defaultFormatFor(["image/JPEG", "image/pjpeg"])).toBe("jpeg");
+    expect(defaultFormatFor(["image/jpeg", "image/png"])).toBe("png");
+    expect(defaultFormatFor(["image/webp"])).toBe("png");
+    expect(defaultFormatFor([""])).toBe("png");
+    expect(defaultFormatFor([])).toBe("png");
+  });
+
+  it("names every skipped file", () => {
+    expect(skippedFilesMessage([])).toBe("");
+    expect(skippedFilesMessage(["bad.jpg"])).toBe(
+      "Could not open bad.jpg: the file is damaged or not an image.",
+    );
+    expect(skippedFilesMessage(["a.jpg", "b.heic"])).toBe(
+      "Could not open 2 files: a.jpg, b.heic. They are damaged or not images.",
+    );
+    expect(skippedFilesMessage(["bad.jpg"], "ru")).toBe(
+      "Не удалось открыть файл bad.jpg: он повреждён или это не изображение.",
+    );
+    expect(skippedFilesMessage(["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"], "ru")).toBe(
+      "Не удалось открыть 5 файлов: a.jpg, b.jpg, c.jpg, d.jpg, e.jpg. Они повреждены или это не изображения.",
+    );
   });
 });

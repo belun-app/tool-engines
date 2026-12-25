@@ -13,6 +13,13 @@ export interface MarkdownToHtmlResult {
   charCount: number;
 }
 
+export interface MarkdownToHtmlOptions {
+  /** Every line break inside a paragraph becomes <br>, as in GitHub issues and comments. */
+  breaks?: boolean;
+  /** Headings get GitHub-style id slugs ("## Getting started" → id="getting-started"). */
+  headingIds?: boolean;
+}
+
 function escapeHtml(s: string): string {
   return s
     .replace(/&/g, "&amp;")
@@ -728,7 +735,7 @@ function plainText(node: InlineNode): string {
   return s;
 }
 
-function renderInlines(root: InlineNode): string {
+function renderInlines(root: InlineNode, breaks = false): string {
   let out = "";
   let linkDepth = 0;
   walk(root, (n, entering) => {
@@ -737,7 +744,7 @@ function renderInlines(root: InlineNode): string {
         out += escapeHtml(n.literal);
         return true;
       case "softbreak":
-        out += "\n";
+        out += breaks ? "<br>\n" : "\n";
         return true;
       case "linebreak":
         out += "<br>\n";
@@ -779,6 +786,30 @@ function renderInlines(root: InlineNode): string {
   return out;
 }
 
+/** Text of a heading as a browser shows it: images contribute nothing, breaks a space. */
+function headingText(root: InlineNode): string {
+  let s = "";
+  walk(root, (n, entering) => {
+    if (!entering) return true;
+    if (n.type === "text" || n.type === "code") s += n.literal;
+    else if (n.type === "softbreak" || n.type === "linebreak") s += " ";
+    return n.type !== "image";
+  });
+  return s;
+}
+
+/**
+ * GitHub's heading anchor (the github-slugger rules): lower case, every character that is
+ * not a letter, digit, combining mark, "_", "-" or space removed, each space turned into
+ * "-". Letters of any script stay, so "## Привет, мир" gives "привет-мир".
+ */
+export function headingSlug(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}\p{Pc} -]/gu, "")
+    .replace(/ /g, "-");
+}
+
 const reTaskMarker = /^\[([ xX])\][ \t]+(?=\S)/;
 
 /**
@@ -809,8 +840,27 @@ class Out {
 }
 
 class Renderer extends Out {
-  constructor(private inline: InlineParser) {
+  /** Slugs given out so far, with the count of repeats (GitHub adds -1, -2, ...). */
+  private slugs = new Map<string, number>();
+
+  constructor(
+    private inline: InlineParser,
+    private options: MarkdownToHtmlOptions = {},
+  ) {
     super();
+  }
+
+  private headingId(root: InlineNode): string {
+    const base = headingSlug(headingText(root));
+    if (!base) return "";
+    let slug = base;
+    while (this.slugs.has(slug)) {
+      const n = (this.slugs.get(base) ?? 0) + 1;
+      this.slugs.set(base, n);
+      slug = `${base}-${n}`;
+    }
+    this.slugs.set(slug, 0);
+    return slug;
   }
 
   render(doc: Block): string {
@@ -821,7 +871,7 @@ class Renderer extends Out {
   private inlines(content: string): string {
     const root = new InlineNode("root");
     this.inline.parse(content, root);
-    return renderInlines(root);
+    return renderInlines(root, this.options.breaks);
   }
 
   private blocks(list: Block[], tight: boolean): void {
@@ -839,11 +889,16 @@ class Renderer extends Out {
           this.cr();
         }
         return;
-      case "heading":
+      case "heading": {
+        const root = new InlineNode("root");
+        this.inline.parse(b.content, root);
+        const slug = this.options.headingIds ? this.headingId(root) : "";
+        const id = slug ? ` id="${escapeHtml(slug)}"` : "";
         this.cr();
-        this.emit(`<h${b.level}>${this.inlines(b.content)}</h${b.level}>`);
+        this.emit(`<h${b.level}${id}>${renderInlines(root, this.options.breaks)}</h${b.level}>`);
         this.cr();
         return;
+      }
       case "thematic_break":
         this.cr();
         this.emit("<hr>");
@@ -933,18 +988,49 @@ class Renderer extends Out {
 }
 
 /**
- * Wraps converted HTML in a complete UTF-8 page (doctype, viewport, title) so the
- * downloaded .html file opens correctly on its own, Cyrillic included.
+ * A small readable stylesheet for a saved page: a text column, bordered tables, shaded code,
+ * a quote bar and a dark variant that follows the system setting.
  */
-export function htmlDocument(body: string, title: string, lang = "en"): string {
+export const DOCUMENT_CSS = `:root { color-scheme: light dark; }
+body { max-width: 46rem; margin: 2rem auto; padding: 0 1rem; font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #1f2328; background: #fff; }
+h1, h2 { padding-bottom: .3em; border-bottom: 1px solid #d1d9e0; }
+h1, h2, h3, h4, h5, h6 { line-height: 1.25; margin: 1.5em 0 .6em; }
+a { color: #0969da; }
+code, pre { font: 85% ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; background: #f6f8fa; border-radius: 6px; }
+code { padding: .2em .4em; }
+pre { padding: 1em; overflow: auto; line-height: 1.45; }
+pre code { padding: 0; font-size: 100%; background: none; }
+blockquote { margin: 0 0 1em; padding: 0 1em; color: #59636e; border-left: .25em solid #d1d9e0; }
+table { border-collapse: collapse; display: block; max-width: 100%; overflow: auto; }
+th, td { border: 1px solid #d1d9e0; padding: 6px 13px; }
+th { background: #f6f8fa; }
+img { max-width: 100%; }
+hr { border: 0; border-top: 1px solid #d1d9e0; margin: 1.5em 0; }
+li:has(> input[type="checkbox"], > label > input[type="checkbox"], > p > label > input[type="checkbox"]) { list-style: none; }
+@media (prefers-color-scheme: dark) {
+  body { color: #e6edf3; background: #0d1117; }
+  a { color: #4493f8; }
+  code, pre, th { background: #151b23; }
+  h1, h2, th, td, hr, blockquote { border-color: #3d444d; }
+  blockquote { color: #9198a1; }
+}
+`;
+
+/**
+ * Wraps converted HTML in a complete UTF-8 page (doctype, viewport, title) so the
+ * downloaded .html file opens correctly on its own, Cyrillic included. With `styled` the
+ * page also carries DOCUMENT_CSS in a <style> element.
+ */
+export function htmlDocument(body: string, title: string, lang = "en", styled = false): string {
   const name = title.trim() || "Document";
+  const style = styled ? `<style>\n${DOCUMENT_CSS}</style>\n` : "";
   return `<!doctype html>
 <html lang="${escapeHtml(lang)}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(name)}</title>
-</head>
+${style}</head>
 <body>
 ${body}
 </body>
@@ -952,10 +1038,47 @@ ${body}
 `;
 }
 
-export function markdownToHtml(markdown: string): MarkdownToHtmlResult {
+export function markdownToHtml(
+  markdown: string,
+  options: MarkdownToHtmlOptions = {},
+): MarkdownToHtmlResult {
   if (!markdown.trim()) return { html: "", lineCount: 0, charCount: 0 };
   const parser = new BlockParser();
   const doc = parser.parse(markdown);
-  const html = new Renderer(parser.inline).render(doc);
+  const html = new Renderer(parser.inline, options).render(doc);
   return { html, lineCount: markdown.split("\n").length, charCount: markdown.length };
+}
+
+export interface DecodedFile {
+  text: string;
+  /** "utf-8", or the fallback code page the bytes were read with. */
+  encoding: string;
+}
+
+/**
+ * Reads the bytes of a .md file as text. UTF-8 (with or without a BOM) and UTF-16 with a
+ * BOM are recognised; bytes that are not valid UTF-8 are read with the fallback code page
+ * (Windows-1251 suits Russian files, Windows-1252 Western ones). Returns null for a file
+ * with NUL bytes in its first 8 KB: that is a binary file, not text.
+ */
+export function decodeTextFile(bytes: Uint8Array, fallback = "windows-1252"): DecodedFile | null {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return { text: new TextDecoder("utf-16le").decode(bytes.subarray(2)), encoding: "utf-16le" };
+  }
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return { text: new TextDecoder("utf-16be").decode(bytes.subarray(2)), encoding: "utf-16be" };
+  }
+  if (bytes.subarray(0, 8192).includes(0)) return null;
+  try {
+    // TextDecoder drops a UTF-8 BOM by itself.
+    return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes), encoding: "utf-8" };
+  } catch {
+    return { text: new TextDecoder(fallback).decode(bytes), encoding: fallback };
+  }
+}
+
+/** "README.md" → "README.html"; any other name gets ".html" added. */
+export function htmlFileName(name: string): string {
+  const base = name.replace(/\.(md|markdown|mdown|mkd|mkdn|txt)$/i, "").trim();
+  return `${base || "markdown"}.html`;
 }

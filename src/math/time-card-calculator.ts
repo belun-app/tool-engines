@@ -14,7 +14,11 @@ export interface TimeCardDay {
   /** Afternoon punch pair, for a card that clocks out over lunch. */
   in2: string;
   out2: string;
-  /** Unpaid break in minutes, deducted after the punches are summed. */
+  /**
+   * Unpaid break, deducted after the punches are summed: whole minutes ("30", 30)
+   * or hours and minutes ("0:30", "1:15"). A fraction ("0.5") is rejected rather
+   * than guessed — it is usually hours typed into a minutes field. NaN = junk.
+   */
   breakMinutes: string | number;
 }
 
@@ -34,21 +38,34 @@ export interface TimeCardOptions {
    * `overtimeTierHours` of each day's overtime — and of the weekly overtime — are
    * paid at `overtimeMultiplier`, and the rest at this one. Russian Labour Code
    * art. 152: the first two hours at 1.5, the following ones at 2.
-   * Omitted, blank or 0 keeps the single multiplier.
+   * Omitted, blank or NaN keeps the single multiplier; a number below 1 is an error.
    */
   overtimeTierMultiplier?: string | number;
   /** Overtime hours per day paid at the first multiplier when a second step is set. Default 2. */
   overtimeTierHours?: string | number;
 }
 
+/**
+ * Why a day is not counted: an unreadable punch, overlapping pairs, a break that is
+ * not whole minutes or h:mm, a break longer than the time between the punches.
+ */
+export type TimeCardDayError = "punch" | "overlap" | "break" | "longBreak";
+
 export interface TimeCardDayResult {
   /** At least one punch field held a value. */
   used: boolean;
-  /** A field held something that is not a time, or a pair is half-filled. */
+  /** The day is not counted; `error` says why. */
   invalid: boolean;
+  /**
+   * "punch": a field is not a time or a pair is half-filled. "overlap": the second
+   * In is earlier than the first Out, so the same minutes would count twice.
+   * "break": the break is not whole minutes or h:mm. "longBreak": the break is longer
+   * than the time between the punches. null for a valid day.
+   */
+  error: TimeCardDayError | null;
   /** Minutes between the punches, before the break is taken off. */
   workedMinutes: number;
-  /** Minutes actually deducted — never more than was worked. */
+  /** Minutes deducted. A break longer than the punches is the "longBreak" error instead. */
   breakMinutes: number;
   /** Paid minutes for the day: worked minus break. */
   totalMinutes: number;
@@ -62,6 +79,8 @@ export interface TimeCardDayResult {
   overtimeMinutes: number;
   /** Part of `overtimeMinutes` paid at the second step. 0 without a second step. */
   overtimeHighMinutes: number;
+  /** The day's pay with its daily overtime (weekly overtime is a week-level figure). */
+  pay: number;
 }
 
 export interface TimeCardResult {
@@ -87,7 +106,19 @@ export interface TimeCardResult {
   totalPay: number;
   /** Effective hourly rate once overtime is averaged in. */
   effectiveRate: number;
+  /** Some day has an unreadable punch or a half-filled pair. */
   hasInvalid: boolean;
+  /** Some day has a second pair that starts before the first one ends. */
+  hasOverlap: boolean;
+  /** Some day has a break that is not whole minutes or h:mm. */
+  hasBadBreak: boolean;
+  /** Some day has a break longer than the time between its punches. */
+  hasLongBreak: boolean;
+  /**
+   * An overtime multiplier below 1 (or not a number). Every money figure is 0
+   * then: paying overtime below the regular rate is a typo, not a setting.
+   */
+  invalidRate: boolean;
   anyCrossesMidnight: boolean;
 }
 
@@ -154,10 +185,28 @@ function toNumber(value: string | number, fallback = 0): number {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
+/**
+ * The break field: whole minutes, or "h:mm". Returns null for anything else —
+ * a fraction, a negative number, junk. Blank is 0.
+ */
+export function parseBreak(value: string | number): number | null {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value < 0 || !Number.isInteger(value)) return null;
+    return value;
+  }
+  const raw = value.trim();
+  if (!raw) return 0;
+  const clock = /^(\d{1,2}):([0-5]\d)$/.exec(raw);
+  if (clock) return Number(clock[1]) * 60 + Number(clock[2]);
+  if (!/^\d+$/.test(raw)) return null;
+  return Number(raw);
+}
+
 function emptyDay(): TimeCardDayResult {
   return {
     used: false,
     invalid: false,
+    error: null,
     workedMinutes: 0,
     breakMinutes: 0,
     totalMinutes: 0,
@@ -167,6 +216,7 @@ function emptyDay(): TimeCardDayResult {
     regularMinutes: 0,
     overtimeMinutes: 0,
     overtimeHighMinutes: 0,
+    pay: 0,
   };
 }
 
@@ -181,23 +231,64 @@ function segment(
   inValue: string,
   outValue: string,
   increment: number,
-): { minutes: number; invalid: boolean; used: boolean; crossesMidnight: boolean } {
+): {
+  minutes: number;
+  invalid: boolean;
+  used: boolean;
+  crossesMidnight: boolean;
+  /** Exact punches in minutes since midnight; `end` is past 1440 for a night shift. */
+  start: number;
+  end: number;
+} {
   const hasIn = inValue.trim().length > 0;
   const hasOut = outValue.trim().length > 0;
-  if (!hasIn && !hasOut) return { minutes: 0, invalid: false, used: false, crossesMidnight: false };
+  const none = { minutes: 0, crossesMidnight: false, start: 0, end: 0 };
+  if (!hasIn && !hasOut) return { ...none, invalid: false, used: false };
 
   const start = parsePunch(inValue);
   const end = parsePunch(outValue);
-  if (start === null || end === null) {
-    return { minutes: 0, invalid: true, used: true, crossesMidnight: false };
-  }
+  if (start === null || end === null) return { ...none, invalid: true, used: true };
 
   const roundedStart = roundPunch(start, increment);
   const roundedEnd = roundPunch(end, increment);
   const crossesMidnight = roundedEnd < roundedStart;
   const minutes = crossesMidnight ? 1440 - roundedStart + roundedEnd : roundedEnd - roundedStart;
 
-  return { minutes, invalid: false, used: true, crossesMidnight };
+  return {
+    minutes,
+    invalid: false,
+    used: true,
+    crossesMidnight,
+    start,
+    end: end < start ? end + 1440 : end,
+  };
+}
+
+/**
+ * The two pairs overlap when they share any minute. A second In at or after the
+ * first In is the same day, so it overlaps when it starts before the first Out.
+ * A second In earlier than the first In is the next day only when the whole span,
+ * first In to second Out, stays within 24 hours (22:00-02:00, then 02:30-06:00 is
+ * one night shift); otherwise it is the same day and overlaps when it ends after
+ * the first In (13:00-17:00 with 12:00-14:00, or 09:00-12:00 with 08:00-13:00).
+ */
+function pairsOverlap(
+  first: { start: number; end: number },
+  second: { start: number; end: number },
+): boolean {
+  if (second.start >= first.start) return second.start < first.end;
+  if (second.end + 1440 - first.start <= 1440) return second.start + 1440 < first.end;
+  return second.end > first.start;
+}
+
+/** A multiplier field: blank/NaN takes the fallback, a number below 1 is null (an error). */
+function readMultiplier(value: string | number | undefined, fallback: number): number | null {
+  if (value === undefined) return fallback;
+  if (typeof value === "string" && !value.trim()) return fallback;
+  // Strict for text: "1.5x" is a typo to report, not 1.5.
+  const n = typeof value === "number" ? value : Number(value.trim().replace(",", "."));
+  if (!Number.isFinite(n)) return typeof value === "number" ? fallback : null;
+  return n >= 1 ? n : null;
 }
 
 export function calculateTimeCard(days: TimeCardDay[], options: TimeCardOptions): TimeCardResult {
@@ -205,8 +296,11 @@ export function calculateTimeCard(days: TimeCardDay[], options: TimeCardOptions)
   const dailyThreshold = Math.max(0, toNumber(options.dailyOvertimeAfter, 0)) * 60;
   const weeklyThreshold = Math.max(0, toNumber(options.weeklyOvertimeAfter, 0)) * 60;
   const payRate = Math.max(0, toNumber(options.payRate, 0));
-  const multiplier = Math.max(1, toNumber(options.overtimeMultiplier, 1.5));
-  const tierMultiplier = toNumber(options.overtimeTierMultiplier ?? 0, 0);
+  const multiplierRead = readMultiplier(options.overtimeMultiplier, 1.5);
+  const tierRead = readMultiplier(options.overtimeTierMultiplier, 0);
+  const invalidRate = multiplierRead === null || tierRead === null;
+  const multiplier = multiplierRead ?? 1.5;
+  const tierMultiplier = tierRead ?? 0;
   const tiered = tierMultiplier >= 1;
   const tierMinutes = tiered ? Math.max(0, toNumber(options.overtimeTierHours ?? 2, 2)) * 60 : 0;
   /** Overtime minutes past the first step — 0 when there is no second step. */
@@ -216,7 +310,7 @@ export function calculateTimeCard(days: TimeCardDay[], options: TimeCardOptions)
     const first = segment(day.in1 ?? "", day.out1 ?? "", increment);
     const second = segment(day.in2 ?? "", day.out2 ?? "", increment);
 
-    const breakRaw = Math.max(0, Math.round(toNumber(day.breakMinutes, 0)));
+    const breakRaw = parseBreak(day.breakMinutes ?? "");
     const used = first.used || second.used;
     if (!used) {
       const blank = emptyDay();
@@ -224,26 +318,48 @@ export function calculateTimeCard(days: TimeCardDay[], options: TimeCardOptions)
       return blank;
     }
 
-    const invalid = first.invalid || second.invalid;
-    if (invalid) return { ...emptyDay(), used: true, invalid: true };
+    const error: TimeCardDayError | null =
+      first.invalid || second.invalid
+        ? "punch"
+        : first.used && second.used && pairsOverlap(first, second)
+          ? "overlap"
+          : breakRaw === null
+            ? "break"
+            : null;
+    if (error || breakRaw === null) return { ...emptyDay(), used: true, invalid: true, error };
 
     const workedMinutes = first.minutes + second.minutes;
-    const breakMinutes = Math.min(breakRaw, workedMinutes);
+    // 600 typed for a 09:00-17:00 day is a slip (hours, or a stray zero), not a 0:00 day.
+    if (breakRaw > workedMinutes) {
+      return { ...emptyDay(), used: true, invalid: true, error: "longBreak" };
+    }
+    const breakMinutes = breakRaw;
     const totalMinutes = workedMinutes - breakMinutes;
     const overtimeMinutes = dailyThreshold > 0 ? Math.max(0, totalMinutes - dailyThreshold) : 0;
+    const overtimeHighMinutes = highPart(overtimeMinutes);
+    const regularDayMinutes = totalMinutes - overtimeMinutes;
+    const pay = invalidRate
+      ? 0
+      : round2(
+          (regularDayMinutes / 60) * payRate +
+            ((overtimeMinutes - overtimeHighMinutes) / 60) * payRate * multiplier +
+            (overtimeHighMinutes / 60) * payRate * tierMultiplier,
+        );
 
     return {
       used: true,
       invalid: false,
+      error: null,
       workedMinutes,
       breakMinutes,
       totalMinutes,
       decimalHours: round2(totalMinutes / 60),
       clock: formatDuration(totalMinutes),
       crossesMidnight: first.crossesMidnight || second.crossesMidnight,
-      regularMinutes: totalMinutes - overtimeMinutes,
+      regularMinutes: regularDayMinutes,
       overtimeMinutes,
-      overtimeHighMinutes: highPart(overtimeMinutes),
+      overtimeHighMinutes,
+      pay,
     };
   });
 
@@ -266,13 +382,15 @@ export function calculateTimeCard(days: TimeCardDay[], options: TimeCardOptions)
     ? worked.reduce((sum, d) => sum + d.overtimeHighMinutes, 0) + highPart(weeklyOvertimeMinutes)
     : 0;
 
-  const regularPay = round2((regularMinutes / 60) * payRate);
-  const overtimePay = tiered
-    ? round2(
-        ((overtimeMinutes - overtimeHighMinutes) / 60) * payRate * multiplier +
-          (overtimeHighMinutes / 60) * payRate * tierMultiplier,
-      )
-    : round2((overtimeMinutes / 60) * payRate * multiplier);
+  const regularPay = invalidRate ? 0 : round2((regularMinutes / 60) * payRate);
+  const overtimePay = invalidRate
+    ? 0
+    : tiered
+      ? round2(
+          ((overtimeMinutes - overtimeHighMinutes) / 60) * payRate * multiplier +
+            (overtimeHighMinutes / 60) * payRate * tierMultiplier,
+        )
+      : round2((overtimeMinutes / 60) * payRate * multiplier);
   const totalPay = round2(regularPay + overtimePay);
 
   return {
@@ -292,7 +410,11 @@ export function calculateTimeCard(days: TimeCardDay[], options: TimeCardOptions)
     overtimePay,
     totalPay,
     effectiveRate: totalMinutes > 0 ? round2(totalPay / (totalMinutes / 60)) : 0,
-    hasInvalid: results.some((d) => d.invalid),
+    hasInvalid: results.some((d) => d.error === "punch"),
+    hasOverlap: results.some((d) => d.error === "overlap"),
+    hasBadBreak: results.some((d) => d.error === "break"),
+    hasLongBreak: results.some((d) => d.error === "longBreak"),
+    invalidRate,
     anyCrossesMidnight: worked.some((d) => d.crossesMidnight),
   };
 }

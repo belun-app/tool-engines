@@ -13,7 +13,14 @@
  * This module is internal to the PDF engines and is not part of the package's public exports.
  */
 
-import { type DecodedStream, type FilterStep, decodeFilters } from "./_pdf-filters.js";
+import { CCITT_DEFAULTS } from "./_pdf-ccitt.js";
+import {
+  type DecodeOptions,
+  type DecodedStream,
+  type FilterStep,
+  completeOperators,
+  decodeFilters,
+} from "./_pdf-filters.js";
 
 export type PdfInflate = (data: Uint8Array) => Promise<Uint8Array>;
 
@@ -406,13 +413,34 @@ function filterSteps(d: PDict, resolve: (v: PVal | undefined) => PVal | undefine
   const parmsVal = resolve(d.v.get("DecodeParms") ?? d.v.get("DP"));
   return names.map((name, i) => {
     const parms = dictOf(parmsVal?.k === "arr" ? resolve(parmsVal.v[i]) : parmsVal);
-    if (!parms) return { name, parms: null };
     const int = (key: string, fallback: number) => {
-      const v = resolve(parms.v.get(key));
+      const v = resolve(parms?.v.get(key));
       return v?.k === "num" ? v.v : fallback;
     };
+    const bool = (key: string, fallback: boolean) => {
+      const v = resolve(parms?.v.get(key));
+      return v?.k === "bool" ? v.v : fallback;
+    };
+    const height = resolve(d.v.get("Height"));
+    const ccitt =
+      name === "CCITTFaxDecode" || name === "CCF"
+        ? {
+            ccitt: {
+              k: int("K", CCITT_DEFAULTS.k),
+              endOfLine: bool("EndOfLine", CCITT_DEFAULTS.endOfLine),
+              encodedByteAlign: bool("EncodedByteAlign", CCITT_DEFAULTS.encodedByteAlign),
+              columns: int("Columns", CCITT_DEFAULTS.columns),
+              rows: int("Rows", CCITT_DEFAULTS.rows),
+              endOfBlock: bool("EndOfBlock", CCITT_DEFAULTS.endOfBlock),
+              blackIs1: bool("BlackIs1", CCITT_DEFAULTS.blackIs1),
+              height: Math.max(0, Math.trunc(height?.k === "num" ? height.v : 0)),
+            },
+          }
+        : {};
+    if (!parms) return { name, parms: null, ...ccitt };
     return {
       name,
+      ...ccitt,
       parms: {
         predictor: int("Predictor", 1),
         colors: int("Colors", 1),
@@ -433,9 +461,16 @@ export async function decodeStreamData(
   stream: PStream,
   inflate: PdfInflate,
   objects?: Map<number, PVal>,
+  options?: DecodeOptions,
 ): Promise<DecodedStream | null> {
   const resolve = (v: PVal | undefined) => (v?.k === "ref" ? objects?.get(v.n) : v);
-  return decodeFilters(stream.raw, filterSteps(stream.d, resolve), inflate);
+  return decodeFilters(stream.raw, filterSteps(stream.d, resolve), inflate, options);
+}
+
+/** The names of a stream's /Filter entries in order; nothing is decoded. */
+export function streamFilters(stream: PStream, objects?: Map<number, PVal>): string[] {
+  const resolve = (v: PVal | undefined) => (v?.k === "ref" ? objects?.get(v.n) : v);
+  return filterSteps(stream.d, resolve).map((step) => step.name);
 }
 
 /** The stream's data with every filter undone, or null when that is not possible. */
@@ -448,7 +483,28 @@ export async function decodeStream(
   return decoded && decoded.rest.length === 0 ? decoded.data : null;
 }
 
-/** The page's content streams joined, and how many of them could not be decoded. */
+/**
+ * A content stream's data (a page's, a form's) with every filter undone. A Flate stream that
+ * breaks off or loses its checksum keeps its operators up to the last whole one before the break
+ * (`cut`), as other readers draw such a page. Null when nothing of it can be read.
+ */
+export async function decodeContent(
+  stream: PStream,
+  inflate: PdfInflate,
+  objects?: Map<number, PVal>,
+): Promise<{ data: Uint8Array; cut: boolean } | null> {
+  const whole = await decodeStream(stream, inflate, objects);
+  if (whole) return { data: whole, cut: false };
+  const kept = await decodeStreamData(stream, inflate, objects, { keepCut: true });
+  if (!kept || kept.rest.length > 0) return null;
+  const end = completeOperators(kept.data);
+  return end > 0 ? { data: kept.data.subarray(0, end), cut: true } : null;
+}
+
+/**
+ * The page's content streams joined, and how many of them could not be decoded whole: a stream
+ * cut short is counted, and what is kept of it (`decodeContent`) joined with the others.
+ */
 export async function pageContent(
   page: PageEntry,
   objects: Map<number, PVal>,
@@ -461,9 +517,9 @@ export async function pageContent(
   for (const item of contents?.k === "arr" ? contents.v : [contents]) {
     const stream = resolve(item);
     if (stream?.k !== "stream") continue;
-    const data = await decodeStream(stream, inflate, objects);
-    if (data) parts.push(data, Uint8Array.of(0x0a));
-    else lost++;
+    const content = await decodeContent(stream, inflate, objects);
+    if (content) parts.push(content.data, Uint8Array.of(0x0a));
+    if (!content || content.cut) lost++;
   }
   return { bytes: concatBytes(...parts), lost };
 }
@@ -486,6 +542,10 @@ export interface PdfDocument {
    * there then means lost content, not the null object of the specification.
    */
   lostObjects?: boolean;
+  /** Object number of the document catalog, when one was found. */
+  root?: number | null;
+  /** The trailer's /Info entry (title, author…), usually a reference. */
+  info?: PVal;
 }
 
 /**
@@ -623,9 +683,10 @@ async function expandObjectStreams(
 function findTrailerKeys(
   buf: Uint8Array,
   objects: Map<number, PVal>,
-): { root: number | null; encrypted: boolean } {
+): { root: number | null; encrypted: boolean; info?: PVal } {
   let root: number | null = null;
   let encrypted = false;
+  let info: PVal | undefined;
 
   let at = indexOfSeq(buf, "trailer", 0);
   while (at >= 0) {
@@ -636,6 +697,8 @@ function findTrailerKeys(
       const r = dict.v.get("Root");
       if (r?.k === "ref") root = r.n;
       if (dict.v.has("Encrypt")) encrypted = true;
+      // The last trailer is the newest one: an incremental update's title wins.
+      if (dict.v.has("Info")) info = dict.v.get("Info");
     }
     at = indexOfSeq(buf, "trailer", at + 7);
   }
@@ -646,6 +709,7 @@ function findTrailerKeys(
     const r = value.d.v.get("Root");
     if (r?.k === "ref" && root === null) root = r.n;
     if (value.d.v.has("Encrypt")) encrypted = true;
+    if (info === undefined && value.d.v.has("Info")) info = value.d.v.get("Info");
   }
 
   if (root === null) {
@@ -657,7 +721,7 @@ function findTrailerKeys(
     }
   }
 
-  return { root, encrypted };
+  return { root, encrypted, ...(info !== undefined ? { info } : {}) };
 }
 
 /** The pages in order, and whether the page tree names a node that is not in the file. */
@@ -1223,7 +1287,7 @@ export async function parseDocument(
   if (objects.size === 0)
     return { doc: null, error: "no PDF objects found — the file looks corrupt" };
 
-  const { root, encrypted } = findTrailerKeys(data, objects);
+  const { root, encrypted, info } = findTrailerKeys(data, objects);
   if (encrypted) {
     if (!decrypt) {
       return {
@@ -1242,7 +1306,33 @@ export async function parseDocument(
   if (lostObjects && broken) return { doc: null, error: UNREADABLE_PARTS };
   if (pages.length === 0) return { doc: null, error: "no pages found" };
 
-  return { doc: { objects, pages, ...(lostObjects ? { lostObjects } : {}) } };
+  return {
+    doc: {
+      objects,
+      pages,
+      root,
+      ...(info !== undefined ? { info } : {}),
+      ...(lostObjects ? { lostObjects } : {}),
+    },
+  };
+}
+
+/**
+ * True when a page names a content stream that is not in the file: the file was cut short or
+ * damaged, and writing it out again would give blank pages.
+ */
+export function missingPageContent(doc: PdfDocument): boolean {
+  for (const page of doc.pages) {
+    const contents = page.dict.v.get("Contents");
+    const list = contents?.k === "ref" ? doc.objects.get(contents.n) : contents;
+    if (contents?.k === "ref" && list === undefined) return true;
+    if (list?.k === "arr") {
+      for (const item of list.v) {
+        if (item.k === "ref" && !doc.objects.has(item.n)) return true;
+      }
+    }
+  }
+  return false;
 }
 
 /* ------------------------------------------------------------------ *
@@ -1301,6 +1391,32 @@ export function pageBox(doc: PdfDocument, page: PageEntry): PageBox {
   if (width < 1 || height < 1) return letter;
 
   return { x0: Math.min(nums[0], nums[2]), y0: Math.min(nums[1], nums[3]), width, height };
+}
+
+/**
+ * The part of the page a reader sees: the /CropBox (own or inherited) clipped to the
+ * /MediaBox, or the MediaBox when there is no usable CropBox. A PDF whose margins were
+ * cropped keeps its old MediaBox, so a mark placed from the MediaBox edge would fall outside.
+ */
+export function visibleBox(doc: PdfDocument, page: PageEntry): PageBox {
+  const media = pageBox(doc, page);
+  const resolve = (v: PVal | undefined): PVal | undefined =>
+    v?.k === "ref" ? doc.objects.get(v.n) : v;
+  const raw = resolve(page.dict.v.get("CropBox") ?? page.inherited.get("CropBox"));
+  if (raw?.k !== "arr") return media;
+  const nums: number[] = [];
+  for (const item of raw.v) {
+    const n = resolve(item);
+    if (n?.k === "num" && Number.isFinite(n.v)) nums.push(n.v);
+  }
+  if (nums.length !== 4) return media;
+  const x0 = Math.max(media.x0, Math.min(nums[0], nums[2]));
+  const y0 = Math.max(media.y0, Math.min(nums[1], nums[3]));
+  const x1 = Math.min(media.x0 + media.width, Math.max(nums[0], nums[2]));
+  const y1 = Math.min(media.y0 + media.height, Math.max(nums[1], nums[3]));
+  // Viewers ignore a CropBox that misses the MediaBox; so does this.
+  if (x1 - x0 < 1 || y1 - y0 < 1) return media;
+  return { x0, y0, width: x1 - x0, height: y1 - y0 };
 }
 
 /* ------------------------------------------------------------------ *
@@ -1606,11 +1722,19 @@ function writeValue(w: ByteWriter, v: PVal): void {
   }
 }
 
+/** Optional trailer entries besides /Size and /Root. */
+export interface TrailerExtras {
+  /** The document information dictionary (title, author…), usually a reference. */
+  info?: PVal;
+  /** The file identifier array, kept so the rewritten file is still the same document. */
+  id?: PVal;
+}
+
 /**
  * Writes a complete PDF file from an array of objects. Array order defines object numbers
  * (index 0 → object 1); object 1 must be the document catalog, which the trailer points at.
  */
-export function serialize(objects: Array<PVal | null>): Uint8Array {
+export function serialize(objects: Array<PVal | null>, extras: TrailerExtras = {}): Uint8Array {
   const w = new ByteWriter();
   w.text("%PDF-1.7\n");
   w.bytes(Uint8Array.from([0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a]));
@@ -1633,7 +1757,16 @@ export function serialize(objects: Array<PVal | null>): Uint8Array {
   }
 
   w.text("trailer\n");
-  w.text(`<</Size ${size} /Root 1 0 R>>\n`);
+  w.text(`<</Size ${size} /Root 1 0 R`);
+  if (extras.info) {
+    w.text(" /Info ");
+    writeValue(w, extras.info);
+  }
+  if (extras.id) {
+    w.text(" /ID ");
+    writeValue(w, extras.id);
+  }
+  w.text(">>\n");
   w.text(`startxref\n${xrefAt}\n%%EOF\n`);
 
   return w.toUint8Array();
@@ -1646,12 +1779,59 @@ export function serialize(objects: Array<PVal | null>): Uint8Array {
 const CATALOG_OBJ = 1;
 const PAGES_OBJ = 2;
 
-/** A standard-14 font to expose to overlay content under a chosen resource name. */
+/** A font to expose to overlay content under a chosen resource name. */
 export interface OverlayFont {
   /** Resource name used inside the content stream, without the leading slash. */
   name: string;
-  /** One of the 14 built-in PDF fonts, e.g. Helvetica or Times-Bold. */
+  /** One of the 14 built-in PDF fonts, e.g. Helvetica or Times-Bold; ignored with `trueType`. */
   baseFont: string;
+  /** An embedded TrueType font instead: shown text is then 2-byte glyph numbers (Identity-H). */
+  trueType?: OverlayTrueType;
+}
+
+/**
+ * A TrueType font to embed as a Type0 / CIDFontType2 font whose CIDs are the glyph numbers.
+ * Pass the same object to every overlay that uses it: the writer stores one copy.
+ */
+export interface OverlayTrueType {
+  /** PostScript name in the PDF, e.g. "ABCDEF+BelunSans-Regular" for a subset. */
+  baseFont: string;
+  /** The font program (a subset that keeps glyph numbers is fine), stored as /FontFile2. */
+  program: Uint8Array;
+  /** Glyph number → advance width in 1/1000 em, for the glyphs the content shows. */
+  widths: Map<number, number>;
+  /** Glyph number → the text it stands for, so the stamp can be copied and searched. */
+  unicode: Map<number, string>;
+  /** Font descriptor metrics in 1/1000 em. */
+  bbox: [number, number, number, number];
+  ascent: number;
+  descent: number;
+  capHeight: number;
+  italicAngle: number;
+  /** FontDescriptor /Flags (4 = symbolic, 1 = fixed pitch). */
+  flags: number;
+  stemV: number;
+}
+
+function utf16Hex(text: string): string {
+  let out = "";
+  for (let i = 0; i < text.length; i++) out += text.charCodeAt(i).toString(16).padStart(4, "0");
+  return out;
+}
+
+function toUnicodeCMap(unicode: Map<number, string>): string {
+  const pairs = [...unicode].sort((a, b) => a[0] - b[0]);
+  let out =
+    "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n" +
+    "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n" +
+    "/CMapName /Adobe-Identity-UCS def /CMapType 2 def\n" +
+    "1 begincodespacerange <0000> <FFFF> endcodespacerange\n";
+  for (let i = 0; i < pairs.length; i += 100) {
+    const part = pairs.slice(i, i + 100);
+    const lines = part.map(([g, u]) => `<${g.toString(16).padStart(4, "0")}> <${utf16Hex(u)}>`);
+    out += `${part.length} beginbfchar\n${lines.join("\n")}\nendbfchar\n`;
+  }
+  return `${out}endcmap CMapName currentdict /CMap defineresource pop end end\n`;
 }
 
 /**
@@ -1717,24 +1897,64 @@ export interface PageSelection {
   overlay?: PageOverlay;
 }
 
+/** Options of `buildPdf`. */
+export interface BuildOptions {
+  /**
+   * Carry the document-level parts across: bookmarks, named destinations, internal links,
+   * form fields, page labels, layers, the title and the other /Info entries. Page references
+   * in them point at the new pages; bookmarks, links and fields of pages that are not in the
+   * output are dropped.
+   */
+  keepDocument?: boolean;
+}
+
+/** Arrays whose entries are dropped, not nulled, when they point at something left out. */
+const LIST_KEYS = new Set(["Annots", "Kids", "Fields"]);
+
 /**
  * Writes a new single-document PDF containing exactly the selected pages, in order. Each
  * selected page keeps its content, size, and — unless overridden — its rotation. References
  * to the source page tree, catalog, or pages that are not part of the selection are dropped.
  */
-export function buildPdf(doc: PdfDocument, selections: PageSelection[]): Uint8Array {
+export function buildPdf(
+  doc: PdfDocument,
+  selections: PageSelection[],
+  options: BuildOptions = {},
+): Uint8Array {
   const objects: Array<PVal | null> = [null, null]; // reserve the catalog and page-tree root
   const pageRefs: PRef[] = [];
   const depMap = new Map<number, number>(); // source object number -> new object number
+  /** Source page object -> its first copy, so links and bookmarks can point at it. */
+  const pageMap = new Map<number, number>();
+  /** Annotations and form fields that belong only to pages left out. */
+  const dropped = new Set<number>();
 
   const alloc = (): number => {
     objects.push(null);
     return objects.length;
   };
 
+  const sourceCatalog = dictOf(
+    resolveIn(doc, doc.root != null ? { k: "ref", n: doc.root } : undefined),
+  );
+  let namedCache: Map<string, PVal> | null = null;
+  const namedOnce = (): Map<string, PVal> => {
+    namedCache ??= sourceCatalog ? namedDests(doc, sourceCatalog) : new Map();
+    return namedCache;
+  };
+
+  if (options.keepDocument) {
+    for (const sel of selections) {
+      const page = doc.pages[sel.index];
+      if (page && !pageMap.has(page.num)) pageMap.set(page.num, alloc());
+    }
+    for (const num of droppedParts(doc, pageMap)) dropped.add(num);
+  }
+
   function copyRef(oldNum: number): number | null {
     const known = depMap.get(oldNum);
     if (known !== undefined) return known;
+    if (dropped.has(oldNum)) return null;
 
     const src = doc.objects.get(oldNum);
     if (src === undefined) {
@@ -1743,8 +1963,10 @@ export function buildPdf(doc: PdfDocument, selections: PageSelection[]): Uint8Ar
     }
 
     const type = nameOf(dictOf(src), "Type");
-    // Never drag the source page tree, catalog, or an unselected page across.
-    if (type === "Pages" || type === "Catalog" || type === "Page") return null;
+    // A kept page is referenced by its new number; an unselected one becomes null.
+    if (type === "Page") return pageMap.get(oldNum) ?? null;
+    // Never drag the source page tree or catalog across.
+    if (type === "Pages" || type === "Catalog") return null;
 
     const newNum = alloc();
     depMap.set(oldNum, newNum);
@@ -1752,23 +1974,30 @@ export function buildPdf(doc: PdfDocument, selections: PageSelection[]): Uint8Ar
     return newNum;
   }
 
-  function copyValue(v: PVal, depth: number): PVal {
+  function copyValue(v: PVal, depth: number, key = ""): PVal {
     if (depth > 96) return NULL_VAL;
     switch (v.k) {
       case "ref": {
         const mapped = copyRef(v.n);
         return mapped === null ? NULL_VAL : { k: "ref", n: mapped };
       }
-      case "arr":
-        return { k: "arr", v: v.v.map((item) => copyValue(item, depth + 1)) };
+      case "arr": {
+        const items = v.v.map((item) => copyValue(item, depth + 1));
+        if (!options.keepDocument || !LIST_KEYS.has(key)) return { k: "arr", v: items };
+        // A field's kids or a page's annotations simply lose the ones left out.
+        return {
+          k: "arr",
+          v: items.filter((item, i) => !(v.v[i].k === "ref" && item.k === "null")),
+        };
+      }
       case "dict": {
         const out = new Map<string, PVal>();
-        for (const [key, value] of v.v) out.set(key, copyValue(value, depth + 1));
+        for (const [k, value] of v.v) out.set(k, copyValue(value, depth + 1, k));
         return { k: "dict", v: out };
       }
       case "stream": {
         const out = new Map<string, PVal>();
-        for (const [key, value] of v.d.v) out.set(key, copyValue(value, depth + 1));
+        for (const [k, value] of v.d.v) out.set(k, copyValue(value, depth + 1, k));
         return { k: "stream", d: { k: "dict", v: out }, raw: v.raw };
       }
       default:
@@ -1854,6 +2083,87 @@ export function buildPdf(doc: PdfDocument, selections: PageSelection[]): Uint8Ar
     return num;
   }
 
+  const trueTypeObjs = new Map<OverlayTrueType, number>();
+
+  /** One Type0 font (descendant, descriptor, program, ToUnicode) per distinct embedded font. */
+  function trueTypeFont(tt: OverlayTrueType): number {
+    const known = trueTypeObjs.get(tt);
+    if (known !== undefined) return known;
+    const name = (v: string): PVal => ({ k: "name", v });
+    const num = (v: number): PVal => ({ k: "num", v });
+    const add = (v: PVal): PRef => {
+      const n = alloc();
+      objects[n - 1] = v;
+      return { k: "ref", n };
+    };
+    const dict = (entries: Record<string, PVal>): PDict => ({
+      k: "dict",
+      v: new Map(Object.entries(entries)),
+    });
+
+    const file = add({
+      k: "stream",
+      d: dict({ Length1: num(tt.program.length) }),
+      raw: tt.program,
+    });
+    const descriptor = add(
+      dict({
+        Type: name("FontDescriptor"),
+        FontName: name(tt.baseFont),
+        Flags: num(tt.flags),
+        FontBBox: { k: "arr", v: tt.bbox.map(num) },
+        ItalicAngle: num(tt.italicAngle),
+        Ascent: num(tt.ascent),
+        Descent: num(tt.descent),
+        CapHeight: num(tt.capHeight),
+        StemV: num(tt.stemV),
+        FontFile2: file,
+      }),
+    );
+    const gids = [...tt.widths.keys()].sort((a, b) => a - b);
+    const w: PVal[] = [];
+    for (let i = 0; i < gids.length; ) {
+      let j = i;
+      while (j + 1 < gids.length && gids[j + 1] === gids[j] + 1) j++;
+      const run = gids.slice(i, j + 1).map((g) => num(Math.round(tt.widths.get(g) ?? 0)));
+      w.push(num(gids[i]), { k: "arr", v: run });
+      i = j + 1;
+    }
+    const descendant = add(
+      dict({
+        Type: name("Font"),
+        Subtype: name("CIDFontType2"),
+        BaseFont: name(tt.baseFont),
+        CIDSystemInfo: dict({
+          Registry: { k: "str", v: encodeLatin1("Adobe") },
+          Ordering: { k: "str", v: encodeLatin1("Identity") },
+          Supplement: num(0),
+        }),
+        FontDescriptor: descriptor,
+        DW: num(1000),
+        W: { k: "arr", v: w },
+        CIDToGIDMap: name("Identity"),
+      }),
+    );
+    const cmap = add({
+      k: "stream",
+      d: dict({}),
+      raw: encodeLatin1(toUnicodeCMap(tt.unicode)),
+    });
+    const type0 = add(
+      dict({
+        Type: name("Font"),
+        Subtype: name("Type0"),
+        BaseFont: name(tt.baseFont),
+        Encoding: name("Identity-H"),
+        DescendantFonts: { k: "arr", v: [descendant] },
+        ToUnicode: cmap,
+      }),
+    );
+    trueTypeObjs.set(tt, type0.n);
+    return type0.n;
+  }
+
   /** Shallow-copies a possibly indirect dictionary into a direct one we can edit safely. */
   function inlineDict(v: PVal | undefined): PDict {
     const target = v?.k === "ref" ? objects[v.n - 1] : v;
@@ -1898,7 +2208,10 @@ export function buildPdf(doc: PdfDocument, selections: PageSelection[]): Uint8Ar
 
     register(
       "Font",
-      (overlay.fonts ?? []).map((f) => ({ name: f.name, num: standardFont(f.baseFont) })),
+      (overlay.fonts ?? []).map((f) => ({
+        name: f.name,
+        num: f.trueType ? trueTypeFont(f.trueType) : standardFont(f.baseFont),
+      })),
     );
     if (overlay.images?.length) {
       register(
@@ -1939,7 +2252,11 @@ export function buildPdf(doc: PdfDocument, selections: PageSelection[]): Uint8Ar
     const dict = new Map<string, PVal>();
     for (const [key, value] of page.dict.v) {
       if (key === "Parent") continue; // rewritten below to point at the new tree
-      dict.set(key, copyValue(value, 0));
+      if (key === "Annots" && options.keepDocument) {
+        dict.set(key, copyValue(keptAnnots(doc, value, pageMap, namedOnce), 0, key));
+        continue;
+      }
+      dict.set(key, copyValue(value, 0, key));
     }
     for (const key of INHERITABLE) {
       const inherited = page.inherited.get(key);
@@ -1952,7 +2269,8 @@ export function buildPdf(doc: PdfDocument, selections: PageSelection[]): Uint8Ar
     if (sel.rotate !== undefined) dict.set("Rotate", { k: "num", v: normalizeAngle(sel.rotate) });
     if (sel.overlay) applyOverlay(dict, sel.overlay);
 
-    const newNum = alloc();
+    const reserved = pageMap.get(page.num);
+    const newNum = reserved !== undefined && objects[reserved - 1] === null ? reserved : alloc();
     objects[newNum - 1] = { k: "dict", v: dict };
     pageRefs.push({ k: "ref", n: newNum });
   }
@@ -1962,13 +2280,378 @@ export function buildPdf(doc: PdfDocument, selections: PageSelection[]): Uint8Ar
   catalog.set("Pages", { k: "ref", n: PAGES_OBJ });
   objects[CATALOG_OBJ - 1] = { k: "dict", v: catalog };
 
+  let info: PVal | undefined;
+  if (options.keepDocument) {
+    if (sourceCatalog) {
+      const parts = documentParts(doc, sourceCatalog, selections, pageMap, namedOnce(), {
+        copy: (v, key) => copyValue(v, 0, key),
+        add: (v) => {
+          const num = alloc();
+          objects[num - 1] = v;
+          return { k: "ref", n: num };
+        },
+      });
+      for (const [key, value] of parts) catalog.set(key, value);
+    }
+    if (doc.info) {
+      const copied = copyValue(doc.info, 0);
+      if (copied.k !== "null") info = copied;
+    }
+  }
+
   const pagesRoot = new Map<string, PVal>();
   pagesRoot.set("Type", { k: "name", v: "Pages" });
   pagesRoot.set("Kids", { k: "arr", v: pageRefs });
   pagesRoot.set("Count", { k: "num", v: pageRefs.length });
   objects[PAGES_OBJ - 1] = { k: "dict", v: pagesRoot };
 
-  return serialize(objects);
+  return serialize(objects, info ? { info } : {});
+}
+
+/* ------------------------------------------------------------------ *
+ * Document-level parts for buildPdf's keepDocument
+ * ------------------------------------------------------------------ */
+
+function resolveIn(doc: PdfDocument, v: PVal | undefined): PVal | undefined {
+  let value = v;
+  for (let i = 0; i < 8 && value?.k === "ref"; i++) value = doc.objects.get(value.n);
+  return value;
+}
+
+/** Every annotation a page lists, as source object numbers. */
+function annotNums(doc: PdfDocument, page: PageEntry): number[] {
+  const list = resolveIn(doc, page.dict.v.get("Annots"));
+  if (list?.k !== "arr") return [];
+  return list.v.filter((a): a is PRef => a.k === "ref").map((a) => a.n);
+}
+
+/**
+ * Annotations found only on pages left out, and form fields none of whose widgets is on a
+ * kept page: they must not come along through a field's /Kids or a widget's /Parent.
+ */
+function droppedParts(doc: PdfDocument, pageMap: Map<number, number>): Set<number> {
+  const kept = new Set<number>();
+  const all = new Set<number>();
+  for (const page of doc.pages) {
+    for (const n of annotNums(doc, page)) {
+      all.add(n);
+      if (pageMap.has(page.num)) kept.add(n);
+    }
+  }
+  const dropped = new Set<number>([...all].filter((n) => !kept.has(n)));
+
+  const catalog = dictOf(resolveIn(doc, doc.root != null ? { k: "ref", n: doc.root } : undefined));
+  const form = dictOf(resolveIn(doc, catalog?.v.get("AcroForm")));
+  const fields = resolveIn(doc, form?.v.get("Fields"));
+  const seen = new Set<number>();
+  /** True when the field, or one of its descendants, has a widget on a kept page. */
+  const alive = (num: number, depth: number): boolean => {
+    if (depth > 32 || seen.has(num)) return kept.has(num);
+    seen.add(num);
+    const field = dictOf(doc.objects.get(num));
+    if (!field) return false;
+    const kids = resolveIn(doc, field.v.get("Kids"));
+    let live = kept.has(num);
+    if (kids?.k === "arr") {
+      for (const kid of kids.v) if (kid.k === "ref" && alive(kid.n, depth + 1)) live = true;
+    } else if (!all.has(num) && nameOf(field, "Subtype") !== "Widget") {
+      live = true; // a field with no widget at all is document data, not a page part
+    }
+    if (!live) dropped.add(num);
+    return live;
+  };
+  if (fields?.k === "arr") for (const f of fields.v) if (f.k === "ref") alive(f.n, 0);
+  return dropped;
+}
+
+/** Named destinations from the /Dests name tree and the old catalog /Dests dictionary. */
+function namedDests(doc: PdfDocument, catalog: PDict): Map<string, PVal> {
+  const out = new Map<string, PVal>();
+  const walk = (node: PVal | undefined, depth: number) => {
+    const d = dictOf(resolveIn(doc, node));
+    if (!d || depth > 32) return;
+    const names = resolveIn(doc, d.v.get("Names"));
+    if (names?.k === "arr") {
+      for (let i = 0; i + 1 < names.v.length; i += 2) {
+        const key = resolveIn(doc, names.v[i]);
+        if (key?.k === "str" || key?.k === "name") out.set(destKey(key), names.v[i + 1]);
+      }
+    }
+    const kids = resolveIn(doc, d.v.get("Kids"));
+    if (kids?.k === "arr") for (const kid of kids.v) walk(kid, depth + 1);
+  };
+  walk(dictOf(resolveIn(doc, catalog.v.get("Names")))?.v.get("Dests"), 0);
+  const old = dictOf(resolveIn(doc, catalog.v.get("Dests")));
+  if (old) for (const [key, value] of old.v) if (!out.has(key)) out.set(key, value);
+  return out;
+}
+
+function destKey(v: PVal): string {
+  if (v.k === "name") return v.v;
+  if (v.k === "str") return latin1(v.v, 0, v.v.length);
+  return "";
+}
+
+/** The explicit destination array of a destination, a name, or a /D dictionary. */
+function explicitDest(
+  doc: PdfDocument,
+  dest: PVal | undefined,
+  named: Map<string, PVal>,
+  depth = 0,
+): PArr | null {
+  const v = resolveIn(doc, dest);
+  if (!v || depth > 4) return null;
+  if (v.k === "arr") return v;
+  if (v.k === "str" || v.k === "name")
+    return explicitDest(doc, named.get(destKey(v)), named, depth + 1);
+  if (v.k === "dict") return explicitDest(doc, v.v.get("D"), named, depth + 1);
+  return null;
+}
+
+/** Source page object a destination opens, or null. */
+function destPageNum(doc: PdfDocument, dest: PArr | null): number | null {
+  const first = dest?.v[0];
+  if (first?.k === "ref") return first.n;
+  // A page index (used by remote go-to actions) is read as such.
+  if (first?.k === "num") return doc.pages[first.v]?.num ?? null;
+  return null;
+}
+
+/** The go-to target of a link or bookmark: its /Dest, or the /D of a /GoTo action. */
+function goToTarget(doc: PdfDocument, item: PDict): PVal | undefined | null {
+  if (item.v.has("Dest")) return item.v.get("Dest");
+  const action = dictOf(resolveIn(doc, item.v.get("A")));
+  if (action && nameOf(action, "S") === "GoTo") return action.v.get("D");
+  return null; // no internal target (a web link, or nothing)
+}
+
+/** A page's /Annots without the links that jump to a page left out. */
+function keptAnnots(
+  doc: PdfDocument,
+  annots: PVal,
+  pageMap: Map<number, number>,
+  named: () => Map<string, PVal>,
+): PVal {
+  const list = resolveIn(doc, annots);
+  if (list?.k !== "arr") return annots;
+  return {
+    k: "arr",
+    v: list.v.filter((a) => {
+      const annot = dictOf(resolveIn(doc, a));
+      if (!annot || nameOf(annot, "Subtype") !== "Link") return true;
+      const target = goToTarget(doc, annot);
+      if (target === null || target === undefined) return true;
+      const page = destPageNum(doc, explicitDest(doc, target, named()));
+      return page === null || pageMap.has(page);
+    }),
+  };
+}
+
+interface PartWriter {
+  /** Copies a source value with page references remapped. */
+  copy: (v: PVal, key?: string) => PVal;
+  /** Adds a new object and returns a reference to it. */
+  add: (v: PVal) => PRef;
+}
+
+/** Catalog entries of the new file: bookmarks, names, form, page labels, layers, viewer. */
+function documentParts(
+  doc: PdfDocument,
+  catalog: PDict,
+  selections: PageSelection[],
+  pageMap: Map<number, number>,
+  named: Map<string, PVal>,
+  w: PartWriter,
+): Map<string, PVal> {
+  const out = new Map<string, PVal>();
+  const name = (v: string): PVal => ({ k: "name", v });
+
+  /** A destination pointing at the new page, or null when its page was left out. */
+  const newDest = (target: PVal | undefined): PArr | null => {
+    const dest = explicitDest(doc, target, named);
+    const page = destPageNum(doc, dest);
+    const mapped = page === null ? undefined : pageMap.get(page);
+    if (!dest || mapped === undefined) return null;
+    return {
+      k: "arr",
+      v: [{ k: "ref", n: mapped }, ...dest.v.slice(1).map((x) => resolveIn(doc, x) ?? NULL_VAL)],
+    };
+  };
+
+  // Bookmarks: rebuilt, keeping the ones whose page is kept and the parents of kept ones.
+  type Item = { dict: Map<string, PVal>; kids: Item[]; open: boolean };
+  const seen = new Set<number>();
+  const readItems = (first: PVal | undefined, depth: number): Item[] => {
+    const items: Item[] = [];
+    let cursor = first;
+    for (let guard = 0; cursor?.k === "ref" && guard < 100_000; guard++) {
+      if (seen.has(cursor.n) || depth > 32) break;
+      seen.add(cursor.n);
+      const src = dictOf(doc.objects.get(cursor.n));
+      if (!src) break;
+      const kids = readItems(src.v.get("First"), depth + 1);
+      const dict = new Map<string, PVal>();
+      const title = resolveIn(doc, src.v.get("Title"));
+      if (title) dict.set("Title", title);
+      for (const key of ["C", "F"]) {
+        const v = resolveIn(doc, src.v.get(key));
+        if (v) dict.set(key, w.copy(v));
+      }
+      const target = goToTarget(doc, src);
+      let live = kids.length > 0;
+      if (target === null) {
+        // A web link or another action: kept as it is.
+        const action = src.v.get("A");
+        if (action) {
+          dict.set("A", w.copy(action));
+          live = true;
+        }
+      } else {
+        const dest = newDest(target);
+        if (dest) {
+          dict.set("Dest", dest);
+          live = true;
+        }
+      }
+      if (!dict.has("Dest") && !dict.has("A") && kids.length > 0) {
+        // The heading's own page is gone: it opens its first kept sub-bookmark instead.
+        const firstDest = kids[0].dict.get("Dest");
+        if (firstDest) dict.set("Dest", firstDest);
+      }
+      const count = resolveIn(doc, src.v.get("Count"));
+      if (live) items.push({ dict, kids, open: count?.k === "num" && count.v > 0 });
+      cursor = src.v.get("Next");
+    }
+    return items;
+  };
+  const outlineRoot = dictOf(resolveIn(doc, catalog.v.get("Outlines")));
+  const tree = outlineRoot ? readItems(outlineRoot.v.get("First"), 0) : [];
+  if (tree.length > 0) {
+    const rootDict = new Map<string, PVal>([["Type", name("Outlines")]]);
+    const rootRef = w.add({ k: "dict", v: rootDict });
+    /** Writes siblings under a parent; returns how many items are visible below it. */
+    const writeLevel = (items: Item[], parent: PRef, parentDict: Map<string, PVal>): number => {
+      const refs = items.map((item) => w.add({ k: "dict", v: item.dict }));
+      let visible = 0;
+      items.forEach((item, i) => {
+        item.dict.set("Parent", parent);
+        if (i > 0) item.dict.set("Prev", refs[i - 1]);
+        if (i < items.length - 1) item.dict.set("Next", refs[i + 1]);
+        visible++;
+        if (item.kids.length > 0) {
+          const below = writeLevel(item.kids, refs[i], item.dict);
+          const count = item.dict.get("Count");
+          if (count?.k === "num" && count.v > 0) visible += below;
+        }
+      });
+      parentDict.set("First", refs[0]);
+      parentDict.set("Last", refs[refs.length - 1]);
+      return visible;
+    };
+    // Open state per item: positive /Count shows its children, negative hides them.
+    const markCounts = (items: Item[]) => {
+      for (const item of items) {
+        if (item.kids.length === 0) continue;
+        markCounts(item.kids);
+        item.dict.set("Count", { k: "num", v: item.open ? item.kids.length : -item.kids.length });
+      }
+    };
+    markCounts(tree);
+    const visible = writeLevel(tree, rootRef, rootDict);
+    rootDict.set("Count", { k: "num", v: visible });
+    out.set("Outlines", rootRef);
+  }
+
+  // Named destinations: only those that open a kept page, as one flat name tree.
+  const keptNames = [...named.entries()]
+    .map(([key, value]) => [key, newDest(value)] as const)
+    .filter((e): e is readonly [string, PArr] => e[1] !== null)
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const names = new Map<string, PVal>();
+  const srcNames = dictOf(resolveIn(doc, catalog.v.get("Names")));
+  if (srcNames) {
+    for (const [key, value] of srcNames.v) if (key !== "Dests") names.set(key, w.copy(value, key));
+  }
+  if (keptNames.length > 0) {
+    const flat: PVal[] = [];
+    for (const [key, dest] of keptNames) flat.push({ k: "str", v: encodeLatin1(key) }, dest);
+    names.set("Dests", w.add({ k: "dict", v: new Map([["Names", { k: "arr", v: flat }]]) }));
+  }
+  if (names.size > 0) out.set("Names", { k: "dict", v: names });
+
+  // Form fields: the field dictionaries come along with their widgets; /Fields loses the rest.
+  const form = resolveIn(doc, catalog.v.get("AcroForm"));
+  if (form?.k === "dict") {
+    const copied = w.copy(form);
+    const fields = copied.k === "dict" ? copied.v.get("Fields") : undefined;
+    if (fields?.k === "arr" && fields.v.length > 0) out.set("AcroForm", copied);
+  }
+
+  // Page labels (i, ii, iii, 1, 2… or "A-1"): each new page keeps the label it had.
+  const labels = pageLabelRanges(doc, catalog.v.get("PageLabels"));
+  if (labels.length > 0) {
+    const nums: PVal[] = [];
+    let prev: { range: number; index: number } | null = null;
+    selections.forEach((sel, i) => {
+      let range = -1;
+      for (let r = 0; r < labels.length && labels[r].start <= sel.index; r++) range = r;
+      if (range < 0) return;
+      if (prev && prev.range === range && prev.index + 1 === sel.index) {
+        prev = { range, index: sel.index };
+        return;
+      }
+      prev = { range, index: sel.index };
+      const { start, dict } = labels[range];
+      const label = new Map<string, PVal>();
+      for (const key of ["S", "P"]) {
+        const v = resolveIn(doc, dict.v.get(key));
+        if (v) label.set(key, v);
+      }
+      const st = resolveIn(doc, dict.v.get("St"));
+      label.set("St", { k: "num", v: (st?.k === "num" ? st.v : 1) + sel.index - start });
+      nums.push({ k: "num", v: i }, { k: "dict", v: label });
+    });
+    if (nums.length > 0)
+      out.set("PageLabels", { k: "dict", v: new Map([["Nums", { k: "arr", v: nums }]]) });
+  }
+
+  // Layers, language and how the viewer opens the file.
+  for (const key of ["OCProperties", "Lang", "ViewerPreferences", "PageLayout", "Metadata"]) {
+    const v = catalog.v.get(key);
+    if (v !== undefined) {
+      const copied = w.copy(v, key);
+      if (copied.k !== "null") out.set(key, copied);
+    }
+  }
+  const mode = resolveIn(doc, catalog.v.get("PageMode"));
+  if (mode?.k === "name" && (mode.v !== "UseOutlines" || out.has("Outlines"))) {
+    out.set("PageMode", mode);
+  }
+  return out;
+}
+
+/** The /PageLabels number tree as sorted (first page index, label dictionary) pairs. */
+function pageLabelRanges(
+  doc: PdfDocument,
+  tree: PVal | undefined,
+): Array<{ start: number; dict: PDict }> {
+  const out: Array<{ start: number; dict: PDict }> = [];
+  const walk = (node: PVal | undefined, depth: number) => {
+    const d = dictOf(resolveIn(doc, node));
+    if (!d || depth > 32) return;
+    const nums = resolveIn(doc, d.v.get("Nums"));
+    if (nums?.k === "arr") {
+      for (let i = 0; i + 1 < nums.v.length; i += 2) {
+        const key = resolveIn(doc, nums.v[i]);
+        const label = dictOf(resolveIn(doc, nums.v[i + 1]));
+        if (key?.k === "num" && label) out.push({ start: key.v, dict: label });
+      }
+    }
+    const kids = resolveIn(doc, d.v.get("Kids"));
+    if (kids?.k === "arr") for (const kid of kids.v) walk(kid, depth + 1);
+  };
+  walk(tree, 0);
+  return out.sort((a, b) => a.start - b.start);
 }
 
 /* ------------------------------------------------------------------ *
@@ -1995,13 +2678,14 @@ export function parsePageRanges(spec: string, pageCount: number): PageRangeParse
   const found = new Set<number>();
 
   // "2 - 4" is one range: glue the hyphen to its numbers before splitting on spaces/commas
-  const glued = trimmed.replace(/\s*([-–])\s*/g, "$1");
+  // An en dash, an em dash (phone keyboards turn "--" into one) or a minus sign is a hyphen.
+  const glued = trimmed.replace(/[–—−]/g, "-").replace(/\s*(-)\s*/g, "$1");
 
   for (const rawPart of glued.split(/[,\s]+/)) {
     const part = rawPart.trim();
     if (!part) continue;
 
-    const range = part.match(/^(\d*)\s*[-–]\s*(\d*)$/);
+    const range = part.match(/^(\d*)\s*-\s*(\d*)$/);
     if (range) {
       const start = range[1] === "" ? 1 : Number.parseInt(range[1], 10);
       const end = range[2] === "" ? pageCount : Number.parseInt(range[2], 10);

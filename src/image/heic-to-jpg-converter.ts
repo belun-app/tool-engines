@@ -1,16 +1,18 @@
 /**
- * HEIC / HEIF container reader.
+ * HEIC / HEIF reader and decoder.
  *
  * Browsers that can decode HEIC at all (Safari, and Chromium builds on systems that
  * expose an HEVC image decoder) hand the whole job to `createImageBitmap`. Everywhere
- * else the page still needs to say something useful about the file — real pixel size,
- * whether it is a tiled iPhone photo, whether there is a JPEG inside it that can be
- * pulled out without any HEVC decoder at all. That is what this module is for: it walks
- * the ISO base media file format boxes (ISO/IEC 14496-12) and the HEIF item structures
- * (ISO/IEC 23008-12) and reports what the container actually holds.
+ * else — Chrome, Edge and Firefox on Windows and Linux — `decodeHeic` does it here: it
+ * walks the ISO base media file format boxes (ISO/IEC 14496-12) and the HEIF item
+ * structures (ISO/IEC 23008-12), decodes every HEVC tile with the decoder in `_hevc.ts`,
+ * assembles the grid, converts YCbCr to RGB and applies the crop, rotation and mirror
+ * the container asks for. `parseHeic` alone reports what the container holds.
  *
- * No DOM, no decoding — the mount owns both.
+ * No DOM — the mount owns canvases and files.
  */
+
+import { type HevcColour, HevcError, decodeHevcPicture } from "./_hevc.js";
 
 const utf8 = new TextDecoder();
 
@@ -89,6 +91,8 @@ export interface HeifItem {
   /** Absolute file offset of the item's bytes, or an offset into `idat` when `inIdat`. */
   offset: number;
   length: number;
+  /** Every extent of the item; HEIF allows an item to be split, `offset` is the first. */
+  extents: { offset: number; length: number }[];
   /** HEIF construction method 1 — the bytes live in the `idat` box, not in `mdat`. */
   inIdat: boolean;
   /** Pixel size from `ispe`; 0 when the item has no spatial extent. */
@@ -96,7 +100,7 @@ export interface HeifItem {
   height: number;
   /** Clockwise degrees a viewer must apply, derived from `irot`. */
   rotation: number;
-  /** -1 none, 0 mirrored across the vertical axis (left↔right), 1 across the horizontal. */
+  /** -1 none; 0 top↔bottom, 1 left↔right, the way libheif (and so most viewers) read `imir`. */
   mirrorAxis: -1 | 0 | 1;
   /** Bits per channel from `pixi`; 0 when absent. */
   bitDepth: number;
@@ -104,6 +108,14 @@ export interface HeifItem {
   auxType: string;
   /** Hidden items are previews and auxiliary planes, not the picture itself. */
   hidden: boolean;
+  /** Absolute byte range of the `hvcC` decoder configuration, for HEVC items. */
+  hvcC: { offset: number; length: number } | null;
+  /** Colour description from an `nclx` colour box. */
+  nclx: HevcColour | null;
+  /** Absolute byte range of an ICC profile from a `prof` / `rICC` colour box. */
+  icc: { offset: number; length: number } | null;
+  /** Clean aperture (`clap`): the crop a viewer applies, in pixels. */
+  clap: { width: number; height: number; horizOffset: number; vertOffset: number } | null;
 }
 
 export interface EmbeddedJpeg {
@@ -136,6 +148,8 @@ export interface HeicInfo {
   /** Side of one tile in pixels, 0 when not tiled. */
   tileWidth: number;
   tileHeight: number;
+  /** Item ids of the grid tiles, row by row; empty when not tiled. */
+  tileIds: number[];
   bitDepth: number;
   /** Coded picture items that are not previews or auxiliary planes. */
   imageCount: number;
@@ -233,6 +247,7 @@ function parseHeicUnchecked(data: Uint8Array, partial: { info: HeicInfo | null }
     tileColumns: 0,
     tileWidth: 0,
     tileHeight: 0,
+    tileIds: [],
     bitDepth: 0,
     imageCount: 0,
     hasAlpha: false,
@@ -288,7 +303,15 @@ function parseHeicUnchecked(data: Uint8Array, partial: { info: HeicInfo | null }
   }
 
   // ---- iloc: where each item's bytes are ------------------------------------------
-  const located = new Map<number, { offset: number; length: number; inIdat: boolean }>();
+  const located = new Map<
+    number,
+    {
+      offset: number;
+      length: number;
+      inIdat: boolean;
+      extents: { offset: number; length: number }[];
+    }
+  >();
   const iloc = find(metaBoxes, "iloc");
   if (iloc) {
     const version = view.getUint8(iloc.payload);
@@ -320,12 +343,14 @@ function parseHeicUnchecked(data: Uint8Array, partial: { info: HeicInfo | null }
       // and a multi-extent item cannot be handed to the browser as one slice anyway.
       let offset = 0;
       let length = 0;
+      const extents: { offset: number; length: number }[] = [];
       for (let e = 0; e < extentCount; e++) {
         p += indexSize;
         const extOffset = uint(view, p, offsetSize);
         p += offsetSize;
         const extLength = uint(view, p, lengthSize);
         p += lengthSize;
+        extents.push({ offset: baseOffset + extOffset, length: extLength });
         if (e === 0) {
           offset = baseOffset + extOffset;
           length = extLength;
@@ -333,7 +358,7 @@ function parseHeicUnchecked(data: Uint8Array, partial: { info: HeicInfo | null }
           length += extLength;
         }
       }
-      located.set(id, { offset, length, inIdat: construction === 1 });
+      located.set(id, { offset, length, inIdat: construction === 1, extents });
     }
   }
 
@@ -410,6 +435,7 @@ function parseHeicUnchecked(data: Uint8Array, partial: { info: HeicInfo | null }
       offset: loc?.offset ?? 0,
       length: loc?.length ?? 0,
       inIdat: loc?.inIdat ?? false,
+      extents: loc?.extents ?? [],
       width: 0,
       height: 0,
       rotation: 0,
@@ -417,6 +443,10 @@ function parseHeicUnchecked(data: Uint8Array, partial: { info: HeicInfo | null }
       bitDepth: 0,
       auxType: "",
       hidden: decl?.hidden ?? false,
+      hvcC: null,
+      nclx: null,
+      icc: null,
+      clap: null,
     };
 
     for (const index of associations.get(id) ?? []) {
@@ -447,6 +477,39 @@ function parseHeicUnchecked(data: Uint8Array, partial: { info: HeicInfo | null }
           if (prop.payload + 4 >= prop.end) break;
           item.auxType = cString(data, prop.payload + 4, prop.end).text;
           break;
+        case "hvcC":
+          item.hvcC = { offset: prop.payload, length: prop.end - prop.payload };
+          break;
+        case "colr": {
+          if (prop.payload + 4 > prop.end) break;
+          const kind = fourCC(data, prop.payload);
+          if (kind === "nclx" && prop.payload + 11 <= prop.end) {
+            item.nclx = {
+              primaries: view.getUint16(prop.payload + 4),
+              transfer: view.getUint16(prop.payload + 6),
+              matrix: view.getUint16(prop.payload + 8),
+              fullRange: (view.getUint8(prop.payload + 10) & 0x80) !== 0,
+            };
+          } else if (kind === "prof" || kind === "rICC") {
+            item.icc = { offset: prop.payload + 4, length: prop.end - prop.payload - 4 };
+          }
+          break;
+        }
+        case "clap": {
+          if (prop.payload + 32 > prop.end) break;
+          const frac = (at: number, signed: boolean) => {
+            const n = signed ? view.getInt32(at) : view.getUint32(at);
+            const d = view.getUint32(at + 4);
+            return d ? n / d : 0;
+          };
+          item.clap = {
+            width: frac(prop.payload, false),
+            height: frac(prop.payload + 8, false),
+            horizOffset: frac(prop.payload + 16, true),
+            vertOffset: frac(prop.payload + 24, true),
+          };
+          break;
+        }
         default:
           break;
       }
@@ -488,6 +551,7 @@ function parseHeicUnchecked(data: Uint8Array, partial: { info: HeicInfo | null }
       if (saneSide(grid.height)) info.height = grid.height;
     }
     const tiles = gridChildren.get(primary.id) ?? [];
+    info.tileIds = tiles;
     const firstTile = info.items.find((i) => i.id === tiles[0]);
     if (firstTile) {
       info.tileWidth = firstTile.width;
@@ -637,6 +701,35 @@ export function extractEmbeddedJpeg(data: Uint8Array, info: HeicInfo): Uint8Arra
   return data.subarray(jpeg.offset, jpeg.offset + jpeg.length);
 }
 
+/**
+ * The EXIF block of the photo as a bare TIFF structure (a copy), or null when the file has
+ * none. The HEIF `Exif` item starts with a 4-byte offset from its end to the TIFF header,
+ * which skips the "Exif\0\0" some writers put in front (ISO/IEC 23008-12, A.2.1).
+ */
+export function extractExifTiff(data: Uint8Array, info: HeicInfo): Uint8Array | null {
+  const item = info.items.find((i) => i.type === "Exif" && !i.inIdat);
+  if (!item) return null;
+  // An extent length of 0 means "to the end of the file".
+  const extents = (
+    item.extents.length ? item.extents : [{ offset: item.offset, length: item.length }]
+  ).map((e) => ({ offset: e.offset, length: e.length || data.length - e.offset }));
+  const total = extents.reduce((n, e) => n + e.length, 0);
+  if (total < 12 || extents.some((e) => e.length <= 0 || e.offset + e.length > data.length)) {
+    return null;
+  }
+  const block = new Uint8Array(total);
+  let at = 0;
+  for (const e of extents) {
+    block.set(data.subarray(e.offset, e.offset + e.length), at);
+    at += e.length;
+  }
+  const skip = 4 + new DataView(block.buffer).getUint32(0);
+  if (skip + 8 > block.length) return null;
+  const tiff = block.slice(skip);
+  const order = (tiff[0] << 8) | tiff[1];
+  return order === 0x4949 || order === 0x4d4d ? tiff : null;
+}
+
 /** File extensions the HEIF family travels under, lower-case, with the dot. */
 export const HEIC_EXTENSIONS = [".heic", ".heif", ".heics", ".heifs", ".hif", ".avci"] as const;
 
@@ -671,6 +764,9 @@ export const HEIC_FORMATS: HeicFormatOption[] = [
   { value: "webp", label: "WebP", mime: "image/webp", ext: "webp", supportsQuality: true },
 ];
 
+/** The Quality slider for JPG and WebP, in percent. */
+export const HEIC_QUALITY = { min: 40, max: 100, initial: 90 } as const;
+
 export function heicFormat(value: string): HeicFormatOption {
   return HEIC_FORMATS.find((f) => f.value === value) ?? HEIC_FORMATS[0];
 }
@@ -696,10 +792,9 @@ export function megapixels(width: number, height: number): number {
 export const MAX_CANVAS_SIDE = 8192;
 
 /**
- * Total pixel budget for one canvas. Safari on iOS refuses to back a canvas larger than
- * about 16.7 million pixels and then quietly produces a blank bitmap instead of throwing,
- * which would turn a 48 MP ProRAW frame into a white JPG. Oversized frames are scaled
- * down before drawing instead.
+ * Fallback pixel budget for one canvas, used only when the browser refuses to back a
+ * full-size canvas (it then produces a blank bitmap instead of throwing). Older iOS
+ * Safari capped canvases near this size. JPG and PNG never go through one big canvas.
  */
 export const MAX_CANVAS_PIXELS = 16_777_216;
 
@@ -726,3 +821,381 @@ export function fitWithin(
 }
 
 export { buildZip, type ZipEntry } from "../_zip.js";
+
+// ------------------------------------------------------------------ decoding
+
+export { HevcError } from "./_hevc.js";
+export {
+  type ExifSummary,
+  MAX_JPEG_EXIF,
+  exifDateToDos,
+  jpegExifPayload,
+  pngExifChunk,
+  prepareExif,
+  readExifSummary,
+  webpWithExif,
+} from "./_exif-tiff.js";
+export { JpegEncoder, type JpegEncoderOptions } from "./_jpeg-encoder.js";
+export { PngRowFilter, pngChunk, pngEnd, pngHeader, pngIccChunk } from "./_png-encoder.js";
+
+/** Called after each coded picture: `done` of `total` grid tiles (1 of 1 when not tiled). */
+export type HeicProgress = (done: number, total: number) => void;
+
+export interface HeicImage {
+  width: number;
+  height: number;
+  /** RGBA, 8 bits per channel, cropped, rotated and mirrored the way the file asks. */
+  rgba: Uint8ClampedArray;
+  /** ICC profile the RGB values are in (Display P3 on iPhones), when the file has one. */
+  icc: Uint8Array | null;
+}
+
+interface YuvImage {
+  width: number;
+  height: number;
+  chromaFormat: number;
+  bitDepthY: number;
+  bitDepthC: number;
+  y: Uint16Array;
+  cb: Uint16Array | null;
+  cr: Uint16Array | null;
+}
+
+/** The item's bytes, joining its extents when there are several. */
+function itemData(data: Uint8Array, item: HeifItem): Uint8Array {
+  if (item.inIdat)
+    throw new HevcError("Image data stored inside the metadata is not supported", "unsupported");
+  const extents = item.extents.length
+    ? item.extents
+    : [{ offset: item.offset, length: item.length }];
+  const parts = extents.map(({ offset, length }) => {
+    // An extent length of 0 means "to the end of the file".
+    const end = length === 0 ? data.length : offset + length;
+    if (offset > data.length || end > data.length) throw new HevcError("Image data is truncated");
+    return data.subarray(offset, end);
+  });
+  if (parts.length === 1) return parts[0];
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+
+function decodeItem(data: Uint8Array, item: HeifItem) {
+  if (item.type !== "hvc1" && item.type !== "hev1") {
+    throw new HevcError(`Image items of type "${item.type}" are not supported`, "unsupported");
+  }
+  if (!item.hvcC) throw new HevcError("The image has no HEVC decoder configuration");
+  const config = data.subarray(item.hvcC.offset, item.hvcC.offset + item.hvcC.length);
+  return decodeHevcPicture(config, itemData(data, item));
+}
+
+/**
+ * Converts YCbCr to RGBA (ITU-T H.273 matrix coefficients), upsampling 4:2:0 chroma
+ * bilinearly with chroma samples centred between luma samples.
+ */
+export function yuvToRgba(img: YuvImage, colour: HevcColour | null): Uint8ClampedArray {
+  const { width, height } = img;
+  const out = new Uint8ClampedArray(width * height * 4);
+  const matrix = colour?.matrix ?? 2;
+  // With neither an `nclx` box nor a VUI video signal type, HEVC infers
+  // video_full_range_flag = 0 (H.265 E.3.1), and libheif decodes such files as limited range.
+  const full = colour?.fullRange ?? false;
+  const maxY = (1 << img.bitDepthY) - 1;
+  const maxC = (1 << img.bitDepthC) - 1;
+  // Normalise to 0…1 luma and −0.5…0.5 chroma.
+  const yScale = full ? 1 / maxY : 1 / (219 << (img.bitDepthY - 8));
+  const yOff = full ? 0 : 16 << (img.bitDepthY - 8);
+  const cScale = full ? 1 / maxC : 1 / (224 << (img.bitDepthC - 8));
+  const cOff = 1 << (img.bitDepthC - 1);
+  let kr = 0.299;
+  let kb = 0.114;
+  if (matrix === 1) {
+    kr = 0.2126;
+    kb = 0.0722;
+  } else if (matrix === 4) {
+    kr = 0.3;
+    kb = 0.11;
+  } else if (matrix === 7) {
+    kr = 0.212;
+    kb = 0.087;
+  } else if (matrix === 9 || matrix === 10) {
+    kr = 0.2627;
+    kb = 0.0593;
+  }
+  const kg = 1 - kr - kb;
+  const crR = 2 * (1 - kr) * 255;
+  const cbB = 2 * (1 - kb) * 255;
+  const cbG = ((2 * kb * (1 - kb)) / kg) * 255;
+  const crG = ((2 * kr * (1 - kr)) / kg) * 255;
+  const cw = (width + 1) >> 1;
+  const chh = (height + 1) >> 1;
+  const { y, cb, cr } = img;
+  const yLut = new Float32Array(maxY + 1);
+  for (let v = 0; v <= maxY; v++) yLut[v] = (v - yOff) * yScale * 255; // Uint8ClampedArray rounds on store
+  // Chroma rows interpolated vertically (weights 3:1, ×4), then horizontally (×16).
+  const uRow = new Float32Array(cw);
+  const vRow = new Float32Array(cw);
+  const k = cScale / 16;
+  const identity = matrix === 0;
+  for (let j = 0; j < height; j++) {
+    if (cb && cr) {
+      // Chroma sample c sits at luma position 2c + 0.5: luma row j is nearest to j >> 1.
+      const near = Math.min(chh - 1, j >> 1);
+      const far = j & 1 ? Math.min(chh - 1, near + 1) : Math.max(0, near - 1);
+      const a = near * cw;
+      const b = far * cw;
+      for (let i = 0; i < cw; i++) {
+        uRow[i] = 3 * cb[a + i] + cb[b + i] - 4 * cOff;
+        vRow[i] = 3 * cr[a + i] + cr[b + i] - 4 * cOff;
+      }
+    }
+    let o = j * width * 4;
+    const yRow = j * width;
+    for (let i = 0; i < width; i++, o += 4) {
+      const base = yLut[y[yRow + i]];
+      if (!cb || !cr) {
+        out[o] = base;
+        out[o + 1] = base;
+        out[o + 2] = base;
+        out[o + 3] = 255;
+        continue;
+      }
+      const near = i >> 1;
+      const far = i & 1 ? (near + 1 < cw ? near + 1 : near) : near > 0 ? near - 1 : 0;
+      const u = (3 * uRow[near] + uRow[far]) * k;
+      const v = (3 * vRow[near] + vRow[far]) * k;
+      if (identity) {
+        out[o] = (v + 0.5) * 255;
+        out[o + 1] = base;
+        out[o + 2] = (u + 0.5) * 255;
+      } else {
+        out[o] = base + crR * v;
+        out[o + 1] = base - cbG * u - crG * v;
+        out[o + 2] = base + cbB * u;
+      }
+      out[o + 3] = 255;
+    }
+  }
+  return out;
+}
+
+/**
+ * Applies the HEIF transformative properties in the order the format fixes: clean
+ * aperture crop, then rotation (`rotation` is clockwise degrees), then mirror.
+ */
+export function transformRgba(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  crop: { left: number; top: number; width: number; height: number } | null,
+  rotation: number,
+  mirrorAxis: -1 | 0 | 1,
+): { rgba: Uint8ClampedArray; width: number; height: number } {
+  if (!crop && rotation === 0 && mirrorAxis < 0) return { rgba, width, height };
+  const cl = crop ? Math.max(0, Math.min(width - 1, crop.left)) : 0;
+  const ct = crop ? Math.max(0, Math.min(height - 1, crop.top)) : 0;
+  const w = crop ? Math.max(1, Math.min(width - cl, crop.width)) : width;
+  const h = crop ? Math.max(1, Math.min(height - ct, crop.height)) : height;
+  const quarter = rotation === 90 || rotation === 270;
+  const outW = quarter ? h : w;
+  const outH = quarter ? w : h;
+  const src = new Uint32Array(rgba.buffer, rgba.byteOffset, width * height);
+  const outBytes = new Uint8ClampedArray(outW * outH * 4);
+  const dst = new Uint32Array(outBytes.buffer);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let dx: number;
+      let dy: number;
+      if (rotation === 90) {
+        dx = h - 1 - y;
+        dy = x;
+      } else if (rotation === 180) {
+        dx = w - 1 - x;
+        dy = h - 1 - y;
+      } else if (rotation === 270) {
+        dx = y;
+        dy = w - 1 - x;
+      } else {
+        dx = x;
+        dy = y;
+      }
+      // libheif, the reference implementation, reads imir 0 as top↔bottom.
+      if (mirrorAxis === 0) dy = outH - 1 - dy;
+      else if (mirrorAxis === 1) dx = outW - 1 - dx;
+      dst[dy * outW + dx] = src[(ct + y) * width + cl + x];
+    }
+  }
+  return { rgba: outBytes, width: outW, height: outH };
+}
+
+/**
+ * Decodes the primary image of a HEIC file to RGBA without any browser codec. Throws
+ * `HevcError` with a readable reason when the file uses something outside the decoder's
+ * scope (AV1, 4:2:2 or 4:4:4 chroma, image data inside the metadata) or is damaged.
+ */
+export function decodeHeic(
+  data: Uint8Array,
+  parsed?: HeicInfo | null,
+  onProgress?: HeicProgress,
+): HeicImage {
+  const info = parsed ?? parseHeic(data);
+  if (!info || !info.isHeif) throw new HevcError("Not a HEIC file");
+  const primary = info.items.find((i) => i.id === info.primaryItemId) ?? info.items[0];
+  if (!primary) throw new HevcError("The file has no image");
+  if (info.codec === "av1")
+    throw new HevcError("AV1-coded HEIF (AVIF) is not supported here", "unsupported");
+  if (info.codec !== "hevc") throw new HevcError("The image is not HEVC-coded", "unsupported");
+
+  let yuv: YuvImage;
+  let colour: HevcColour | null = primary.nclx;
+  let icc = primary.icc;
+  if (primary.type === "grid") {
+    const tiles: HeifItem[] = [];
+    for (const id of info.tileIds) {
+      const tile = info.items.find((i) => i.id === id);
+      if (tile) tiles.push(tile);
+    }
+    const rows = info.tileRows;
+    const cols = info.tileColumns;
+    if (!rows || tiles.length !== rows * cols || tiles.length !== info.tileIds.length) {
+      throw new HevcError("The tile grid is incomplete");
+    }
+    const width = info.width;
+    const height = info.height;
+    const first = decodeItem(data, tiles[0]);
+    const tileW = first.width;
+    const tileH = first.height;
+    if (tileW * cols < width || tileH * rows < height) {
+      throw new HevcError("The tiles do not cover the image");
+    }
+    colour ??= tiles[0].nclx ?? first.colour;
+    icc ??= tiles[0].icc;
+    const chroma = first.chromaFormat;
+    const cw = (width + 1) >> 1;
+    const chh = (height + 1) >> 1;
+    const grid: YuvImage = {
+      width,
+      height,
+      chromaFormat: chroma,
+      bitDepthY: first.bitDepthY,
+      bitDepthC: first.bitDepthC,
+      y: new Uint16Array(width * height),
+      cb: chroma ? new Uint16Array(cw * chh) : null,
+      cr: chroma ? new Uint16Array(cw * chh) : null,
+    };
+    for (let t = 0; t < tiles.length; t++) {
+      const tile = t === 0 ? first : decodeItem(data, tiles[t]);
+      onProgress?.(t + 1, tiles.length);
+      if (
+        tile.width !== tileW ||
+        tile.height !== tileH ||
+        tile.chromaFormat !== chroma ||
+        tile.bitDepthY !== first.bitDepthY ||
+        tile.bitDepthC !== first.bitDepthC
+      ) {
+        throw new HevcError("Grid tiles differ in size or format");
+      }
+      const x0 = (t % cols) * tileW;
+      const y0 = Math.floor(t / cols) * tileH;
+      const copyW = Math.min(tileW, width - x0);
+      const copyH = Math.min(tileH, height - y0);
+      if (copyW <= 0 || copyH <= 0) continue;
+      for (let j = 0; j < copyH; j++) {
+        grid.y.set(tile.y.subarray(j * tileW, j * tileW + copyW), (y0 + j) * width + x0);
+      }
+      if (tile.cb && tile.cr && grid.cb && grid.cr) {
+        const tcw = (tileW + 1) >> 1;
+        const ccw = (copyW + 1) >> 1;
+        for (let j = 0; j < (copyH + 1) >> 1; j++) {
+          const src = j * tcw;
+          const dst = ((y0 >> 1) + j) * cw + (x0 >> 1);
+          grid.cb.set(tile.cb.subarray(src, src + ccw), dst);
+          grid.cr.set(tile.cr.subarray(src, src + ccw), dst);
+        }
+      }
+    }
+    yuv = grid;
+  } else {
+    const pic = decodeItem(data, primary);
+    onProgress?.(1, 1);
+    colour ??= pic.colour;
+    yuv = pic;
+  }
+
+  const rgba = yuvToRgba(yuv, colour);
+  let crop: { left: number; top: number; width: number; height: number } | null = null;
+  if (primary.clap) {
+    const cw = Math.round(primary.clap.width);
+    const ch = Math.round(primary.clap.height);
+    if (cw > 0 && ch > 0 && (cw < yuv.width || ch < yuv.height)) {
+      crop = {
+        left: Math.round(primary.clap.horizOffset + (yuv.width - cw) / 2),
+        top: Math.round(primary.clap.vertOffset + (yuv.height - ch) / 2),
+        width: cw,
+        height: ch,
+      };
+    }
+  }
+  const shown = transformRgba(
+    rgba,
+    yuv.width,
+    yuv.height,
+    crop,
+    primary.rotation,
+    primary.mirrorAxis,
+  );
+  return {
+    width: shown.width,
+    height: shown.height,
+    rgba: shown.rgba,
+    icc: icc ? data.slice(icc.offset, icc.offset + icc.length) : null,
+  };
+}
+
+/**
+ * Box-filter downscale of RGBA so the longest side is at most `maxSide` — for list
+ * thumbnails of pictures decoded here, without a canvas the size of the photo.
+ */
+export function downscaleRgba(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  maxSide: number,
+): { rgba: Uint8ClampedArray; width: number; height: number } {
+  const ratio = Math.min(1, maxSide / Math.max(width, height));
+  const w = Math.max(1, Math.round(width * ratio));
+  const h = Math.max(1, Math.round(height * ratio));
+  const out = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    const sy0 = Math.floor((y * height) / h);
+    const sy1 = Math.max(sy0 + 1, Math.floor(((y + 1) * height) / h));
+    for (let x = 0; x < w; x++) {
+      const sx0 = Math.floor((x * width) / w);
+      const sx1 = Math.max(sx0 + 1, Math.floor(((x + 1) * width) / w));
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let a = 0;
+      for (let sy = sy0; sy < sy1; sy++) {
+        let p = (sy * width + sx0) * 4;
+        for (let sx = sx0; sx < sx1; sx++, p += 4) {
+          r += rgba[p];
+          g += rgba[p + 1];
+          b += rgba[p + 2];
+          a += rgba[p + 3];
+        }
+      }
+      const n = (sy1 - sy0) * (sx1 - sx0);
+      const o = (y * w + x) * 4;
+      out[o] = r / n;
+      out[o + 1] = g / n;
+      out[o + 2] = b / n;
+      out[o + 3] = a / n;
+    }
+  }
+  return { rgba: out, width: w, height: h };
+}

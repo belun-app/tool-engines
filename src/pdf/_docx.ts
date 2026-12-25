@@ -3,23 +3,39 @@
  *
  * Formatting lives in styles where Word expects it: Normal carries the body font, Heading 1–3
  * the heading looks, and a run only states what differs from its paragraph's style. Lists are
- * real Word lists and page numbers in headers and footers are fields.
+ * real Word lists and page numbers in headers and footers are fields. Formulas are Word equations
+ * (Office Math), or their linear text without them.
  */
 
 import { type ZipEntry, buildZip } from "../_zip.js";
 import {
   type Block,
+  CELL_MARGIN,
   type Columns,
   type DocumentBlocks,
+  FIELD_DIGIT,
+  FIELD_END,
   FIELD_PAGE,
   FIELD_PAGES,
+  FIELD_REF,
+  FIELD_RESULT,
   type ImageBlock,
   type ListInfo,
+  type MathRun,
+  type NumberingRun,
+  type PageMargins,
   type Paragraph,
+  RUNNING_TITLE_STYLE,
   type Run,
   type RunningLine,
   type Table,
+  type TableCell,
+  type TableRules,
+  flatRuns,
+  runsOf,
 } from "./_pdf-blocks.js";
+import { isMathChar } from "./_pdf-math.js";
+import { formatted } from "./_pdf-page-numbers.js";
 import { type Picture, type TextStyle, hasRtl } from "./_pdf-page.js";
 
 export interface Media {
@@ -38,11 +54,22 @@ export interface DocxOptions {
   pageBreaks: "auto" | "all" | "none";
   /** Keep fonts, sizes and colours. */
   formatting: boolean;
+  /** Formulas as Word equations; without, their linear text. */
+  equations?: boolean;
+  /**
+   * An equation's number: Word's own (`hash`, an equation array with `#`, the default) or after a
+   * right tab with the formula inline (`tabs`).
+   */
+  equationNumbers?: "hash" | "tabs";
   /** Raw DEFLATE, when the platform has one; parts are stored without it. */
   deflateRaw?: (data: Uint8Array) => Promise<Uint8Array>;
 }
 
 const twips = (pt: number) => Math.round(pt * 20);
+
+/** Where a section's note properties go, before its type, as the schema orders them. */
+const NOTE_START = "<!--note-start-->";
+
 const emu = (pt: number) => Math.max(1, Math.round(pt * 12700));
 
 export function escapeXml(s: string): string {
@@ -67,6 +94,9 @@ const NS_R = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/rel
 const NS_WP = 'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"';
 const NS_A = 'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"';
 const NS_PIC = 'xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"';
+const NS_M = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"';
+/** The math namespace, declared only by a part that holds an equation. */
+const nsM = (xml: string) => (xml.includes("<m:") ? ` ${NS_M}` : "");
 const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const CT = "application/vnd.openxmlformats-officedocument.wordprocessingml";
 
@@ -80,10 +110,29 @@ class Writer {
   private sequence = new Map<string, { numId: number; next: number }>();
   private bulletNums = new Map<string, number>();
   private drawingId = 1;
+  /** A paragraph of style Caption was written: the style goes into styles.xml. */
+  private captions = false;
+  /** Some heading carries the character style of running titles (`Paragraph.runningTitle`). */
+  private runningTitles = false;
+  /** The paragraph being written is such a heading. */
+  private titleRun = false;
+  /** The levels of the contents entries written (0: a head of a list), for their styles. */
+  private tocLevels = new Set<number>();
+  /** The ids of the bookmarks written, by name. */
+  private bookmarks = new Map<string, number>();
   private relId = 10;
-  /** Notes in the order of their marks, with the number Word will give them; 0 is an own mark. */
+  /**
+   * Notes in the order of their marks, with the number Word will give them (0: the mark is
+   * printed as it is); `auto` is settled once every mark is known (see numberNotes).
+   */
   private noteRefs: Array<{ id: number; auto: number; mark: string }> = [];
-  private nextNote = 0;
+  /** The width of the letters of the paragraph being written, percent (`Paragraph.squeeze`); 0: as drawn. */
+  private squeeze = 0;
+  /**
+   * The number the page fields of the part being written show until Word lays the pages out: that
+   * of the first page the part is printed on (`firstNumbers`); null: 1.
+   */
+  private pageShown: string | null = null;
 
   constructor(
     private doc: DocumentBlocks,
@@ -93,16 +142,20 @@ class Writer {
 
   /* ---------------- runs ---------------- */
 
-  private rPr(style: TextStyle, base: TextStyle): string {
+  private rPr(style: TextStyle, base: TextStyle, text = ""): string {
     const o: string[] = [];
     const formatted = this.options.formatting;
     if (style.link) o.push('<w:rStyle w:val="Hyperlink"/>');
-    if (formatted && style.font !== base.font) o.push(fontXml(style.font));
+    else if (this.titleRun) o.push(`<w:rStyle w:val="${RUNNING_TITLE_STYLE.id}"/>`);
+    const font = formatted && mathFont(text, style.font) ? MATH_FONT : style.font;
+    // Text at a symbol font's private-use values shows only in that font: named even unformatted.
+    if (formatted ? font !== base.font : PRIVATE_USE.test(text)) o.push(fontXml(font));
     if (style.bold !== base.bold) o.push(style.bold ? "<w:b/>" : '<w:b w:val="0"/>');
     if (style.italic !== base.italic) o.push(style.italic ? "<w:i/>" : '<w:i w:val="0"/>');
     if (style.strike) o.push("<w:strike/>");
     if (formatted && style.color !== base.color && !style.link)
       o.push(`<w:color w:val="${style.color || "auto"}"/>`);
+    if (this.squeeze) o.push(`<w:w w:val="${this.squeeze}"/>`);
     if (formatted && style.size !== base.size) {
       const half = Math.round(style.size * 2);
       o.push(`<w:sz w:val="${half}"/><w:szCs w:val="${half}"/>`);
@@ -115,21 +168,53 @@ class Writer {
   }
 
   private textRun(text: string, style: TextStyle, base: TextStyle): string {
-    let rPr = this.rPr(style, base);
+    let rPr = this.rPr(style, base, text);
     if (hasRtl(text)) rPr += "<w:rtl/>";
     const pr = rPr ? `<w:rPr>${rPr}</w:rPr>` : "";
     let out = "";
-    for (const part of text.split(new RegExp(`([${FIELD_PAGE}${FIELD_PAGES}])`))) {
+    const fields = new RegExp(
+      `(${FIELD_REF}[^${FIELD_END}]*${FIELD_END}|${FIELD_DIGIT}*${FIELD_PAGE}|${FIELD_PAGES})`,
+    );
+    for (const part of text.split(fields)) {
       if (part === "") continue;
-      if (part === FIELD_PAGE || part === FIELD_PAGES) {
-        const code = part === FIELD_PAGE ? "PAGE" : "NUMPAGES";
-        out += `<w:fldSimple w:instr=" ${code} "><w:r>${pr}<w:t>1</w:t></w:r></w:fldSimple>`;
+      if (part.startsWith(FIELD_REF)) {
+        // A field that shows a heading's text (`STYLEREF`), with the text of the page it was
+        // read on until Word updates it.
+        const [code, shown = ""] = part.slice(1, -1).split(FIELD_RESULT);
+        const r = (inner: string) => `<w:r>${pr}${inner}</w:r>`;
+        out +=
+          r('<w:fldChar w:fldCharType="begin"/>') +
+          r(`<w:instrText xml:space="preserve"> ${escapeXml(code)} </w:instrText>`) +
+          r('<w:fldChar w:fldCharType="separate"/>') +
+          r(`<w:t xml:space="preserve">${escapeXml(shown)}</w:t>`) +
+          r('<w:fldChar w:fldCharType="end"/>');
+      } else if (part.endsWith(FIELD_PAGE) || part === FIELD_PAGES) {
+        // A complex field: Word sets the number it shows in the properties of the field's runs,
+        // where it gives a simple field's the default size and colour. A page number printed
+        // with leading zeros keeps its digits by a numeric picture ("00005").
+        const digits = part.length - 1;
+        const code =
+          part === FIELD_PAGES ? "NUMPAGES" : digits ? `PAGE \\# "${"0".repeat(digits)}"` : "PAGE";
+        const r = (inner: string) => `<w:r>${pr}${inner}</w:r>`;
+        out +=
+          r('<w:fldChar w:fldCharType="begin"/>') +
+          r(`<w:instrText xml:space="preserve"> ${escapeXml(code)} </w:instrText>`) +
+          r('<w:fldChar w:fldCharType="separate"/>') +
+          r(
+            `<w:t>${escapeXml(
+              part === FIELD_PAGES
+                ? String(Math.max(1, this.doc.pages.length))
+                : (this.pageShown ?? "1").padStart(digits, "0"),
+            )}</w:t>`,
+          ) +
+          r('<w:fldChar w:fldCharType="end"/>');
       } else out += `<w:r>${pr}<w:t xml:space="preserve">${escapeXml(part)}</w:t></w:r>`;
     }
     return out;
   }
 
-  private runsXml(runs: Run[], base: TextStyle): string {
+  private runsXml(given: Run[], base: TextStyle): string {
+    const runs = this.options.equations ? given : flatRuns(given);
     let out = "";
     let open = "";
     const close = () => {
@@ -137,9 +222,23 @@ class Writer {
       open = "";
     };
     for (const run of runs) {
+      if (run.t === "math") {
+        // Set in a line; a displayed one here shares its paragraph (`equation` writes one that
+        // is its paragraph alone): its tabs and number, the formula inline.
+        close();
+        out += this.runsXml(run.before, base);
+        out += `<m:oMath>${this.sized(lines(run.omml), run, base)}</m:oMath>`;
+        out += this.runsXml(run.after, base);
+        continue;
+      }
       if (run.t === "note") {
         close();
         out += this.noteRef(run.note, run.text);
+        continue;
+      }
+      if (run.t === "picture") {
+        close();
+        out += this.drawing(run.image, Number.POSITIVE_INFINITY) ?? "";
         continue;
       }
       if (run.t !== "text") {
@@ -161,20 +260,52 @@ class Writer {
   }
 
   /**
-   * Word numbers notes by itself. A note whose printed mark is what Word would print gets that
-   * number; any other mark (a star, a number that starts again) is kept as it is.
+   * The reference to a note, as a placeholder: whether Word numbers it or it prints its own mark
+   * is known only once all marks are (numberNotes, then noteRefsXml).
    */
   private noteRef(id: number, printed: string): string {
-    const mark = printed.normalize("NFKC");
-    const value = /^\d+$/.test(mark) ? Number(mark) : 0;
-    if (this.nextNote === 0 && value > 0) this.nextNote = value;
-    const auto = value > 0 && value === this.nextNote ? value : 0;
-    if (auto) this.nextNote++;
-    const number = this.noteRefs.length + 1;
-    this.noteRefs.push({ id, auto, mark });
+    this.noteRefs.push({ id, auto: 0, mark: printed.normalize("NFKC") });
+    return `<!--note:${this.noteRefs.length}-->`;
+  }
+
+  /**
+   * Word numbers notes by itself, one after another from one start (`numStart`), skipping notes
+   * with a mark of their own. The longest run of marks s, s+1, s+2... in document order gets
+   * Word's numbers; every other mark (a star, a number after a gap or out of order) is printed
+   * as it is. A gap thus costs the marks after it Word's numbering only when a longer run is
+   * elsewhere, instead of always (crs-rl30959, gao-08-705).
+   */
+  private numberNotes(): void {
+    const values = this.noteRefs.map((r) => (/^\d+$/.test(r.mark) ? Number(r.mark) : 0));
+    // Length of the longest run ending at each value, over the marks seen so far.
+    const ending = new Map<number, number>();
+    let best = 0;
+    let last = 0;
+    for (const v of values) {
+      if (v === 0) continue;
+      const length = Math.max(ending.get(v) ?? 0, (ending.get(v - 1) ?? 0) + 1);
+      ending.set(v, length);
+      if (length > best) {
+        best = length;
+        last = v;
+      }
+    }
+    let want = last - best + 1;
+    for (const [i, v] of values.entries()) {
+      if (best === 0 || v !== want || want > last) continue;
+      this.noteRefs[i].auto = v;
+      want++;
+    }
+  }
+
+  /** `xml` with the placeholders of noteRef replaced by references. */
+  private noteRefsXml(xml: string): string {
     const style = '<w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr>';
-    if (auto) return `<w:r>${style}<w:footnoteReference w:id="${number}"/></w:r>`;
-    return `<w:r>${style}<w:footnoteReference w:customMarkFollows="1" w:id="${number}"/><w:t>${escapeXml(mark)}</w:t></w:r>`;
+    return xml.replace(/<!--note:(\d+)-->/g, (_, n: string) => {
+      const ref = this.noteRefs[Number(n) - 1];
+      if (ref.auto) return `<w:r>${style}<w:footnoteReference w:id="${n}"/></w:r>`;
+      return `<w:r>${style}<w:footnoteReference w:customMarkFollows="1" w:id="${n}"/><w:t>${escapeXml(ref.mark)}</w:t></w:r>`;
+    });
   }
 
   private linkId(url: string): string {
@@ -235,28 +366,48 @@ class Writer {
     return h ?? this.doc.body;
   }
 
-  private paragraph(p: Paragraph, sect = ""): string {
+  private paragraph(given: Paragraph, sect = ""): string {
+    const only = given.runs.length === 1 ? given.runs[0] : undefined;
+    const eq = this.options.equations && only?.t === "math" && only.display ? only : null;
+    // Word's number form: no tabs, the equation array sets the number at the margin.
+    const hash = eq !== null && (eq.label === "" || this.numberedByWord(eq));
+    const p = hash ? { ...given, tabs: [] } : given;
     const o: string[] = [];
     const formatted = this.options.formatting;
-    if (p.title) o.push('<w:pStyle w:val="Title"/>');
+    if (p.toc) {
+      o.push(`<w:pStyle w:val="${p.toc.level ? `TOC${p.toc.level}` : "TOCHeading"}"/>`);
+      this.tocLevels.add(p.toc.level);
+    } else if (p.title) o.push('<w:pStyle w:val="Title"/>');
     else if (p.heading) o.push(`<w:pStyle w:val="Heading${p.heading}"/>`);
     else if (p.list) o.push('<w:pStyle w:val="ListParagraph"/>');
+    else if (p.caption) {
+      o.push('<w:pStyle w:val="Caption"/>');
+      this.captions = true;
+    }
+    if (p.keepNext) o.push("<w:keepNext/>");
+    if (p.keepLines) o.push("<w:keepLines/>");
     if (p.pageBreak) o.push("<w:pageBreakBefore/>");
     if (p.list)
       o.push(
         `<w:numPr><w:ilvl w:val="${p.list.level}"/><w:numId w:val="${this.numberId(p.list)}"/></w:numPr>`,
       );
+    // Word numbers the kept lines of the PDF's numbered blocks only.
+    if (this.doc.lineNumbers?.kept && !p.numbered) o.push("<w:suppressLineNumbers/>");
     if (p.tabs.length) {
       const tabs = [...p.tabs]
         .sort((a, b) => a.pos - b.pos)
-        .map((t) => `<w:tab w:val="${t.align}" w:pos="${Math.max(1, twips(t.pos))}"/>`);
+        .map(
+          (t) =>
+            `<w:tab w:val="${t.align}"${t.leader ? ` w:leader="${t.leader}"` : ""} w:pos="${Math.max(1, twips(t.pos))}"/>`,
+        );
       o.push(`<w:tabs>${tabs.join("")}</w:tabs>`);
     }
     if (p.rtl) o.push("<w:bidi/>");
     const spacing: string[] = [];
     if (formatted && p.before >= 1) spacing.push(`w:before="${twips(p.before)}"`);
     if (formatted && p.after >= 1) spacing.push(`w:after="${twips(p.after)}"`);
-    if (formatted && p.spacing)
+    if (formatted && p.exact) spacing.push(`w:line="${twips(p.exact)}" w:lineRule="exact"`);
+    else if (formatted && p.spacing)
       spacing.push(`w:line="${Math.round(240 * p.spacing)}" w:lineRule="auto"`);
     if (spacing.length) o.push(`<w:spacing ${spacing.join(" ")}/>`);
     const ind: string[] = [];
@@ -264,7 +415,8 @@ class Writer {
     const first = twips(p.first);
     if (p.list || formatted) {
       if (left > 20 || (p.list && left > 0)) ind.push(`w:left="${left}"`);
-      if (formatted && p.right > 1) ind.push(`w:right="${twips(p.right)}"`);
+      // A negative right indent reaches into the margin (a line of code that fills the measure).
+      if (formatted && (p.right > 1 || p.right < 0)) ind.push(`w:right="${twips(p.right)}"`);
       if (first > 20) ind.push(`w:firstLine="${first}"`);
       else if (first < -20) ind.push(`w:hanging="${Math.min(-first, left || -first)}"`);
     }
@@ -273,15 +425,145 @@ class Writer {
     o.push(sect);
     const pr = o.join("");
     const breakRun = p.columnBreak ? '<w:r><w:br w:type="column"/></w:r>' : "";
-    return `<w:p>${pr ? `<w:pPr>${pr}</w:pPr>` : ""}${breakRun}${this.runsXml(p.runs, this.base(p))}</w:p>`;
+    this.squeeze = p.squeeze ?? 0;
+    this.titleRun = p.runningTitle === true;
+    if (this.titleRun) this.runningTitles = true;
+    const content =
+      eq && hash
+        ? this.equation(eq, this.base(p))
+        : p.toc?.target
+          ? this.entryXml(p, this.base(p))
+          : this.runsXml(p.runs, this.base(p));
+    this.squeeze = 0;
+    this.titleRun = false;
+    let mark = "";
+    let end = "";
+    if (p.bookmark) {
+      const id = this.bookmarks.get(p.bookmark) ?? this.bookmarks.size + 1;
+      this.bookmarks.set(p.bookmark, id);
+      mark = `<w:bookmarkStart w:id="${id}" w:name="${escapeXml(p.bookmark)}"/>`;
+      end = `<w:bookmarkEnd w:id="${id}"/>`;
+    }
+    return `<w:p>${pr ? `<w:pPr>${pr}</w:pPr>` : ""}${mark}${breakRun}${content}${end}</w:p>`;
+  }
+
+  /**
+   * An entry of a contents list confirmed against its target: a link to the target's bookmark,
+   * its page number a `PAGEREF` field that shows the number as printed until Word updates it.
+   */
+  private entryXml(p: Paragraph, base: TextStyle): string {
+    const target = escapeXml(p.toc?.target ?? "");
+    // A link inside the entry's own link would be nested: the runs are written without theirs.
+    const runs = p.runs.map((r) =>
+      r.t === "text" && r.style.link ? { ...r, style: { ...r.style, link: "" } } : r,
+    );
+    const cut = p.toc?.level ? runs.map((r) => r.t).lastIndexOf("tab") : -1;
+    const title = cut >= 0 ? runs.slice(0, cut + 1) : runs;
+    const number = cut >= 0 ? runs.slice(cut + 1) : [];
+    let field = "";
+    const first = number.find((r) => r.t === "text");
+    if (first?.t === "text") {
+      const rPr = this.rPr(first.style, base, first.text);
+      const r = (inner: string) => `<w:r>${rPr ? `<w:rPr>${rPr}</w:rPr>` : ""}${inner}</w:r>`;
+      field =
+        r('<w:fldChar w:fldCharType="begin"/>') +
+        r(`<w:instrText xml:space="preserve"> PAGEREF ${target} \\h </w:instrText>`) +
+        r('<w:fldChar w:fldCharType="separate"/>') +
+        this.runsXml(number, base) +
+        r('<w:fldChar w:fldCharType="end"/>');
+    } else field = this.runsXml(number, base);
+    return `<w:hyperlink w:anchor="${target}" w:history="1">${this.runsXml(title, base)}${field}</w:hyperlink>`;
+  }
+
+  /** Whether a displayed formula's number is written in Word's own form (`#`). */
+  private numberedByWord(eq: MathRun): boolean {
+    return this.options.equationNumbers !== "tabs" && eq.side === "right";
+  }
+
+  /**
+   * A displayed formula that is its paragraph alone, in display style (`m:oMathPara`), centred or
+   * at the paragraph's indent; its number Word's own: an equation array of one row whose `#` sets
+   * what follows at the right margin, the number in brackets a delimiter.
+   */
+  private equation(eq: MathRun, base: TextStyle): string {
+    const jc = `<m:oMathParaPr><m:jc m:val="${eq.centred ? "center" : "left"}"/></m:oMathParaPr>`;
+    if (!eq.label)
+      return `<m:oMathPara>${jc}<m:oMath>${this.sized(lines(eq.omml), eq, base)}</m:oMath></m:oMathPara>`;
+    const bracketed = /^\((.+)\)$/s.exec(eq.label);
+    const number = (s: string) =>
+      `<m:r><m:rPr><m:nor/></m:rPr>${MATH_RPR}<m:t xml:space="preserve">${escapeXml(s)}</m:t></m:r>`;
+    const label = bracketed
+      ? `<m:d><m:dPr><m:begChr m:val="("/><m:endChr m:val=")"/></m:dPr><m:e>${number(bracketed[1])}</m:e></m:d>`
+      : number(eq.label);
+    const numbered = `<m:r>${MATH_RPR}<m:t>#</m:t></m:r>${label}`;
+    const arr = (rows: string) =>
+      `<m:oMathPara>${jc}<m:oMath>${this.sized(`<m:eqArr><m:eqArrPr><m:maxDist m:val="1"/></m:eqArrPr>${rows}</m:eqArr>`, eq, base)}</m:oMath></m:oMathPara>`;
+    // A number level with no line is the whole array's: Word's own form, the lines an array in
+    // the one row of the array that sets the number (word-eq2-times (2.26), centred on its rows).
+    if (eq.labelLine < 0) return arr(`<m:e>${lines(eq.omml)}${numbered}</m:e>`);
+    // The number on the line it is level with.
+    return arr(
+      eq.omml.map((line, k) => `<m:e>${line}${k === eq.labelLine ? numbered : ""}</m:e>`).join(""),
+    );
+  }
+
+  /**
+   * OMML with its runs set in the formula's size when it is not the paragraph's (a run without
+   * `w:sz` takes the style's, and a formula in a table cell, a caption or a note would stand larger
+   * than its text): the size most of its characters off the baseline's scripts have.
+   */
+  private sized(omml: string, run: MathRun, base: TextStyle): string {
+    if (!this.options.formatting) return omml;
+    const count = new Map<number, number>();
+    for (const r of run.text.flatMap(runsOf))
+      if (r.t === "text" && !r.style.vert)
+        count.set(r.style.size, (count.get(r.style.size) ?? 0) + r.text.length);
+    let size = base.size;
+    let most = 0;
+    for (const [k, n] of count)
+      if (n > most) {
+        size = k;
+        most = n;
+      }
+    if (size === base.size) return omml;
+    const half = Math.round(size * 2);
+    return omml.replaceAll(
+      MATH_RPR,
+      `<w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/><w:sz w:val="${half}"/><w:szCs w:val="${half}"/></w:rPr>`,
+    );
   }
 
   /* ---------------- pictures ---------------- */
 
   private image(b: ImageBlock, maxWidth: number, sect = "", pageTop = 0): string {
-    const media = this.media.get(b.picture);
-    if (!media)
+    const run = this.drawing(b, maxWidth, pageTop);
+    if (run === null)
       return sect || b.pageBreak || b.columnBreak ? this.paragraph(emptyParagraph(b), sect) : "";
+    if (b.float) return run;
+    const turned = Math.abs(b.picture.rotate) === 90;
+    const shown = turned ? b.height : b.width;
+    const scale = shown > maxWidth ? maxWidth / shown : 1;
+    const o: string[] = [];
+    if (b.keepNext) o.push("<w:keepNext/>");
+    if (b.pageBreak) o.push("<w:pageBreakBefore/>");
+    if (b.before >= 1) o.push(`<w:spacing w:before="${twips(b.before)}"/>`);
+    const room = Math.max(0, maxWidth - (turned ? b.height : b.width) * scale);
+    const indent = Math.min(b.indent, room);
+    if (indent > 1) o.push(`<w:ind w:left="${twips(indent)}"/>`);
+    if (b.align !== "left") o.push(`<w:jc w:val="${b.align}"/>`);
+    o.push(sect);
+    const pr = o.join("");
+    const breakRun = b.columnBreak ? '<w:r><w:br w:type="column"/></w:r>' : "";
+    return `<w:p>${pr ? `<w:pPr>${pr}</w:pPr>` : ""}${breakRun}${run}</w:p>`;
+  }
+
+  /**
+   * The run of a picture: anchored to the page when it floats, else in the line, scaled down to
+   * `maxWidth`. Null when it has no file.
+   */
+  private drawing(b: ImageBlock, maxWidth: number, pageTop = 0): string | null {
+    const media = this.media.get(b.picture);
+    if (!media) return null;
     let entry = this.mediaIds.get(media);
     if (!entry) {
       const path = `media/image${this.mediaIds.size + 1}.${media.ext}`;
@@ -321,49 +603,82 @@ class Writer {
         `<wp:positionH relativeFrom="page"><wp:posOffset>${x}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>${y}</wp:posOffset></wp:positionV>` +
         `<wp:extent ${ext}/><wp:effectExtent l="0" t="0" r="0" b="0"/>${wrap}<wp:docPr id="${id}" name="Picture ${id}"/><wp:cNvGraphicFramePr/>${graphic}</wp:anchor>`;
     } else {
-      drawing = `<wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent ${ext}/><wp:docPr id="${id}" name="Picture ${id}"/><wp:cNvGraphicFramePr/>${graphic}</wp:inline>`;
+      const descr = b.alt ? ` descr="${escapeXml(b.alt)}"` : "";
+      drawing = `<wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent ${ext}/><wp:docPr id="${id}" name="Picture ${id}"${descr}/><wp:cNvGraphicFramePr/>${graphic}</wp:inline>`;
     }
-    const run = `<w:r><w:drawing>${drawing}</w:drawing></w:r>`;
-    if (b.float) return run;
-    const o: string[] = [];
-    if (b.pageBreak) o.push("<w:pageBreakBefore/>");
-    if (b.before >= 1) o.push(`<w:spacing w:before="${twips(b.before)}"/>`);
-    const room = Math.max(0, maxWidth - (turned ? h : w));
-    const indent = Math.min(b.indent, room);
-    if (indent > 1) o.push(`<w:ind w:left="${twips(indent)}"/>`);
-    if (b.align !== "left") o.push(`<w:jc w:val="${b.align}"/>`);
-    o.push(sect);
-    const pr = o.join("");
-    const breakRun = b.columnBreak ? '<w:r><w:br w:type="column"/></w:r>' : "";
-    return `<w:p>${pr ? `<w:pPr>${pr}</w:pPr>` : ""}${breakRun}${run}</w:p>`;
+    return `<w:r><w:drawing>${drawing}</w:drawing></w:r>`;
   }
 
   /* ---------------- tables ---------------- */
 
-  private table(t: Table): string {
-    const total = t.cols.reduce((a, b) => a + b, 0);
+  private table(
+    t: Table,
+    maxWidth = Number.POSITIVE_INFINITY,
+    room: { left: number; right: number } = { left: 0, right: 0 },
+  ): string {
+    const wide = t.cols.reduce((a, b) => a + b, 0);
+    // A fixed grid stands where the PDF sets it while it stays on the paper: out into the margins
+    // as a table whose cells' text lines up with the text's edges does, its columns as wide as
+    // the PDF's (scaled down, its text would wrap where the PDF's does not). A grid wider than
+    // the text area and the margins beside it is scaled to the text area, from its left edge.
+    const onPaper = t.indent >= -room.left && t.indent + wide <= maxWidth + room.right;
+    const fit = t.fixed && wide > maxWidth && !onPaper ? maxWidth / wide : 1;
+    const cols = fit < 1 ? t.cols.map((c) => c * fit) : t.cols;
+    const total = fit < 1 ? maxWidth : wide;
+    const indent = fit < 1 ? 0 : t.indent;
+    // A table of right-to-left text is laid out from the right (`bidiVisual`): its first cell is
+    // the rightmost, so its cells go in reading order, and its edges and indent are counted from
+    // the right. It stands where it stood.
+    const rtl = rightToLeft(t);
+    const flip = <T>(list: T[]): T[] => (rtl ? [...list].reverse() : list);
+    const start =
+      rtl && Number.isFinite(maxWidth)
+        ? Math.max(Math.min(0, -room.right), maxWidth - indent - total)
+        : indent;
     const size = t.border ? Math.max(2, Math.round(t.border.width * 8)) : 0;
-    const edge = (name: string) =>
+    const line = (name: string) =>
       t.border
         ? `<w:${name} w:val="single" w:sz="${size}" w:space="0" w:color="${t.border.color}"/>`
         : `<w:${name} w:val="nil"/>`;
-    const borders = ["top", "left", "bottom", "right", "insideH", "insideV"].map(edge).join("");
-    const margin = t.border ? 70 : 0;
+    // Each side and inside axis as `rules` says; without it, all of them or none. Word's left
+    // edge of a table laid out from the right is the right one.
+    const side = (name: keyof TableRules): keyof TableRules =>
+      !rtl ? name : name === "left" ? "right" : name === "right" ? "left" : name;
+    const edge = (name: keyof TableRules) =>
+      !t.rules || t.rules[side(name)] ? line(name) : `<w:${name} w:val="nil"/>`;
+    const borders = (["top", "left", "bottom", "right", "insideH", "insideV"] as const)
+      .map(edge)
+      .join("");
+    const margin = t.border ? twips(CELL_MARGIN) : 0;
+    // A cell whose text stands closer to its walls in the PDF has margins of its own; laid out
+    // from the right, the narrower of the two on both sides.
+    const cellMar = (m: TableCell["margin"]) => {
+      if (!m || !t.border) return "";
+      const [l, r] = rtl
+        ? [Math.min(m.left, m.right), Math.min(m.left, m.right)]
+        : [m.left, m.right];
+      return `<w:tcMar><w:left w:w="${twips(l)}" w:type="dxa"/><w:right w:w="${twips(r)}" w:type="dxa"/></w:tcMar>`;
+    };
+    const layout = t.border || t.fixed ? "fixed" : "autofit";
     const pr =
-      `<w:tblPr><w:tblW w:w="${twips(total)}" w:type="dxa"/><w:tblInd w:w="${twips(t.indent)}" w:type="dxa"/>` +
-      `<w:tblBorders>${borders}</w:tblBorders><w:tblLayout w:type="${t.border ? "fixed" : "autofit"}"/><w:tblCellMar><w:left w:w="${margin}" w:type="dxa"/><w:right w:w="${margin}" w:type="dxa"/></w:tblCellMar></w:tblPr>`;
-    const grid = `<w:tblGrid>${t.cols.map((c) => `<w:gridCol w:w="${twips(c)}"/>`).join("")}</w:tblGrid>`;
+      `<w:tblPr>${rtl ? "<w:bidiVisual/>" : ""}<w:tblW w:w="${twips(total)}" w:type="dxa"/><w:tblInd w:w="${twips(start)}" w:type="dxa"/>` +
+      `<w:tblBorders>${borders}</w:tblBorders><w:tblLayout w:type="${layout}"/><w:tblCellMar><w:left w:w="${margin}" w:type="dxa"/><w:right w:w="${margin}" w:type="dxa"/></w:tblCellMar></w:tblPr>`;
+    const grid = `<w:tblGrid>${flip(cols)
+      .map((c) => `<w:gridCol w:w="${twips(c)}"/>`)
+      .join("")}</w:tblGrid>`;
     const rows = t.rows.map((row, index) => {
       let col = 0;
       const cells = row.cells.map((cell) => {
-        const width = t.cols.slice(col, col + cell.colSpan).reduce((a, b) => a + b, 0);
+        const width = cols.slice(col, col + cell.colSpan).reduce((a, b) => a + b, 0);
         col += cell.colSpan;
         const o = [`<w:tcW w:w="${twips(width)}" w:type="dxa"/>`];
         if (cell.colSpan > 1) o.push(`<w:gridSpan w:val="${cell.colSpan}"/>`);
         if (cell.rowSpan === 0) o.push("<w:vMerge/>");
         else if (cell.rowSpan > 1) o.push('<w:vMerge w:val="restart"/>');
+        if (cell.ruleBelow) o.push(`<w:tcBorders>${line("bottom")}</w:tcBorders>`);
         if (cell.shade && this.options.formatting)
           o.push(`<w:shd w:val="clear" w:color="auto" w:fill="${cell.shade}"/>`);
+        o.push(cellMar(cell.margin));
         if (cell.vAlign !== "top") o.push(`<w:vAlign w:val="${cell.vAlign}"/>`);
         const inner = cell.blocks
           .map((b) => this.block(b, Math.max(10, width - 8)))
@@ -374,18 +689,22 @@ class Writer {
         const tail = inner === "" || last?.t === "table" ? "<w:p/>" : "";
         return `<w:tc><w:tcPr>${o.join("")}</w:tcPr>${inner}${tail}</w:tc>`;
       });
+      // A row short of the grid leaves its right end empty: from the right, its start.
+      const short = rtl ? cols.length - col : 0;
       const props = [
+        short > 0 ? `<w:gridBefore w:val="${short}"/>` : "",
+        row.cantSplit ? "<w:cantSplit/>" : "",
         row.height > 4 ? `<w:trHeight w:val="${twips(row.height)}" w:hRule="atLeast"/>` : "",
         index < t.header ? "<w:tblHeader/>" : "",
       ].join("");
-      return `<w:tr>${props ? `<w:trPr>${props}</w:trPr>` : ""}${cells.join("")}</w:tr>`;
+      return `<w:tr>${props ? `<w:trPr>${props}</w:trPr>` : ""}${flip(cells).join("")}</w:tr>`;
     });
     return `<w:tbl>${pr}${grid}${rows.join("")}</w:tbl>`;
   }
 
   private block(b: Block, width: number): string {
     if (b.t === "p") return this.paragraph(b);
-    if (b.t === "table") return this.table(b);
+    if (b.t === "table") return this.table(b, width);
     if (b.t === "image") return this.image(b, width);
     return "";
   }
@@ -393,13 +712,22 @@ class Writer {
   /* ---------------- sections ---------------- */
 
   private sectPr(
-    s: { width: number; height: number; type: string; cols: Columns | null },
+    s: {
+      width: number;
+      height: number;
+      type: string;
+      cols: Columns | null;
+      run: NumberingRun | null;
+      /** The number of its first page when it starts its run, else null. */
+      runStart: number | null;
+      refs: string;
+      margins: PageMargins;
+    },
     first: boolean,
-    refs: string,
   ): string {
-    const m = this.doc.margins;
-    const o: string[] = [];
-    if (first) o.push(refs);
+    const m = s.margins;
+    // The notes' first number, known once the notes are numbered (`build`).
+    const o: string[] = [s.refs, NOTE_START];
     o.push(`<w:type w:val="${s.type}"/>`);
     const landscape = s.width > s.height ? ' w:orient="landscape"' : "";
     o.push(`<w:pgSz w:w="${twips(s.width)}" w:h="${twips(s.height)}"${landscape}/>`);
@@ -410,8 +738,17 @@ class Writer {
     o.push(
       `<w:pgMar w:top="${twips(m.top)}" w:right="${twips(m.right)}" w:bottom="${twips(bottom)}" w:left="${twips(m.left)}" w:header="${twips(header)}" w:footer="${twips(footer)}" w:gutter="0"/>`,
     );
-    if (first && this.doc.firstNumber !== 1)
-      o.push(`<w:pgNumType w:start="${this.doc.firstNumber}"/>`);
+    // The PDF's line numbers, kept lines numbered by Word (`lines: "keep"`); Word starts at 1.
+    const ln = this.doc.lineNumbers;
+    if (ln?.kept && ln.restart)
+      o.push(
+        `<w:lnNumType w:countBy="${ln.countBy}"${ln.distance > 0 ? ` w:distance="${twips(ln.distance)}"` : ""} w:restart="${ln.restart}"/>`,
+      );
+    // Every section of a run prints its format; the first one starts it.
+    if (s.run && (s.runStart !== null || s.run.fmt !== "decimal")) {
+      const fmt = s.run.fmt !== "decimal" ? ` w:fmt="${s.run.fmt}"` : "";
+      o.push(`<w:pgNumType${fmt}${s.runStart !== null ? ` w:start="${s.runStart}"` : ""}/>`);
+    }
     if (s.cols) {
       // Lend part of the gutter to the columns: a font a little wider must not wrap every line.
       const lend = s.cols.gaps.map((g) => Math.min(6, g * 0.25));
@@ -427,29 +764,89 @@ class Writer {
     return `<w:sectPr>${o.join("")}</w:sectPr>`;
   }
 
-  private body(refs: string): string {
+  /**
+   * `refs` gives the references of a section to the parts of a set: the document's (`main`),
+   * those of the pages before the first numbering run (`front`), or those of the k-th stretch of
+   * pages with lines of its own (`span k`); `flip` swaps the odd and even parts, `first` adds the
+   * first page's, and `all` names an empty part for a missing one (a later section would inherit
+   * the part of the section before it).
+   */
+  private body(refs: (set: string, flip: boolean, first: boolean, all: boolean) => string): string {
     interface Section {
       width: number;
       height: number;
       type: string;
       cols: Columns | null;
       blocks: Block[];
+      run: NumberingRun | null;
+      /** The number of its first page when it starts its run, else null. */
+      runStart: number | null;
+      refs: string;
+      /** The margins of its pages' size. */
+      margins: PageMargins;
     }
     const sections: Section[] = [];
-    for (const [index, page] of this.doc.pages.entries()) {
-      const before = this.doc.pages[index - 1];
+    const oddEven = this.doc.evenHeader !== null || this.doc.evenFooter !== null;
+    let inForce = "";
+    // The page each numbering run starts on: the first page at or after the run's first. Each run
+    // starts a Word section on a new page, also when page breaks are off: without it Word cannot
+    // print `iv` on one page and `1` on the next.
+    const pages = this.doc.pages;
+    const runs = this.doc.numbering;
+    const runAt = new Map<number, NumberingRun>();
+    for (const r of runs) {
+      const k = pages.findIndex((p) => p.index >= r.from);
+      if (k >= 0 && !runAt.has(k)) runAt.set(k, r);
+    }
+    let run: NumberingRun | null = null;
+    // Pages with parts of their own start a section, and so does the page after them.
+    const spans = this.doc.spans ?? [];
+    const spanOf = (p: { index: number } | undefined) =>
+      p ? spans.findIndex((s) => s.from <= p.index && p.index <= s.to) : -1;
+    for (const [index, page] of pages.entries()) {
+      const before = pages[index - 1];
       const mode = this.options.pageBreaks;
       const pageBreaks = mode === "all" || (mode === "auto" && !!before && !before.full);
       let newPage = sections.length > 0;
+      // A new numbering starts a section of its own.
+      const fresh = runAt.get(index);
+      let restart = fresh !== undefined;
+      if (fresh) run = fresh;
+      const span = spanOf(page);
+      let cut = index > 0 && span !== spanOf(pages[index - 1]);
       const start = (cols: Columns | null): Section => {
-        const type = sections.length === 0 || (newPage && pageBreaks) ? "nextPage" : "continuous";
+        const type =
+          sections.length === 0 || (newPage && (pageBreaks || restart || cut))
+            ? "nextPage"
+            : "continuous";
+        const set = span >= 0 ? `span ${span}` : this.doc.front && run === null ? "front" : "main";
+        // Word prints the even parts on pages of an even number: a run that counts on another
+        // parity than the pages' places swaps the parts (fr-2026-21024 starts at 65390).
+        const n = run ? run.start + page.index - run.from : index + 1;
+        const flip = oddEven && (n % 2 === 1) !== (page.index % 2 === 0);
+        const key = `${set} ${flip}`;
+        const first = sections.length === 0;
+        const own = first
+          ? refs(set, flip, true, false)
+          : key !== inForce
+            ? refs(set, flip, false, true)
+            : "";
+        inForce = key;
         const next: Section = {
           width: page.width,
           height: page.height,
           type,
           cols,
           blocks: [],
+          run,
+          // The run's first page may be printed with the page before it (a table that fills it):
+          // the section starts at the number of the page it opens on.
+          runStart: restart ? n : null,
+          refs: own,
+          margins: page.margins,
         };
+        restart = false;
+        cut = false;
         sections.push(next);
         return next;
       };
@@ -469,6 +866,8 @@ class Writer {
             same &&
             newPage &&
             !pageBreaks &&
+            !restart &&
+            !cut &&
             oc.widths.length === b.widths.length &&
             oc.widths.every((w, i) => Math.abs(w - b.widths[i]) < 8)
           ) {
@@ -493,7 +892,7 @@ class Writer {
           continue;
         }
         let target = open;
-        if (!target || target.cols || !same) {
+        if (!target || target.cols || !same || restart || cut) {
           target = start(null);
           if (!same && sections.length > 1) target.type = "nextPage";
           newPage = false;
@@ -521,10 +920,10 @@ class Writer {
 
     const out: string[] = [];
     for (const [i, s] of sections.entries()) {
-      const m = this.doc.margins;
+      const m = s.margins;
       const full = s.width - m.left - m.right;
       const width = s.cols ? Math.min(...s.cols.widths) : full;
-      const sect = this.sectPr(s, i === 0, refs);
+      const sect = this.sectPr(s, i === 0);
       const lastSection = i === sections.length - 1;
       let floats = "";
       let sectDone = false;
@@ -537,6 +936,8 @@ class Writer {
         let xml = "";
         if (b.t === "p") xml = this.paragraph(b, closing ? sect : "");
         else if (b.t === "image") xml = this.image(b, width, closing ? sect : "");
+        else if (b.t === "table" && !s.cols)
+          xml = this.table(b, width, { left: m.left, right: m.right });
         else xml = this.block(b, width);
         if (closing && b.t !== "table") sectDone = true;
         if (floats && b.t === "p") {
@@ -601,8 +1002,24 @@ class Writer {
       `<w:pPrDefault><w:pPr>${formatted ? "" : '<w:spacing w:after="120"/>'}</w:pPr></w:pPrDefault></w:docDefaults>`,
       `<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/><w:pPr><w:widowControl w:val="0"/></w:pPr></w:style>${titleStyle}${headingStyles}${noteStyles}`,
       `<w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:basedOn w:val="Normal"/><w:uiPriority w:val="34"/><w:qFormat/></w:style>`,
+      // The text of a caption keeps its own look; the style says what it is.
+      this.captions
+        ? `<w:style w:type="paragraph" w:styleId="Caption"><w:name w:val="caption"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="35"/><w:unhideWhenUsed/><w:qFormat/></w:style>`
+        : "",
+      // The entries of contents lists keep their own indents and tabs; the styles say what they are.
+      ...[...this.tocLevels]
+        .sort((a, b) => a - b)
+        .map((n) =>
+          n === 0
+            ? `<w:style w:type="paragraph" w:styleId="TOCHeading"><w:name w:val="TOC Heading"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="39"/><w:unhideWhenUsed/><w:qFormat/><w:pPr><w:keepNext/></w:pPr></w:style>`
+            : `<w:style w:type="paragraph" w:styleId="TOC${n}"><w:name w:val="toc ${n}"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="39"/><w:unhideWhenUsed/></w:style>`,
+        ),
       `<w:style w:type="paragraph" w:styleId="Header"><w:name w:val="header"/><w:basedOn w:val="Normal"/></w:style>`,
       `<w:style w:type="paragraph" w:styleId="Footer"><w:name w:val="footer"/><w:basedOn w:val="Normal"/></w:style>`,
+      // The style a running title's field looks for: it changes nothing of the look.
+      this.runningTitles
+        ? `<w:style w:type="character" w:styleId="${RUNNING_TITLE_STYLE.id}"><w:name w:val="${RUNNING_TITLE_STYLE.name}"/><w:uiPriority w:val="99"/></w:style>`
+        : "",
       `<w:style w:type="character" w:styleId="Hyperlink"><w:name w:val="Hyperlink"/><w:rPr><w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr></w:style></w:styles>`,
     ].join("");
   }
@@ -622,6 +1039,36 @@ class Writer {
     return `${XML}<w:numbering ${NS_W}>${abstracts.join("")}${this.nums.join("")}</w:numbering>`;
   }
 
+  /**
+   * The number Word shows on the first page that prints each part, by `set type` as `build` names
+   * the parts (`main default`, `span 2 even`, `first first`), every PDF page taken as one Word
+   * page: the numbering as `body` writes its sections, Word's own count before its first run.
+   */
+  private firstNumbers(): Map<string, string> {
+    const out = new Map<string, string>();
+    const pages = this.doc.pages;
+    const runs = this.doc.numbering;
+    const spans = this.doc.spans ?? [];
+    const oddEven = this.doc.evenHeader !== null || this.doc.evenFooter !== null;
+    let run: NumberingRun | null = null;
+    for (const [k, page] of pages.entries()) {
+      const fresh = runs.find((r) => pages.findIndex((p) => p.index >= r.from) === k);
+      if (fresh) run = fresh;
+      const n = run ? run.start + page.index - run.from : k + 1;
+      const shown = formatted(n, run?.fmt ?? "decimal");
+      const span = spans.findIndex((s) => s.from <= page.index && page.index <= s.to);
+      const set = span >= 0 ? `span ${span}` : this.doc.front && run === null ? "front" : "main";
+      // Word takes the even part on pages of an even number; `body` swaps the parts where the
+      // numbers count on another parity than the pages' places.
+      const flip = oddEven && (n % 2 === 1) !== (page.index % 2 === 0);
+      const type = oddEven && n % 2 === 0 ? "even" : "default";
+      const from = flip ? (type === "default" ? "even" : "default") : type;
+      const key = k === 0 && this.doc.titlePage ? "first first" : `${set} ${from}`;
+      if (!out.has(key)) out.set(key, shown);
+    }
+    return out;
+  }
+
   private running(tag: "hdr" | "ftr", line: RunningLine): string {
     const style = tag === "hdr" ? "Header" : "Footer";
     const paras = line.blocks.map((p) => {
@@ -631,7 +1078,8 @@ class Writer {
         ? xml.replace("<w:pPr>", `<w:pPr>${pStyle}`)
         : xml.replace("<w:p>", `<w:p><w:pPr>${pStyle}</w:pPr>`);
     });
-    return `${XML}<w:${tag} ${NS_W} ${NS_R}>${paras.join("")}</w:${tag}>`;
+    const body = paras.join("");
+    return `${XML}<w:${tag} ${NS_W} ${NS_R}${nsM(body)}>${body}</w:${tag}>`;
   }
 
   /** Text of the notes: body font in the size most notes are set in. */
@@ -656,10 +1104,16 @@ class Writer {
     const body = this.noteStyle();
     const style = '<w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr>';
     const notes = this.noteRefs.map((ref, i) => {
-      const blocks = byId.get(ref.id)?.blocks ?? [];
-      const mark = ref.auto
-        ? `<w:r>${style}<w:footnoteRef/></w:r>`
-        : `<w:r>${style}<w:t>${escapeXml(ref.mark)}</w:t></w:r>`;
+      const note = byId.get(ref.id);
+      const blocks = note?.blocks ?? [];
+      // Brackets printed around the mark ("(¹)") stay text of the size of the note.
+      const plain = (s = "") => (s ? `<w:r><w:t>${escapeXml(s)}</w:t></w:r>` : "");
+      const mark =
+        plain(note?.open) +
+        (ref.auto
+          ? `<w:r>${style}<w:footnoteRef/></w:r>`
+          : `<w:r>${style}<w:t>${escapeXml(ref.mark)}</w:t></w:r>`) +
+        plain(note?.close);
       const paras = (blocks.length ? blocks : [emptyParagraph()]).map((p, k) => {
         const runs = this.runsXml(
           // A note cannot hang on a note.
@@ -676,7 +1130,7 @@ class Writer {
     const rels = this.rels;
     this.rels = main.rels;
     this.links = main.links;
-    const xml = `${XML}<w:footnotes ${NS_W} ${NS_R}><w:footnote w:type="separator" w:id="-1"><w:p>${plain}<w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:type="continuationSeparator" w:id="0"><w:p>${plain}<w:r><w:continuationSeparator/></w:r></w:p></w:footnote>${notes.join("")}</w:footnotes>`;
+    const xml = `${XML}<w:footnotes ${NS_W} ${NS_R}${nsM(notes.join(""))}><w:footnote w:type="separator" w:id="-1"><w:p>${plain}<w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:type="continuationSeparator" w:id="0"><w:p>${plain}<w:r><w:continuationSeparator/></w:r></w:p></w:footnote>${notes.join("")}</w:footnotes>`;
     return { xml, rels };
   }
 
@@ -684,16 +1138,40 @@ class Writer {
     const parts: Array<{ name: string; xml: string }> = [];
     const overrides: string[] = [];
     const docRels: string[] = [];
-    let refs = "";
-    const lines: Array<["hdr" | "ftr", string, RunningLine | null]> = [
-      ["hdr", "default", this.doc.header],
-      ["hdr", "even", this.doc.evenHeader],
-      ["ftr", "default", this.doc.footer],
-      ["ftr", "even", this.doc.evenFooter],
+    // A first page of its own without running lines has empty parts: Word and LibreOffice both
+    // leave it bare.
+    const blank: RunningLine | null = this.doc.titlePage
+      ? { blocks: [emptyParagraph()], offset: 36 }
+      : null;
+    const front = this.doc.front;
+    // The document's parts, the first page's, those of the pages before the first numbering run,
+    // and empty ones, for a later section that must name a part it does not have.
+    const lines: Array<[string, "hdr" | "ftr", string, RunningLine | null]> = [
+      ["main", "hdr", "default", this.doc.header],
+      ["main", "hdr", "even", this.doc.evenHeader],
+      ["main", "ftr", "default", this.doc.footer],
+      ["main", "ftr", "even", this.doc.evenFooter],
+      ["first", "hdr", "first", this.doc.firstHeader ?? blank],
+      ["first", "ftr", "first", this.doc.firstFooter ?? blank],
+      ["front", "hdr", "default", front?.header ?? null],
+      ["front", "hdr", "even", front?.evenHeader ?? null],
+      ["front", "ftr", "default", front?.footer ?? null],
+      ["front", "ftr", "even", front?.evenFooter ?? null],
     ];
+    // Parts 11 and 12 are the empty ones; the stretches' parts come after them.
+    for (const [k, s] of (this.doc.spans ?? []).entries()) {
+      while (lines.length < 12 + 4 * k) lines.push(["", "hdr", "", null]);
+      lines.push(
+        [`span ${k}`, "hdr", "default", s.header],
+        [`span ${k}`, "hdr", "even", s.evenHeader],
+        [`span ${k}`, "ftr", "default", s.footer],
+        [`span ${k}`, "ftr", "even", s.evenFooter],
+      );
+    }
     const oddEven = this.doc.evenHeader !== null || this.doc.evenFooter !== null;
-    for (const [i, [tag, type, line]] of lines.entries()) {
-      if (!line) continue;
+    const ids = new Map<string, string>();
+    const shown = this.firstNumbers();
+    const addPart = (i: number, tag: "hdr" | "ftr", line: RunningLine, key = ""): string => {
       const kind = tag === "hdr" ? "header" : "footer";
       const name = `${kind}${i + 1}.xml`;
       // Links inside a running line would need relationships of its own: keep the text only.
@@ -704,13 +1182,54 @@ class Writer {
           runs: p.runs.map((r) => (r.t === "text" ? { ...r, style: { ...r.style, link: "" } } : r)),
         })),
       };
+      this.pageShown = shown.get(key) ?? null;
       parts.push({ name: `word/${name}`, xml: this.running(tag, plain) });
+      this.pageShown = null;
       overrides.push(`<Override PartName="/word/${name}" ContentType="${CT}.${kind}+xml"/>`);
-      docRels.push(`<Relationship Id="rId${i + 4}" Type="${REL}/${kind}" Target="${name}"/>`);
-      refs += `<w:${kind}Reference w:type="${type}" r:id="rId${i + 4}"/>`;
-    }
+      // rId8 is the notes': the other parts come after them.
+      const id = i < 4 ? `rId${i + 4}` : i < 6 ? `rIdFirst${i - 3}` : `rIdPart${i + 1}`;
+      docRels.push(`<Relationship Id="${id}" Type="${REL}/${kind}" Target="${name}"/>`);
+      return id;
+    };
+    for (const [i, [set, tag, type, line]] of lines.entries())
+      if (line) ids.set(`${set} ${tag} ${type}`, addPart(i, tag, line, `${set} ${type}`));
+    const empty = (tag: "hdr" | "ftr") => {
+      const key = `empty ${tag}`;
+      if (!ids.has(key))
+        ids.set(
+          key,
+          addPart(tag === "hdr" ? 10 : 11, tag, { blocks: [emptyParagraph()], offset: 36 }),
+        );
+      return ids.get(key) as string;
+    };
+    const refs = (set: string, flip: boolean, first: boolean, all: boolean) => {
+      let out = "";
+      for (const tag of ["hdr", "ftr"] as const) {
+        const kind = tag === "hdr" ? "header" : "footer";
+        for (const type of oddEven ? ["default", "even"] : ["default"]) {
+          const from = flip ? (type === "default" ? "even" : "default") : type;
+          const id = ids.get(`${set} ${tag} ${from}`) ?? (all ? empty(tag) : undefined);
+          if (id) out += `<w:${kind}Reference w:type="${type}" r:id="${id}"/>`;
+        }
+      }
+      if (first)
+        for (const tag of ["hdr", "ftr"] as const) {
+          const id = ids.get(`first ${tag} first`);
+          if (id)
+            out += `<w:${tag === "hdr" ? "header" : "footer"}Reference w:type="first" r:id="${id}"/>`;
+        }
+      return out;
+    };
 
-    const body = this.body(refs);
+    const raw = this.body(refs);
+    this.numberNotes();
+    const firstNote = this.noteRefs.find((r) => r.auto)?.auto ?? 1;
+    // Word takes the start of its note numbers from each section (settings.xml's is ignored).
+    const body = this.noteRefsXml(raw).replaceAll(
+      NOTE_START,
+      firstNote > 1 ? `<w:footnotePr><w:numStart w:val="${firstNote}"/></w:footnotePr>` : "",
+    );
+    for (const part of parts) part.xml = this.noteRefsXml(part.xml);
     if (this.noteRefs.length) {
       const { xml, rels } = this.footnotes();
       parts.push({ name: "word/footnotes.xml", xml });
@@ -724,12 +1243,11 @@ class Writer {
       );
       docRels.push(`<Relationship Id="rId8" Type="${REL}/footnotes" Target="footnotes.xml"/>`);
     }
-    const firstNote = this.noteRefs.find((r) => r.auto)?.auto ?? 1;
     const notePr = this.noteRefs.length
       ? `<w:footnotePr>${firstNote > 1 ? `<w:numStart w:val="${firstNote}"/>` : ""}<w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr>`
       : "";
-    const document = `${XML}<w:document ${NS_W} ${NS_R} ${NS_WP} ${NS_A} ${NS_PIC}><w:body>${body}</w:body></w:document>`;
-    const settings = `${XML}<w:settings ${NS_W}><w:defaultTabStop w:val="708"/>${this.doc.hyphenated ? "<w:autoHyphenation/>" : ""}${oddEven ? "<w:evenAndOddHeaders/>" : ""}${notePr}<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat></w:settings>`;
+    const document = `${XML}<w:document ${NS_W} ${NS_R} ${NS_WP} ${NS_A} ${NS_PIC}${nsM(body)}><w:body>${body}</w:body></w:document>`;
+    const settings = `${XML}<w:settings ${NS_W}><w:defaultTabStop w:val="708"/>${this.doc.hyphenated ? "<w:autoHyphenation/>" : ""}${oddEven ? "<w:evenAndOddHeaders/>" : ""}${notePr}<w:compat>${this.doc.lineNumbers?.kept ? "<w:doNotExpandShiftReturn/>" : ""}<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat></w:settings>`;
     docRels.push(
       `<Relationship Id="rId1" Type="${REL}/styles" Target="styles.xml"/>`,
       `<Relationship Id="rId2" Type="${REL}/numbering" Target="numbering.xml"/>`,
@@ -796,9 +1314,54 @@ class Writer {
   }
 }
 
+/** The lines of an equation: one, or an equation array a line (a broken equation). */
+const lines = (omml: readonly string[]) =>
+  omml.length === 1 ? omml[0] : `<m:eqArr>${omml.map((l) => `<m:e>${l}</m:e>`).join("")}</m:eqArr>`;
+
+/**
+ * A private-use value: a glyph of a symbol or icon font kept where its font draws it
+ * (_pdf-font-decode.ts `resolveGlyph`), which no other font shows.
+ */
+const PRIVATE_USE = /[\u{E000}-\u{F8FF}\u{F0000}-\u{10FFFD}]/u;
+
+/** The math font Word ships: what equations and text-run mathematics are set in. */
+const MATH_FONT = "Cambria Math";
+const MATH_RPR = '<w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr>';
+
+/**
+ * Whether a run of text is set in Cambria Math: drawn in a font Word maps to private-use codes
+ * (`Symbol`: a Unicode `⊕` set in it may show another sign; its letters and digits too, since
+ * Word cannot show Unicode text in it) unless the run holds such codes, or all signs of
+ * mathematics, one of them beyond ASCII and none a form of East Asian text (U+FE50 on: Word
+ * takes their font from `w:eastAsia`, and Cambria Math has none of them), letters and digits
+ * keeping their font. What Word can show, not a detection rule.
+ */
+function mathFont(text: string, font: string): boolean {
+  if (/^symbol$/i.test(font)) return !PRIVATE_USE.test(text);
+  let wide = false;
+  for (const c of text) {
+    if (c === " ") continue;
+    if (!isMathChar(c) || /[\p{L}\p{N}]/u.test(c) || (c.codePointAt(0) ?? 0) >= 0xfe50)
+      return false;
+    if (c.charCodeAt(0) > 0x7f) wide = true;
+  }
+  return wide;
+}
+
 function fontXml(font: string): string {
   const f = escapeXml(font);
   return `<w:rFonts w:ascii="${f}" w:hAnsi="${f}" w:eastAsia="${f}" w:cs="${f}"/>`;
+}
+
+/** Whether most paragraphs with text in a table's cells read right to left. */
+function rightToLeft(t: Table): boolean {
+  let lean = 0;
+  for (const row of t.rows)
+    for (const cell of row.cells)
+      for (const b of cell.blocks)
+        if (b.t === "p" && b.runs.some((r) => r.t === "text" && r.text.trim() !== ""))
+          lean += b.rtl ? 1 : -1;
+  return lean > 0;
 }
 
 function emptyParagraph(from?: { pageBreak: boolean; columnBreak?: boolean }): Paragraph {
@@ -820,6 +1383,8 @@ function emptyParagraph(from?: { pageBreak: boolean; columnBreak?: boolean }): P
     rtl: false,
     pageBreak: from?.pageBreak ?? false,
     columnBreak: from?.columnBreak ?? false,
+    // Made by the writer, not read from the PDF.
+    glyphIds: [],
   };
 }
 

@@ -3,6 +3,9 @@ import {
   type SalaryInput,
   calculateSalary,
   periodsPerYear,
+  ruCalendarHourly,
+  ruCalendarYear,
+  ruNormHours,
 } from "./salary-to-hourly-calculator.js";
 
 const base: SalaryInput = {
@@ -94,5 +97,69 @@ describe("calculateSalary", () => {
       expect(r.valid).toBe(false);
       expect(r.unadjusted.hourly).toBe(0);
     }
+  });
+
+  it("names the field that makes the input invalid", () => {
+    const cases: [Partial<SalaryInput>, string][] = [
+      [{ amount: Number.NaN }, "amount"],
+      [{ amount: 0 }, "amount"],
+      [{ hoursPerWeek: 169 }, "hours"],
+      [{ hoursPerWeek: Number.NaN }, "hours"],
+      [{ daysPerWeek: 8 }, "days"],
+      [{ daysPerWeek: 0 }, "days"],
+      // 40 hours squeezed into one day is 40 hours a day.
+      [{ hoursPerWeek: 40, daysPerWeek: 1 }, "hoursPerDay"],
+    ];
+    for (const [patch, error] of cases) {
+      const r = calculateSalary({ ...base, ...patch });
+      expect(r.valid).toBe(false);
+      expect(r.error).toBe(error);
+    }
+    expect(calculateSalary(base).error).toBeUndefined();
+    expect(calculateSalary({ ...base, hoursPerWeek: 24, daysPerWeek: 1 }).valid).toBe(true);
+  });
+
+  it("a worked example: $75,000, 10 holidays + 15 vacation days", () => {
+    // $67,788 is the $36.06 rate with 25 unpaid days; to match the salary without paid
+    // leave a contractor bills 75,000 / 1,880 = $39.89 an hour.
+    const r = calculateSalary({
+      ...base,
+      amount: 75_000,
+      holidaysPerYear: 10,
+      vacationDaysPerYear: 15,
+    });
+    expect(r.unadjusted.hourly).toBe(36.06);
+    expect(r.adjusted.annual).toBe(67_788.46);
+    expect(r.adjusted.hourly).toBe(32.59);
+    expect(r.workedHours).toBe(1880);
+    expect(r.effectiveHourlyPaidLeave).toBe(39.89);
+  });
+});
+
+describe("Russian production calendar", () => {
+  it("annual norm matches the published 2026 and 2027 calendars", () => {
+    expect(ruNormHours(2026, 40)).toBe(1972);
+    expect(ruNormHours(2026, 36)).toBe(1774.4);
+    expect(ruNormHours(2026, 24)).toBe(1181.6);
+    expect(ruNormHours(2027, 40)).toBe(1972);
+  });
+
+  it("no norm for a year outside the table or a week over 40 hours", () => {
+    expect(ruNormHours(2019, 40)).toBe(0);
+    expect(ruNormHours(2026, 48)).toBe(0);
+    expect(ruNormHours(2026, 0)).toBe(0);
+  });
+
+  it("120 000 ₽ a month is about 730 ₽ an hour by the 2026 norm, not 692", () => {
+    expect(ruCalendarHourly(1_440_000, 2026, 40)).toBe(730.22);
+    expect(ruCalendarHourly(1_440_000, 2026, 48)).toBe(0);
+    expect(ruCalendarHourly(0, 2026, 40)).toBe(0);
+  });
+
+  it("picks the nearest year that has a calendar", () => {
+    expect(ruCalendarYear(2026)).toBe(2026);
+    expect(ruCalendarYear(2027)).toBe(2027);
+    expect(ruCalendarYear(2031)).toBe(2027);
+    expect(ruCalendarYear(2020)).toBe(2026);
   });
 });

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   XML_ERROR_TEMPLATES,
   type XmlErrorCode,
+  type XmlTreeElement,
   checkXML,
   declaredEncoding,
   decodeXmlBytes,
@@ -10,6 +11,7 @@ import {
   formatXML,
   minifyXML,
   xmlErrorExcerpt,
+  xmlTree,
 } from "./xml-formatter.js";
 
 const err = (input: string) => {
@@ -415,5 +417,219 @@ describe("whitespace, entities and edge cases", () => {
     }
     // Text after a comment is text again.
     expect(encodeXmlText(`${decl}<a><!-- x -->日</a>`).replaced).toBe(1);
+  });
+});
+
+describe("xmlTree", () => {
+  const el = (n: unknown) => n as XmlTreeElement;
+
+  it("gives elements with attributes, text, lines and location paths", () => {
+    const r = xmlTree(
+      '<?xml version="1.0"?>\n<catalog>\n  <book id="1"><title>A</title></book>\n  <book id="2">\n    <title>B &amp; C</title>\n    <price cur="&lt;$&gt;">5</price>\n  </book>\n</catalog>',
+    );
+    expect(r.error).toBeNull();
+    expect(r).toMatchObject({ elements: 6, attributes: 3, depth: 3 });
+    expect(r.nodes.map((n) => n.kind)).toEqual(["pi", "element"]);
+    const root = el(r.nodes[1]);
+    expect(root).toMatchObject({ name: "catalog", path: "/catalog", line: 2, text: null });
+    const [b1, b2] = root.children.map(el);
+    expect(b1).toMatchObject({
+      path: "/catalog/book[1]",
+      line: 3,
+      attrs: [{ name: "id", value: "1" }],
+    });
+    expect(el(b1.children[0])).toMatchObject({
+      path: "/catalog/book[1]/title",
+      text: "A",
+      line: 3,
+    });
+    expect(b2).toMatchObject({ path: "/catalog/book[2]", line: 4 });
+    const [title, price] = b2.children.map(el);
+    expect(title).toMatchObject({ path: "/catalog/book[2]/title", text: "B & C", line: 5 });
+    expect(price).toMatchObject({ line: 6, text: "5", attrs: [{ name: "cur", value: "<$>" }] });
+  });
+
+  it("numbers lines in document order after a deep first child (pre-order walk)", () => {
+    const r = xmlTree("<r>\n<a>\n<b>\n<c/>\n</b>\n</a>\n<d/>\n</r>");
+    const root = el(r.nodes[0]);
+    const a = el(root.children[0]);
+    const c = el(el(a.children[0]).children[0]);
+    expect([root.line, a.line, c.line, el(root.children[1]).line]).toEqual([1, 2, 4, 7]);
+  });
+
+  it("lists mixed content, comments and CDATA; drops layout whitespace", () => {
+    const r = xmlTree("<p>Hello <b>big</b> world<!-- c --></p>");
+    const p = el(r.nodes[0]);
+    expect(p.text).toBeNull();
+    expect(p.children.map((n) => [n.kind, n.kind === "element" ? n.name : n.value])).toEqual([
+      ["text", "Hello "],
+      ["element", "b"],
+      ["text", " world"],
+      ["comment", "<!-- c -->"],
+    ]);
+    const cd = el(xmlTree("<s><![CDATA[a < b]]>&#x41;</s>").nodes[0]);
+    expect(cd.text).toBe("a < bA");
+  });
+
+  it("decodes character references but keeps entities a DOCTYPE defines", () => {
+    const r = xmlTree("<!DOCTYPE r [<!ENTITY e 'x'>]><r a='&#160;&e;'>&e;&#8381;</r>");
+    const root = el(r.nodes[1]);
+    expect(root.attrs[0].value).toBe("\u00a0&e;");
+    expect(root.text).toBe("&e;\u20bd");
+  });
+
+  it("normalises tabs and line breaks in attribute values to spaces", () => {
+    const root = el(xmlTree('<r a="x\ny\tz"/>').nodes[0]);
+    expect(root.attrs[0].value).toBe("x y z");
+    expect(root.text).toBe("");
+  });
+
+  it("returns the error and no nodes for a broken document, nothing for blank input", () => {
+    const r = xmlTree("<a><b></a>");
+    expect(r.nodes).toEqual([]);
+    expect(r.error?.code).toBe("mismatched-tag");
+    expect(xmlTree("  ")).toMatchObject({ nodes: [], error: null, elements: 0 });
+  });
+
+  it("handles deep nesting and a 50,000-URL sitemap without recursion", () => {
+    // One line, 100,000 levels: a per-node search for the next line break made this quadratic.
+    const deep = `${"<a>".repeat(100_000)}${"</a>".repeat(100_000)}`;
+    const d0 = performance.now();
+    expect(xmlTree(deep).depth).toBe(100_000);
+    expect(performance.now() - d0).toBeLessThan(1500);
+    const urls = Array.from(
+      { length: 50_000 },
+      (_, i) => `<url><loc>https://example.com/p/${i}</loc></url>`,
+    ).join("\n");
+    const t0 = performance.now();
+    const r = xmlTree(`<urlset>\n${urls}\n</urlset>`);
+    expect(performance.now() - t0).toBeLessThan(3000);
+    const root = el(r.nodes[0]);
+    expect(root.children).toHaveLength(50_000);
+    expect(el(root.children[49_999])).toMatchObject({ path: "/urlset/url[50000]", line: 50_001 });
+  });
+});
+
+describe("xmlTree element offsets (Show in input selects the element)", () => {
+  const els = (input: string) => {
+    const out: XmlTreeElement[] = [];
+    const walk = (nodes: unknown[]) => {
+      for (const n of nodes as XmlTreeElement[]) {
+        if (n.kind !== "element") continue;
+        out.push(n);
+        walk(n.children);
+      }
+    };
+    walk(xmlTree(input).nodes);
+    return out;
+  };
+
+  it("covers the element from its start tag to its end tag in a one-line document", () => {
+    const input = '<r><item id="1"><n>a</n></item><item id="2"><n>b</n></item><e/></r>';
+    expect(els(input).map((n) => input.slice(n.start, n.end))).toEqual([
+      input,
+      '<item id="1"><n>a</n></item>',
+      "<n>a</n>",
+      '<item id="2"><n>b</n></item>',
+      "<n>b</n>",
+      "<e/>",
+    ]);
+  });
+
+  it("points into the input as given when lines end in \\r\\n", () => {
+    const input = '<?xml version="1.0"?>\r\n<r>\r\n  <a\r\n k="v">x</a>\r\n  <b/>\r\n</r>\r\n';
+    const [r, a, b] = els(input);
+    expect(input.slice(a.start, a.end)).toBe('<a\r\n k="v">x</a>');
+    expect(input.slice(b.start, b.end)).toBe("<b/>");
+    expect(input.slice(r.start, r.end)).toBe('<r>\r\n  <a\r\n k="v">x</a>\r\n  <b/>\r\n</r>');
+  });
+});
+
+describe("xmlTree xpath (checked against lxml 6.1 / libxml2 2.11)", () => {
+  const el = (n: unknown) => n as XmlTreeElement;
+  const all = (input: string) => {
+    const out: XmlTreeElement[] = [];
+    const walk = (nodes: unknown[]) => {
+      for (const n of nodes.map(el)) {
+        if (n.kind !== "element") continue;
+        out.push(n);
+        walk(n.children);
+      }
+    };
+    walk(xmlTree(input).nodes);
+    return out;
+  };
+
+  it("equals the path when no element is in a namespace", () => {
+    expect(all("<r><a/><a><b/></a></r>").map((n) => n.xpath)).toEqual([
+      "/r",
+      "/r/a[1]",
+      "/r/a[2]",
+      "/r/a[2]/b",
+    ]);
+  });
+
+  it("uses local-name() under a default xmlns, where /urlset/url[2]/loc finds nothing", () => {
+    const [, , , url2, loc2] = all(
+      '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>1</loc></url><url><loc>2</loc></url></urlset>',
+    );
+    expect(url2.path).toBe("/urlset/url[2]");
+    expect(loc2.path).toBe("/urlset/url[2]/loc");
+    expect(loc2.xpath).toBe(
+      "/*[local-name()='urlset']/*[local-name()='url'][2]/*[local-name()='loc']",
+    );
+  });
+
+  it("uses local-name() for prefixed names and goes back to plain names after xmlns=''", () => {
+    const els = all(
+      '<s:Envelope xmlns:s="urn:s"><s:Body><r xmlns=""><a/></r></s:Body></s:Envelope>',
+    );
+    expect(els.map((n) => n.xpath)).toEqual([
+      "/*[local-name()='Envelope']",
+      "/*[local-name()='Envelope']/*[local-name()='Body']",
+      "/*[local-name()='Envelope']/*[local-name()='Body']/r",
+      "/*[local-name()='Envelope']/*[local-name()='Body']/r/a",
+    ]);
+  });
+
+  it("counts every sibling with the same local name for a local-name() step", () => {
+    // *[local-name()='b'] matches the plain <b> too, so x:b is the second one.
+    const els = all('<r xmlns:x="urn:x"><b/><x:b/></r>');
+    expect(els.map((n) => [n.path, n.xpath])).toEqual([
+      ["/r", "/r"],
+      ["/r/b", "/r/b"],
+      ["/r/x:b", "/r/*[local-name()='b'][2]"],
+    ]);
+  });
+
+  it("keeps the whole QName of an undeclared prefix, as libxml2 does (local-name() = 'x:b')", () => {
+    // xmllint: /r/*[local-name()='b'] is empty, /r/*[local-name()='x:b'] finds <x:b>1</x:b>.
+    expect(all("<r><x:b>1</x:b></r>").map((n) => n.xpath)).toEqual([
+      "/r",
+      "/r/*[local-name()='x:b']",
+    ]);
+    // With declared siblings named b, the undeclared one is not counted among them.
+    const els = all('<r xmlns:y="u"><b>0</b><y:b>2</y:b><x:b>1</x:b></r>');
+    expect(els.map((n) => n.xpath)).toEqual([
+      "/r",
+      "/r/b",
+      "/r/*[local-name()='b'][2]",
+      "/r/*[local-name()='x:b']",
+    ]);
+  });
+
+  it("honours a prefix declared on the element itself or an ancestor, not on a sibling", () => {
+    const els = all('<r><x:a xmlns:x="u"><x:b/></x:a><x:c/></r>');
+    expect(els.map((n) => n.xpath)).toEqual([
+      "/r",
+      "/r/*[local-name()='a']",
+      "/r/*[local-name()='a']/*[local-name()='b']",
+      "/r/*[local-name()='x:c']",
+    ]);
+  });
+
+  it("writes child:: before a non-ASCII first step, which libxml2 refuses as /Товар", () => {
+    const els = all("<Товар><Цена>1</Цена><Цена>2</Цена></Товар>");
+    expect(els[2]).toMatchObject({ path: "/Товар/Цена[2]", xpath: "/child::Товар/Цена[2]" });
   });
 });

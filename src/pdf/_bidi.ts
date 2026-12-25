@@ -451,6 +451,150 @@ function pairBrackets(
   }
 }
 
+/* ------------------------------------------------------------------ reading a drawn line */
+
+/**
+ * The class of a drawn unit, whose text may hold several characters (a ligature, an Arabic
+ * lam-alef, a full stop with a space): that of its first strong character, else that of its
+ * first character other than a space.
+ */
+export function unitClass(text: string): BidiClass {
+  let first: BidiClass | null = null;
+  for (const ch of text) {
+    const c = bidiClass(ch.codePointAt(0) as number);
+    if (c === "L" || c === "R" || c === "AL") return c;
+    if (first === null || first === "WS") first = c;
+  }
+  return first ?? "ON";
+}
+
+/**
+ * A number next to a Latin word, as a Latin word: its digits, the signs inside it ("1,250.50",
+ * "1-800-829-1040", "15/11/2026") and the signs that go with it ("50%", "$12"), when a Latin
+ * letter stands right beside it or past one space or sign ("Form 8857", "W-2", "1\u200e-800").
+ * On a turned line such a number stands before the word it follows ("7588 mroF"), where the rule
+ * that a number after a Latin word is Latin (W7) cannot see it. A number among right-to-left
+ * words keeps its class, so that brackets around Latin text after it ("8857 (Form 8857)") still
+ * take the line's direction (N0).
+ */
+function numbersBesideLatin(chars: readonly string[], classes: BidiClass[]): void {
+  const n = classes.length;
+  const digit = classes.map((c) => c === "EN");
+  for (let k = 1; k + 1 < n; k++)
+    if ((classes[k] === "ES" || classes[k] === "CS") && digit[k - 1] && digit[k + 1])
+      digit[k] = true;
+  for (let k = 0; k < n; k++) {
+    if (classes[k] !== "ET") continue;
+    let end = k;
+    while (end < n && classes[end] === "ET") end++;
+    if ((k > 0 && digit[k - 1]) || (end < n && digit[end])) digit.fill(true, k, end);
+    k = end - 1;
+  }
+  const latin = (k: number, step: number): boolean => {
+    if (k < 0 || k >= n) return false;
+    if (classes[k] === "L") return true;
+    const between = chars[k] === " " || ["ES", "CS", "ET", "ON"].includes(classes[k]);
+    const next = k + step;
+    return between && next >= 0 && next < n && classes[next] === "L";
+  };
+  for (let k = 0; k < n; k++) {
+    if (!digit[k]) continue;
+    let end = k;
+    while (end < n && digit[end]) end++;
+    if (latin(k - 1, -1) || latin(end, 1)) for (let m = k; m < end; m++) classes[m] = "L";
+    k = end - 1;
+  }
+}
+
+/** Signs that close what stands before them in the text: a full stop, a comma, a bracket. */
+const CLOSING_SIGNS = /^[.,;:!?)\]}%’”»…،؛؟]+$/u;
+
+/**
+ * A closing sign drawn right against a Latin letter or a digit, to its right (on the turned line,
+ * just before it), ends that Latin run: "Publication 594,(" read as "(Publication 594,". Alone
+ * between the run and the bracket, the sign would take the line's direction and stand before
+ * the run.
+ */
+function closingSigns(chars: readonly string[], classes: BidiClass[]): void {
+  for (let k = classes.length - 2; k >= 0; k--)
+    if (classes[k + 1] === "L" && chars[k + 1] !== " " && CLOSING_SIGNS.test(chars[k].trim()))
+      classes[k] = "L";
+}
+
+const LRM = "\u200E";
+
+/**
+ * Numbers after a left-to-right mark (U+200E) in the text, up to the next right-to-left letter,
+ * as Latin (W7): the mark says the run goes on left to right ("1\u200E-800-829-1040
+ * (1-800-829-4059" in Arabic text is one run, the bracket inside it). On a turned line what
+ * follows the mark inside its run stands before it, back to the right-to-left letter that ends
+ * the run.
+ */
+function afterLeftMark(chars: readonly string[], classes: BidiClass[]): void {
+  for (let k = 0; k < chars.length; k++) {
+    if (!chars[k].includes(LRM)) continue;
+    for (let j = k - 1; j >= 0 && classes[j] !== "R"; j--)
+      if (classes[j] === "EN") classes[j] = "L";
+  }
+}
+
+/** The reading order of a drawn line: indices of its units, and which units read right to left. */
+export interface ReadLine {
+  order: number[];
+  /** By unit: it lies at an odd level, so its signs were drawn turned round. */
+  odd: boolean[];
+}
+
+/**
+ * The algorithm run backwards: the reading order of units drawn left to right on one line (a
+ * page holds where each glyph is drawn, not the order of the text). L2 reversed each run of a
+ * level and above, from the highest level down to the lowest odd one; undoing it reverses them
+ * from the lowest up. A right-to-left line turned round as a whole is its text in reading order
+ * but for the runs of higher levels (Latin words and numbers) inside it, so the levels are
+ * resolved on the turned line, where brackets and the signs between digits stand as in the text,
+ * with a number beside a Latin word as part of it (`numbersBesideLatin`); a left-to-right line is resolved as drawn.
+ * `rtl`: the direction of the line's paragraph. `turned`: the page codes a mirrored bracket by its
+ * shape (")" for the "(" drawn turned in right-to-left text), so brackets are read the other way
+ * round (the units that come out at odd levels are those to turn back).
+ */
+export function readingOrder(units: readonly string[], rtl: boolean, turned = false): ReadLine {
+  const n = units.length;
+  const order = Array.from({ length: n }, (_, k) => (rtl ? n - 1 - k : k));
+  const chars = order.map((i) => (turned && units[i].length === 1 ? mirrored(units[i]) : units[i]));
+  // Digits after Arabic letters stay European numbers (no W2): a number the page draws left to
+  // right is one run however it was typed ("(1-800-829-4059" in Arabic text), and a producer
+  // that split it at its hyphens drew parts no reading can put back.
+  const classes = chars.map((c) => {
+    const k = unitClass(c);
+    return k === "AL" ? "R" : k;
+  });
+  if (rtl) {
+    numbersBesideLatin(chars, classes);
+    closingSigns(chars, classes);
+    afterLeftMark(chars, classes);
+  }
+  const levels = bidiLevels({ classes, chars, rtl });
+  const odd = new Array<boolean>(n).fill(false);
+  order.forEach((i, k) => {
+    odd[i] = levels[k] % 2 === 1;
+  });
+  const at = Array.from(levels);
+  const max = at.reduce((m, l) => Math.max(m, l), 0);
+  for (let level = rtl ? 2 : 1; level <= max; level++) {
+    for (let k = 0; k < n; k++) {
+      if (at[k] < level) continue;
+      let end = k;
+      while (end < n && at[end] >= level) end++;
+      for (let a = k, b = end - 1; a < b; a++, b--) {
+        [order[a], order[b]] = [order[b], order[a]];
+        [at[a], at[b]] = [at[b], at[a]];
+      }
+      k = end;
+    }
+  }
+  return { order, odd };
+}
+
 /** L2: indices in the order they are drawn, left to right. */
 export function visualOrder(levels: ArrayLike<number>): number[] {
   const order = Array.from({ length: levels.length }, (_, i) => i);

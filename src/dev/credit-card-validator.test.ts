@@ -5,6 +5,7 @@ import {
   getBrandInfo,
   listBrands,
   luhnCheck,
+  prefixesByFirstDigit,
   validateCardNumber,
 } from "./credit-card-validator.js";
 
@@ -49,16 +50,30 @@ describe("detectBrand", () => {
     ["6011111111111117", "discover"],
     ["6500000000000000", "discover"],
     ["6440000000000000", "discover"],
-    ["6221260000000000", "discover"], // co-branded range inside 62
+    ["6221260000000000", "unionpay"], // UnionPay cards accepted on Discover
+    ["6222020000000000000", "unionpay"],
     ["6200000000000000", "unionpay"],
     ["8100000000000000", "unionpay"],
     ["2200000000000000", "mir"],
     ["2204990000000000", "mir"],
     ["3530111333300000", "jcb"],
+    ["3528000000000000", "jcb"],
+    ["3589000000000000", "jcb"],
+    ["3500000000000009", "unknown"], // JCB starts at 3528
     ["30569309025904", "diners"],
     ["36000000000000", "diners"],
+    ["30950000000000", "diners"],
     ["5018000000000000", "maestro"],
     ["6759649826438453", "maestro"],
+    ["6304000000000000", "maestro"],
+    ["5067000000000009", "elo"], // not Maestro
+    ["6500310000000000", "elo"], // inside Discover 65, the narrower range wins
+    ["5061000000000000007", "verve"], // not Maestro
+    ["6500020000000000", "verve"],
+    ["9792000000000003", "troy"],
+    ["9112000000000006", "belkart"],
+    ["8600000000000007", "uzcard"],
+    ["9860000000000000", "humo"],
     ["9999999999999999", "unknown"],
     ["", "unknown"],
   ])("%s -> %s", (digits, brand) => {
@@ -121,9 +136,93 @@ describe("validateCardNumber", () => {
     expect(validateCardNumber("").issue).toBe("empty");
     expect(validateCardNumber("   ").issue).toBe("empty");
     expect(validateCardNumber("abcd").issue).toBe("non-digits");
-    expect(validateCardNumber("x9999").issue).toBe("non-digits");
+    expect(validateCardNumber("abcd").ignored).toBe(4);
+    expect(validateCardNumber("x9999").ignored).toBe(1);
     // letters inside a recognisable number fall through to the brand checks
     expect(validateCardNumber("4111x").issue).toBe("bad-length");
+  });
+});
+
+describe("unrecognised networks", () => {
+  it("a Luhn-valid number with an unknown prefix is unrecognised, not invalid", () => {
+    // RuPay 60xx and Laser-free 63xx prefixes are not in the table
+    for (const n of [withCheckDigit("606985000000000"), withCheckDigit("639000000000000")]) {
+      const r = validateCardNumber(n);
+      expect(r.brand, n).toBe("unknown");
+      expect(r.luhnValid, n).toBe(true);
+      expect(r.status, n).toBe("unrecognised");
+      expect(r.issue, n).toBe("unknown-brand");
+      expect(r.valid, n).toBe(false);
+    }
+  });
+
+  it("recognises regional cards and validates them", () => {
+    for (const [n, brand] of [
+      ["6304000000000000", "maestro"],
+      ["9792000000000003", "troy"],
+      ["8600000000000007", "uzcard"],
+      ["30950000000000", "diners"],
+      ["9112000000000006", "belkart"],
+    ]) {
+      const r = validateCardNumber(n);
+      expect(r.luhnValid, n).toBe(true);
+      expect(r.brand, n).toBe(brand);
+      expect(r.status, n).toBe("valid");
+    }
+  });
+
+  it("an unknown prefix still fails on the checksum and on an impossible length", () => {
+    expect(validateCardNumber("9999999999999999").status).toBe("invalid");
+    expect(validateCardNumber("9999999999999999").issue).toBe("luhn");
+    expect(validateCardNumber(withCheckDigit("9999999999")).issue).toBe("bad-length");
+  });
+
+  it("UnionPay 622126-622925 is reported as accepted on Discover", () => {
+    const r = validateCardNumber(withCheckDigit("622202000000000000"));
+    expect(r.brand).toBe("unionpay");
+    expect(r.acceptedOn).toBe("discover");
+    expect(r.valid).toBe(true);
+    expect(validateCardNumber("6200000000000000").acceptedOn).toBe("");
+    expect(validateCardNumber("6221250000000000").acceptedOn).toBe("");
+  });
+
+  it("partial input names a brand only when one network can still match", () => {
+    expect(detectBrand("35")).toBe("jcb");
+    expect(detectBrand("3")).toBe("unknown");
+    expect(detectBrand("22")).toBe("unknown"); // Mir or Mastercard
+    expect(detectBrand("911")).toBe("belkart");
+  });
+});
+
+describe("input clean-up", () => {
+  it("converts full-width and other Unicode digits instead of dropping them", () => {
+    const r = validateCardNumber("４１１１１１１１１１１１１１１１");
+    expect(r.digits).toBe("4111111111111111");
+    expect(r.valid).toBe(true);
+    expect(r.ignored).toBe(0);
+    expect(validateCardNumber("٤١١١١١١١١١١١١١١١").digits).toBe("4111111111111111");
+    expect(validateCardNumber("𝟒𝟏𝟏𝟏").digits).toBe("4111");
+  });
+
+  it("counts dropped characters but not spaces, dashes or non-breaking spaces", () => {
+    expect(validateCardNumber("4111\u00a01111–1111-1111").ignored).toBe(0);
+    expect(validateCardNumber("4111.1111/1111").ignored).toBe(2);
+  });
+
+  it("caps the number at 19 digits and reports the cut", () => {
+    const r = validateCardNumber("4".repeat(640));
+    expect(r.digits).toHaveLength(19);
+    expect(r.truncated).toBe(621);
+    expect(validateCardNumber("4111111111111111").truncated).toBe(0);
+  });
+
+  it("groups 17-19 digit numbers 4-4-4-4-x", () => {
+    expect(validateCardNumber("4111111111111111110").formatted).toBe("4111 1111 1111 1111 110");
+    expect(validateCardNumber("6222020000000000000").formatted).toBe("6222 0200 0000 0000 000");
+    expect(validateCardNumber("30569309025904").formatted).toBe("3056 930902 5904");
+    expect(validateCardNumber(withCheckDigit("360000000000000")).formatted).toBe(
+      "3600 0000 0000 0008",
+    );
   });
 });
 
@@ -134,5 +233,19 @@ describe("brand metadata", () => {
     list[0].lengths.push(99);
     expect(getBrandInfo("visa").lengths).toEqual([13, 16, 19]);
     expect(getBrandInfo("unknown").label).toBe("Unknown");
+  });
+});
+
+describe("prefixesByFirstDigit", () => {
+  it("covers the first digits 2 and 6 with Mir, Mastercard, Discover, UnionPay and Maestro", () => {
+    const rows = prefixesByFirstDigit();
+    expect(rows.map((r) => r.digit)).toEqual(["2", "3", "4", "5", "6", "8", "9"]);
+    const two = rows.find((r) => r.digit === "2");
+    expect(two?.networks.map((n) => n.label)).toEqual(["Mastercard", "Mir"]);
+    expect(two?.networks.find((n) => n.brand === "mir")?.ranges).toEqual(["2200–2204"]);
+    const six = rows.find((r) => r.digit === "6")?.networks.map((n) => n.brand) ?? [];
+    for (const brand of ["discover", "unionpay", "maestro"]) expect(six).toContain(brand);
+    const nine = rows.find((r) => r.digit === "9")?.networks.map((n) => n.brand);
+    expect(nine).toEqual(["troy", "belkart", "humo"]);
   });
 });

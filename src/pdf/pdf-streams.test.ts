@@ -89,7 +89,8 @@ const WRITERS: Array<[string, Writer]> = [
   ],
   [
     "compress",
-    (data) => compressPdf(data, { quality: 0.5, maxDimension: 0 }, inflate, async () => null),
+    (data) =>
+      compressPdf(data, { quality: 0.5, maxDimension: 0 }, { inflate, recode: async () => null }),
   ],
 ];
 

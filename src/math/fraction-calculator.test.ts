@@ -5,7 +5,9 @@ import {
   describeSteps,
   localizeDecimal,
   parseFraction,
+  primeFactors,
   simplify,
+  simplifyFraction,
 } from "./fraction-calculator.js";
 
 describe("parseFraction", () => {
@@ -153,25 +155,50 @@ describe("input people type on phones and paste", () => {
 
 describe("decimal form", () => {
   it("shows a terminating decimal in full up to 12 places", () => {
-    expect(decimalExpansion(1n, 128n)).toEqual({ text: "0.0078125", exact: true });
-    expect(decimalExpansion(1n, 4096n)).toEqual({ text: "0.000244140625", exact: true });
-    expect(decimalExpansion(-9n, 4n)).toEqual({ text: "-2.25", exact: true });
-    expect(decimalExpansion(7n, 1n)).toEqual({ text: "7", exact: true });
+    const t = (text: string) => ({ text, exact: true, repeating: false });
+    expect(decimalExpansion(1n, 128n)).toEqual(t("0.0078125"));
+    expect(decimalExpansion(1n, 4096n)).toEqual(t("0.000244140625"));
+    expect(decimalExpansion(-9n, 4n)).toEqual(t("-2.25"));
+    expect(decimalExpansion(7n, 1n)).toEqual(t("7"));
+    // Not reduced on the way in: 6/8 is 3/4.
+    expect(decimalExpansion(6n, 8n)).toEqual(t("0.75"));
     const r = calculateFractions("1/128", "add", "0");
     expect(r.decimalText).toBe("0.0078125");
     expect(r.decimalExact).toBe(true);
   });
 
-  it("rounds repeating and over-long decimals to six places, half away from zero", () => {
-    expect(decimalExpansion(1n, 3n)).toEqual({ text: "0.333333", exact: false });
-    expect(decimalExpansion(-2n, 3n)).toEqual({ text: "-0.666667", exact: false });
-    expect(decimalExpansion(1n, 8192n)).toEqual({ text: "0.000122", exact: false });
-    expect(decimalExpansion(-1n, 3000000n)).toEqual({ text: "0", exact: false });
+  it("shows a repeating decimal exactly with the period in brackets", () => {
+    const r = (text: string) => ({ text, exact: true, repeating: true });
+    expect(decimalExpansion(1n, 3n)).toEqual(r("0.(3)"));
+    expect(decimalExpansion(-2n, 3n)).toEqual(r("-0.(6)"));
+    expect(decimalExpansion(1n, 6n)).toEqual(r("0.1(6)"));
+    expect(decimalExpansion(7n, 3n)).toEqual(r("2.(3)"));
+    expect(decimalExpansion(1n, 7n)).toEqual(r("0.(142857)"));
+    expect(decimalExpansion(5n, 12n)).toEqual(r("0.41(6)"));
+    expect(decimalExpansion(1n, 11n)).toEqual(r("0.(09)"));
+    // 1/17: a 16-digit period still fits.
+    expect(decimalExpansion(1n, 17n)).toEqual(r("0.(0588235294117647)"));
+    const res = calculateFractions("1/6", "add", "0");
+    expect(res.decimalText).toBe("0.1(6)");
+    expect(res.decimalExact).toBe(true);
+  });
+
+  it("rounds long periods and over-long decimals to six places, half away from zero", () => {
+    const a = (text: string) => ({ text, exact: false, repeating: false });
+    // 1/23 has a 22-digit period, over the 20-digit limit.
+    expect(decimalExpansion(1n, 23n)).toEqual(a("0.043478"));
+    expect(decimalExpansion(-2n, 97n)).toEqual(a("-0.020619"));
+    expect(decimalExpansion(1n, 8192n)).toEqual(a("0.000122"));
+    expect(decimalExpansion(-1n, 23000000n)).toEqual(a("0"));
+    // Six zeros and a one-digit period fit: shown exactly.
+    expect(decimalExpansion(-1n, 3000000n).text).toBe("-0.000000(3)");
   });
 
   it("localizes the separator and the grouping", () => {
     expect(localizeDecimal("-1234.5", "en")).toBe("-1,234.5");
     expect(localizeDecimal("1.125", "ru")).toBe("1,125");
+    expect(localizeDecimal("-1234.1(6)", "ru").replace(/\s/g, " ")).toBe("-1 234,1(6)");
+    expect(localizeDecimal("0.(3)", "en")).toBe("0.(3)");
     expect(localizeDecimal("12345.5", "ru").replace(/\s/g, " ")).toBe("12 345,5");
   });
 });
@@ -219,6 +246,7 @@ describe("working", () => {
       "Mixed number to an improper fraction: -2 1/3 = -(2 × 3 + 1)/3 = -7/3",
       "Dividing is multiplying by the reciprocal, -6/7: -7/3 ÷ (-7/6) = -7/3 × (-6/7)",
       "Multiply the numerators and the denominators: (-7/3) × (-6/7) = (-7 × (-6))/(3 × 7) = 42/21",
+      "Prime factors: 42 = 2 · 3 · 7; 21 = 3 · 7; GCD = 3 · 7 = 21",
       "Simplify by the GCD(42, 21) = 21: 42/21 = 2",
     ]);
   });
@@ -239,5 +267,111 @@ describe("working", () => {
       expect(simplified || lowest, `${a} ${op} ${b}: ${last}`).toBe(true);
       if (r.mixedText !== r.text) expect(lines.at(-1)).toContain(`= ${r.mixedText} (`);
     }
+  });
+});
+
+describe("repeating decimals on input", () => {
+  it("reads school notation with a point or a comma", () => {
+    expect(parseFraction("0.(3)")).toEqual({ numerator: 1, denominator: 3 });
+    expect(parseFraction("0,(3)", "ru")).toEqual({ numerator: 1, denominator: 3 });
+    expect(parseFraction("0,1(6)", "ru")).toEqual({ numerator: 1, denominator: 6 });
+    expect(parseFraction("2.(142857)")).toEqual({ numerator: 15, denominator: 7 });
+    expect(parseFraction("-1.2(3)")).toEqual({ numerator: -37, denominator: 30 });
+    expect(parseFraction(".(9)")).toEqual({ numerator: 1, denominator: 1 });
+    expect(parseFraction("0.( 3 )")).toEqual({ numerator: 1, denominator: 3 });
+  });
+
+  it("refuses an empty or too long period", () => {
+    for (const v of ["0.()", "0.(3", "0.3)", "(3)", "0.12345(67890)", "0.(3)(3)"]) {
+      expect(parseFraction(v), v).toBeNull();
+    }
+  });
+
+  it("calculates with them and shows the conversion", () => {
+    const r = calculateFractions("0.(3)", "add", "0.1(6)");
+    expect(r.text).toBe("1/2");
+    expect(r.kinds).toEqual(["repeating", "repeating"]);
+    expect(describeSteps(r.steps, "ru").slice(0, 2)).toEqual([
+      "Периодическую дробь записываем обыкновенной: 0,(3) = (3 - 0)/9 = 3/9 = 1/3",
+      "Периодическую дробь записываем обыкновенной: 0,1(6) = (16 - 1)/90 = 15/90 = 1/6",
+    ]);
+    const neg = calculateFractions("-2.(3)", "multiply", "3");
+    expect(neg.text).toBe("-7");
+    expect(describeSteps(neg.steps, "en")[0]).toBe(
+      "Repeating decimal to a fraction: -2.(3) = -(23 - 2)/9 = -21/9 = -7/3",
+    );
+  });
+});
+
+describe("simplifyFraction", () => {
+  it("reduces one fraction through its prime factors", () => {
+    const r = simplifyFraction("12/18");
+    expect(r).toMatchObject({ valid: true, text: "2/3", operands: ["12/18"], kinds: ["fraction"] });
+    expect(describeSteps(r.steps, "ru")).toEqual([
+      "Раскладываем на простые множители: 12 = 2 · 2 · 3; 18 = 2 · 3 · 3; НОД = 2 · 3 = 6",
+      "Сокращаем на НОД(12, 18) = 6: 12/18 = 2/3",
+    ]);
+    expect(describeSteps(simplifyFraction("6/9").steps, "en")[0]).toBe(
+      "Prime factors: 6 = 2 · 3; 9 = 3 · 3; GCD = 3",
+    );
+  });
+
+  it("gives the mixed number and the decimal of an improper fraction", () => {
+    const r = simplifyFraction("-42/8");
+    expect(r).toMatchObject({ text: "-21/4", mixedText: "-5 1/4", decimalText: "-5.25" });
+    expect(describeSteps(r.steps, "en")).toEqual([
+      "Prime factors: 42 = 2 · 3 · 7; 8 = 2 · 2 · 2; GCD = 2",
+      "Simplify by the GCD(-42, 8) = 2: -42/8 = -21/4",
+      "As a mixed number: -21/4 = -5 1/4 (21 ÷ 4 = 5 remainder 1)",
+    ]);
+  });
+
+  it("says when a fraction is already in lowest terms", () => {
+    const r = simplifyFraction("8/15");
+    expect(r.text).toBe("8/15");
+    expect(describeSteps(r.steps, "en")).toEqual([
+      "8/15 is already in lowest terms: GCD(8, 15) = 1",
+    ]);
+  });
+
+  it("turns decimals into a reduced fraction step by step", () => {
+    const r = simplifyFraction("0,75", "ru");
+    expect(r.text).toBe("3/4");
+    expect(describeSteps(r.steps, "ru")).toEqual([
+      "Десятичную дробь записываем обыкновенной: 0,75 = 75/100",
+      "Раскладываем на простые множители: 75 = 3 · 5 · 5; 100 = 2 · 2 · 5 · 5; НОД = 5 · 5 = 25",
+      "Сокращаем на НОД(75, 100) = 25: 75/100 = 3/4",
+    ]);
+    expect(simplifyFraction("0.(6)").text).toBe("2/3");
+    expect(simplifyFraction("1 4/6").mixedText).toBe("1 2/3");
+  });
+
+  it("factors only when both numbers are composite and small enough", () => {
+    // 5 is prime: the GCD is plain, no factor line.
+    expect(simplifyFraction("5/10").steps.map((s) => s.kind)).toEqual(["simplify"]);
+
+    expect(describeSteps(simplifyFraction("96/1024").steps, "en")[0]).toBe(
+      "Prime factors: 96 = 2⁵ · 3; 1024 = 2¹⁰; GCD = 2⁵ = 32",
+    );
+    const big = simplifyFraction("2000000000/4000000000");
+    expect(big.text).toBe("1/2");
+    expect(big.steps.map((s) => s.kind)).toEqual(["simplify"]);
+  });
+
+  it("reports errors like the two-fraction calculation", () => {
+    expect(simplifyFraction("").error).toBe("empty");
+    expect(simplifyFraction("5/0").error).toBe("zero-denominator");
+    expect(simplifyFraction("abc").error).toBe("bad-input");
+    expect(simplifyFraction("99999999999999999999/3").error).toBe("overflow");
+    expect(simplifyFraction("7")).toMatchObject({ valid: true, text: "7" });
+  });
+});
+
+describe("primeFactors", () => {
+  it("factors with repeats, smallest first", () => {
+    expect(primeFactors(1)).toEqual([]);
+    expect(primeFactors(97)).toEqual([97]);
+    expect(primeFactors(360)).toEqual([2, 2, 2, 3, 3, 5]);
+    expect(primeFactors(999999937)).toEqual([999999937]);
   });
 });

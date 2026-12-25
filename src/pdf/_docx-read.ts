@@ -6,6 +6,16 @@
  * All lengths are in points. Nothing here needs a DOM; inflating the ZIP parts is injected.
  */
 import { hasRtl } from "./_bidi.js";
+import {
+  linearAccent,
+  linearFence,
+  linearFrac,
+  linearGrid,
+  linearNary,
+  linearRoot,
+  linearRun,
+  linearScript,
+} from "./_math-linear.js";
 import { type XmlNode, child, childrenOf, find, findAll, parseXml } from "./_xml.js";
 
 export type Inflate = (data: Uint8Array) => Promise<Uint8Array>;
@@ -1437,34 +1447,64 @@ function readNested(ctx: Ctx, node: XmlNode): Block[] {
   return blocks;
 }
 
-/** An equation as one line of text: a fraction becomes (a)/(b), a power a^b. */
-function mathText(node: XmlNode): string {
+/**
+ * An equation as one line of text, in the notation of `_math-linear.ts` (the one PDF → Word
+ * writes a formula in): a fraction (a)/(b), a power a^b, a root √(a).
+ */
+export function mathText(node: XmlNode): string {
   const part = (name: string) => {
     const c = child(node, name);
     return c ? mathText(c) : "";
   };
-  const wrap = (s: string) => (s.length > 1 && /[\s+\-\u2212=]/.test(s) ? `(${s})` : s);
+  const prop = (pr: string, name: string) => child(child(node, pr), name)?.attrs["m:val"];
   switch (node.name) {
     case "m:t":
-      return node.text;
+      return linearRun(node.text);
     case "m:f":
-      return `${wrap(part("m:num"))}/${wrap(part("m:den"))}`;
+      return linearFrac(part("m:num"), part("m:den"), prop("m:fPr", "m:type") !== "noBar");
     case "m:sSup":
-      return `${part("m:e")}^${wrap(part("m:sup"))}`;
+      return linearScript(part("m:e"), "", part("m:sup"));
     case "m:sSub":
-      return `${part("m:e")}_${wrap(part("m:sub"))}`;
+      return linearScript(part("m:e"), part("m:sub"), "");
     case "m:sSubSup":
-      return `${part("m:e")}_${wrap(part("m:sub"))}^${wrap(part("m:sup"))}`;
+      return linearScript(part("m:e"), part("m:sub"), part("m:sup"));
+    case "m:limLow":
+      return linearScript(part("m:e"), part("m:lim"), "");
+    case "m:limUpp":
+      return linearScript(part("m:e"), "", part("m:lim"));
     case "m:rad":
-      return `\u221a(${part("m:e")})`;
+      return linearRoot(part("m:e"), part("m:deg"));
     case "m:d":
-      return `(${childrenOf(node, "m:e").map(mathText).join(", ")})`;
-    case "m:nary": {
-      const chr = child(child(node, "m:naryPr"), "m:chr")?.attrs["m:val"] ?? "\u222b";
-      const lo = part("m:sub");
-      const hi = part("m:sup");
-      return `${chr}${lo ? `_${wrap(lo)}` : ""}${hi ? `^${wrap(hi)}` : ""} ${part("m:e")}`;
-    }
+      return linearFence(
+        prop("m:dPr", "m:begChr") ?? "(",
+        prop("m:dPr", "m:endChr") ?? ")",
+        childrenOf(node, "m:e").map(mathText),
+      );
+    case "m:nary":
+      return linearNary(
+        prop("m:naryPr", "m:chr") ?? "∫",
+        part("m:sub"),
+        part("m:sup"),
+        part("m:e"),
+      );
+    case "m:func":
+      return `${part("m:fName")} ${part("m:e")}`;
+    case "m:acc":
+      return linearAccent(part("m:e"), prop("m:accPr", "m:chr") ?? "̂");
+    case "m:bar":
+      return linearAccent(part("m:e"), prop("m:barPr", "m:pos") === "top" ? "̅" : "̲");
+    case "m:m":
+      return linearGrid(childrenOf(node, "m:mr").map((r) => childrenOf(r, "m:e").map(mathText)));
+    case "m:eqArr":
+      // The lines of an equation array, one after another; Word's `#` sets the number that
+      // follows it at the right margin: two spaces before it.
+      return childrenOf(node, "m:e")
+        .map((e) =>
+          e.children
+            .map((c) => (c.name === "m:r" && mathText(c) === "#" ? "  " : mathText(c)))
+            .join(""),
+        )
+        .join(" ");
     default:
       return node.children.map(mathText).join("");
   }
