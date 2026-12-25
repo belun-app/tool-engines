@@ -227,6 +227,19 @@ function splitGroup(group: string, width: 8 | 16): number[] | null {
   return null;
 }
 
+/**
+ * True for a group of 0 and 1 only. A loop, not /^[01]+$/: on a run of millions of bits the
+ * regexp can exhaust V8's backtracking stack (seen under coverage and on a busy machine).
+ */
+function isBits(group: string): boolean {
+  if (group.length === 0) return false;
+  for (let i = 0; i < group.length; i++) {
+    const c = group.charCodeAt(i);
+    if (c !== 0x30 && c !== 0x31) return false;
+  }
+  return true;
+}
+
 /** Groups of a binary string: split on spaces, line breaks, commas, semicolons or pipes; 0b dropped. */
 function splitBinary(binary: string): string[] {
   return binary
@@ -266,7 +279,7 @@ export function binaryToText(
   let bitCount = 0;
   const width = groupWidth(encoding);
   for (const group of groups) {
-    if (!/^[01]+$/.test(group)) {
+    if (!isBits(group)) {
       issues.push({ kind: "not-binary", group });
       continue;
     }
@@ -643,7 +656,7 @@ export function suggestEncodings(
 ): EncodingSuggestion[] {
   // A sample is enough to tell encodings apart, and keeps a pasted megabyte responsive.
   const groups = sample(input);
-  if (groups.length === 0 || groups.some((g) => !/^[01]+$/.test(g))) return [];
+  if (groups.length === 0 || groups.some((g) => !isBits(g))) return [];
   const binary = groups.join(" ");
   const now = binaryToText(binary, { encoding: current });
   const nowValid = currentResult ? currentResult.isValid : now.isValid;
