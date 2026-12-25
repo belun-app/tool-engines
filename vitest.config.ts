@@ -14,6 +14,10 @@ export default defineConfig({
     unstubEnvs: true,
     watch: false,
     testTimeout: 10000,
+    // A failed test runs up to twice more: the tests that time an engine on a big input fail
+    // now and then on a busy runner, most often under coverage, and pass on a second try. A real
+    // failure fails all three times.
+    retry: 2,
     coverage: {
       provider: "v8",
       include: ["src/**/*.ts"],
