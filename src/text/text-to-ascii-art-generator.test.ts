@@ -42,16 +42,61 @@ const FIGLET_SLANT_HELLO = [
   "",
 ];
 
+// "Ty 42" in the five other FIGlet fonts, as pyfiglet 1.0.4 (a port of figlet.c) prints it
+// from the same .flf files, trailing blanks trimmed.
+const REFERENCE_TY42: Record<string, string[]> = {
+  lean: [
+    "",
+    "_/_/_/_/_/                _/  _/      _/_/",
+    "   _/      _/    _/      _/  _/    _/    _/",
+    "  _/      _/    _/      _/_/_/_/      _/",
+    " _/      _/    _/          _/      _/",
+    "_/        _/_/_/          _/    _/_/_/_/",
+    "             _/",
+    "        _/_/",
+  ],
+  script: [
+    " ______           __",
+    "(_) |        |  |/  )",
+    "    |        |__|_ /",
+    "  _ ||   |      | /",
+    " (_/  \\_/|/     |/___",
+    "        /|",
+    "        \\|",
+  ],
+  bubble: [
+    "  _   _     _   _",
+    " / \\ / \\   / \\ / \\",
+    "( T | y ) ( 4 | 2 )",
+    " \\_/ \\_/   \\_/ \\_/",
+  ],
+  digital: ["+-+-+ +-+-+", "|T|y| |4|2|", "+-+-+ +-+-+"],
+  smslant: [
+    " ______       ____ ___",
+    "/_  __/_ __  / / /|_  |",
+    " / / / // / /_  _/ __/",
+    "/_/  \\_, /   /_//____/",
+    "    /___/",
+  ],
+};
+
+const FIGLET_IDS = [
+  "standard",
+  "slant",
+  "big",
+  "small",
+  "lean",
+  "script",
+  "bubble",
+  "digital",
+  "smslant",
+];
+
 describe("font catalogue", () => {
-  it("lists four FIGlet fonts and Pixel with heights and capabilities", () => {
+  it("lists nine FIGlet fonts and Pixel with heights and capabilities", () => {
     expect(DEFAULT_FONT).toBe("standard");
-    expect(ASCII_ART_FONTS.map((f) => f.id)).toEqual([
-      "standard",
-      "slant",
-      "big",
-      "small",
-      "pixel",
-    ]);
+    expect(ASCII_ART_FONTS.map((f) => f.id)).toEqual([...FIGLET_IDS, "pixel"]);
+    expect(ASCII_ART_FONTS.find((f) => f.id === "smslant")?.name).toBe("Small Slant");
     const byId = Object.fromEntries(ASCII_ART_FONTS.map((f) => [f.id, f]));
     expect(byId.standard).toMatchObject({ height: 6, fillable: false, cyrillic: false });
     expect(byId.big.height).toBe(8);
@@ -72,8 +117,27 @@ describe("FIGlet fonts", () => {
     expect(generateAsciiArt("Hello World", { font: "slant" }).lines).toEqual(FIGLET_SLANT_HELLO);
   });
 
+  it("lays Lean, Script, Bubble, Digital and Small Slant out as figlet does", () => {
+    for (const [font, expected] of Object.entries(REFERENCE_TY42)) {
+      const r = generateAsciiArt("Ty 42", { font });
+      expect(r.font).toBe(font);
+      expect(r.lines).toEqual(expected);
+      expect(r.height).toBe(ASCII_ART_FONTS.find((f) => f.id === font)?.height);
+    }
+  });
+
+  it("never lets a font's hardblank mark into the output", () => {
+    let ascii = "";
+    for (let code = 32; code <= 126; code++) ascii += String.fromCharCode(code);
+    for (const font of FIGLET_IDS) {
+      const text = generateAsciiArt(ascii, { font }).text;
+      expect(text).not.toContain("¤");
+      expect(text).not.toContain("\x7f");
+    }
+  });
+
   it("does not fold lowercase into capitals", () => {
-    for (const font of ["standard", "slant", "big", "small", "pixel"]) {
+    for (const font of [...FIGLET_IDS, "pixel"]) {
       expect(generateAsciiArt("a", { font }).text).not.toBe(generateAsciiArt("A", { font }).text);
     }
   });
@@ -81,7 +145,7 @@ describe("FIGlet fonts", () => {
   it("draws the whole printable ASCII set, symbols included", () => {
     let ascii = "";
     for (let code = 33; code <= 126; code++) ascii += String.fromCharCode(code);
-    for (const font of ["standard", "slant", "big", "small"]) {
+    for (const font of FIGLET_IDS) {
       const r = generateAsciiArt(ascii, { font });
       expect(r.unsupported).toEqual([]);
     }
@@ -129,6 +193,7 @@ describe("Pixel font", () => {
       fontName: "Pixel",
       unsupported: [],
       truncated: false,
+      commentClash: "",
     });
   });
 
@@ -312,6 +377,42 @@ describe("layout", () => {
     const r = generateAsciiArt("The quick brown fox ".repeat(10), { font: "big", maxWidth: 80 });
     expect(r.width).toBeLessThanOrEqual(80);
     expect(performance.now() - started).toBeLessThan(2000);
+  });
+
+  it("wraps the banner in each comment style, blank rows without trailing spaces", () => {
+    const art = generateAsciiArt("Hi", { font: "small" }).lines;
+    expect(art.at(-1)).toBe("");
+    const slash = generateAsciiArt("Hi", { font: "small", comment: "slash" });
+    expect(slash.lines).toEqual(art.map((line) => `// ${line}`.trimEnd()));
+    expect(slash.lines.at(-1)).toBe("//");
+    expect(generateAsciiArt("Hi", { font: "small", comment: "hash" }).lines[1]).toBe(`# ${art[1]}`);
+    expect(generateAsciiArt("Hi", { font: "small", comment: "dash" }).lines[1]).toBe(
+      `-- ${art[1]}`,
+    );
+    const block = generateAsciiArt("Hi", { font: "small", comment: "block" });
+    expect(block.lines).toEqual(["/*", ...art.map((line) => ` * ${line}`.trimEnd()), " */"]);
+    expect(block.height).toBe(art.length + 2);
+    expect(block.width).toBe(Math.max(...block.lines.map((line) => line.length)));
+    const html = generateAsciiArt("Hi", { font: "small", comment: "html" });
+    expect(html.lines).toEqual(["<!--", ...art, "-->"]);
+    expect(html.commentClash).toBe("");
+  });
+
+  it("puts the comment outside the border", () => {
+    const r = generateAsciiArt("Hi", { font: "digital", border: "single", comment: "hash" });
+    expect(r.lines[0]).toMatch(/^# ┌─+┐$/);
+    expect(r.lines.at(-1)).toMatch(/^# └─+┘$/);
+  });
+
+  it("reports art that would close its own comment early", () => {
+    // Script draws "+}" with an arrow "-->" in its middle row.
+    const r = generateAsciiArt("+}", { font: "script", comment: "html" });
+    expect(r.lines.slice(1, -1).join("\n")).toContain("-->");
+    expect(r.commentClash).toBe("-->");
+    // The same art in line comments is safe, and so is a typed */ that Digital boxes apart.
+    expect(generateAsciiArt("+}", { font: "script", comment: "slash" }).commentClash).toBe("");
+    expect(generateAsciiArt("*/", { font: "digital", comment: "block" }).commentClash).toBe("");
+    expect(generateAsciiArt("+}", { font: "script" }).commentClash).toBe("");
   });
 
   it("expands tabs to two spaces", () => {

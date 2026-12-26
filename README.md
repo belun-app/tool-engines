@@ -6,7 +6,7 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 The logic behind [belun.app](https://belun.app/) — free browser tools that work on your files
-without uploading them. 315 TypeScript modules: a PDF reader and writer, a ZIP
+without uploading them. 317 TypeScript modules: a PDF reader and writer, a ZIP
 writer, EXIF removal, calculators, converters, text and developer utilities.
 
 - **No runtime dependencies.** Every module is plain TypeScript compiled to ES2022 modules,
@@ -16,7 +16,7 @@ writer, EXIF removal, calculators, converters, text and developer utilities.
   audio, reading files from an `<input>`) live in belun.app's UI layer and are not in this
   package; comments in the code call that layer "the mount".
 - **Tree-shakeable.** One subpath export per module, `"sideEffects": false`.
-- **Tested.** 229 test files, run on Node 20, 22, 24, 26 in CI, plus a
+- **Tested.** 232 test files, run on Node 20, 22, 24, 26 in CI, plus a
   check of the PDF outputs with `qpdf --check` and by re-opening them with pdf-lib.
 
 Two engines also ship as standalone packages with a smaller API of their own:
@@ -42,8 +42,8 @@ Every file in `dist/` is a standalone ES module with relative imports, so a CDN 
 
 ```html
 <script type="module">
-  import { arabicToRoman } from "https://cdn.jsdelivr.net/npm/@belun-app/tool-engines@0.4.0/dist/convert/roman-numeral-converter.js";
-  // or: import { arabicToRoman } from "https://esm.sh/@belun-app/tool-engines@0.4.0/convert/roman-numeral-converter";
+  import { arabicToRoman } from "https://cdn.jsdelivr.net/npm/@belun-app/tool-engines@0.5.0/dist/convert/roman-numeral-converter.js";
+  // or: import { arabicToRoman } from "https://esm.sh/@belun-app/tool-engines@0.5.0/convert/roman-numeral-converter";
   console.log(arabicToRoman(1999).roman); // "MCMXCIX"
 </script>
 ```
@@ -150,7 +150,7 @@ Every module runs in current browsers and in Node 20 or newer; none of them touc
 A few modules rely on standard globals:
 
 - **Web Crypto** (`crypto.getRandomValues`, `crypto.subtle`; browsers and Node 20+): `random`, `dev/hash-generator`, `dev/text-encryption`, `dev/uuid-generator`, `pdf/pdf-lib`, `utility/password-strength-checker`, `utility/text-to-speech`
-- **Intl.Segmenter** (browsers, Node 20+): `graphemes`, `dev/markdown-table-generator`, `pdf/docx-layout`, `utility/word-cloud-count`
+- **Intl.Segmenter** (browsers, Node 20+): `graphemes`, `dev/markdown-table-generator`, `pdf/docx-layout`, `text/word-frequency-counter`, `utility/word-cloud-count`
 
 Modules that generate random values use `crypto.getRandomValues` with rejection sampling (no modulo bias). Each takes an optional `rng` (see `random`) for seeded or reproducible output. Without an `rng` and without Web Crypto they report the code `no-secure-random`: in the result object where the module returns one, otherwise by throwing `SecureRandomUnavailableError`.
 
@@ -262,7 +262,7 @@ comment.
 - [`image/hevc`](src/image/_hevc.ts) — HEVC (H.265) still-picture decoder.
 - [`image/jpeg-encoder`](src/image/_jpeg-encoder.ts) — Baseline JPEG encoder (ITU-T T.81), fed row by row.
 - [`image/png-encoder`](src/image/_png-encoder.ts) — PNG writer pieces (ISO/IEC 15948), for images too large for one canvas.
-- [`image/exif-metadata-remover`](src/image/exif-metadata-remover.ts) — Remove metadata (EXIF, GPS, XMP, IPTC, comments, PNG text chunks) from a JPEG or PNG file without re-encoding the image data.
+- [`image/exif-metadata-remover`](src/image/exif-metadata-remover.ts) — Removes metadata from JPEG, PNG and WebP files without touching the compressed image data.
 - [`image/heic-to-jpg-converter`](src/image/heic-to-jpg-converter.ts) — HEIC / HEIF reader and decoder.
 - [`image/image-color-picker`](src/image/image-color-picker.ts) — Colour picking from image pixels: HEX, RGB, HSL, HSV and CMYK conversions, readable text colour on a swatch, and a dominant-colour palette by median cut.
 - [`image/image-watermark-tool`](src/image/image-watermark-tool.ts) — Geometry for stamping a text or logo watermark onto a photo.
@@ -277,7 +277,7 @@ comment.
 - [`text/en-words`](src/text/_en-words.ts) — English additions to the en_US Hunspell dictionary: words it leaves out (the list it is made from dates from 2020 and has few words of computing and of the network), and the…
 - [`text/essay-words`](src/text/_essay-words.ts) — The word count an essay is marked by: what most limits leave out (citations in the text, the reference list, appendices) is found in plain text, and every piece that was left…
 - [`text/exam-words`](src/text/_exam-words.ts) — Word count by the rules of the Russian school exams, ЕГЭ and ОГЭ, which differ from what a word processor counts.
-- [`text/figlet-fonts`](src/text/_figlet-fonts.ts) — Glyphs of four FIGlet fonts from the FIGlet distribution (github.com/cmatsuoka/figlet, BSD 3-Clause licence, see THIRD_PARTY_NOTICES.md).
+- [`text/figlet-fonts`](src/text/_figlet-fonts.ts) — Glyphs of nine FIGlet fonts from the FIGlet distribution (github.com/cmatsuoka/figlet, BSD 3-Clause licence, see THIRD_PARTY_NOTICES.md).
 - [`text/hunspell`](src/text/_hunspell.ts) — Reads Hunspell .aff/.dic dictionaries and checks words against them, with affix stripping instead of expanding every word form.
 - [`text/length-goal`](src/text/_length-goal.ts) — A length goal as people write it: "650" (no more than), "250-650", "250+" (at least), "2000 ±10%".
 - [`text/markdown-entities`](src/text/_markdown-entities.ts) — HTML character references for the Markdown converter: every HTML 4 named entity plus &apos;, and decimal / hexadecimal references.
@@ -303,23 +303,23 @@ comment.
 - [`text/ai-text-cleaner`](src/text/ai-text-cleaner.ts) — Cleans text pasted from AI chat tools: rewrites dashes and quotes, removes zero-width characters, odd spaces, Markdown bold markers and emoji, and tidies whitespace.
 - [`text/character-counter`](src/text/character-counter.ts) — Character statistics of a text: with and without spaces, user-perceived characters, letters by script, digits, spaces, lines, and SMS encoding and segments.
 - [`text/fancy-text-generator`](src/text/fancy-text-generator.ts) — Plain text -> Unicode "fancy" text.
-- [`text/find-and-replace-text`](src/text/find-and-replace-text.ts) — Find and replace in text by plain string or regular expression, with case-sensitive, whole-word, first-match-only and case-preserving options.
+- [`text/find-and-replace-text`](src/text/find-and-replace-text.ts) — Find and replace in text by plain string or regular expression, with case-sensitive, whole-word, first-match-only and case-preserving options, and a list mode that replaces…
 - [`text/grammar-checker`](src/text/grammar-checker.ts) — Rule-based checks for English text: repeated words, "a" versus "an" by the next word's sound, a lowercase pronoun "i", multiple spaces, and no space after punctuation.
 - [`text/lorem-ipsum-generator`](src/text/lorem-ipsum-generator.ts) — Placeholder text in Latin (lorem ipsum) or Russian («рыба»): an exact number of paragraphs, sentences, words, characters or list items, as plain text or HTML.
 - [`text/markdown-to-html`](src/text/markdown-to-html.ts) — Markdown to HTML: a CommonMark 0.31 parser (block structure by the reference two-phase algorithm: nested lists and quotes, lazy lines, setext and ATX headings, fenced and…
 - [`text/plagiarism-checker`](src/text/plagiarism-checker.ts) — Text-against-text comparison: which passages of one text appear word for word in the other.
 - [`text/readability-checker`](src/text/readability-checker.ts) — Readability of English or Russian text: Flesch Reading Ease and grade level (Oborneva's coefficients for Russian), the English grade formulas (Gunning Fog, SMOG, Coleman–Liau,…
-- [`text/remove-line-breaks`](src/text/remove-line-breaks.ts) — Removes line breaks from text, either all of them or only inside paragraphs, joining the lines with a chosen separator.
+- [`text/remove-line-breaks`](src/text/remove-line-breaks.ts) — Removes hard line breaks from text: all of them, or only inside paragraphs (a blank line ends a paragraph).
 - [`text/spell-checker`](src/text/spell-checker.ts) — Spell checking for English and Russian against Hunspell dictionaries that the caller supplies as text; no dictionary is bundled.
-- [`text/text-case-converter`](src/text/text-case-converter.ts) — Converts text to upper, lower, title, sentence, camel, Pascal, snake or kebab case.
+- [`text/text-case-converter`](src/text/text-case-converter.ts) — Changes the case of text.
 - [`text/text-diff`](src/text/text-diff.ts) — Line diff of two texts (Myers' O(ND) algorithm in linear space), with the changed words marked inside each pair of changed lines, line numbers on both sides, and options to…
-- [`text/text-line-sorter`](src/text/text-line-sorter.ts) — Sorts the lines of a text alphabetically, by length or numerically, or reverses them, with options for case, trimming, empty lines and duplicates.
-- [`text/text-repeater`](src/text/text-repeater.ts) — Repeats a text a given number of times with a separator, optional numbering and escape sequences, within a maximum count and output size.
+- [`text/text-line-sorter`](src/text/text-line-sorter.ts) — Sorts the lines of a text alphabetically (by the alphabet of a chosen language), in natural order (file2 before file10), by length, by the first number in each line, at random,…
+- [`text/text-repeater`](src/text/text-repeater.ts) — Repeats a text a given number of times, or until the result has an exact length, with a separator, optional numbering and escape sequences, within a maximum count and output size.
 - [`text/text-reverser`](src/text/text-reverser.ts) — Reverses text letter by letter, by word order, by line or within each word, mirrors it or turns it upside down (Latin and Cyrillic), reads such text back, and checks for…
 - [`text/text-to-ascii-art-generator`](src/text/text-to-ascii-art-generator.ts) — Text → ASCII art banners.
 - [`text/whitespace-remover`](src/text/whitespace-remover.ts) — Whitespace cleanup: collapses spaces, trims lines, removes or collapses empty lines, converts tabs, normalises Unicode spaces and fixes spacing around punctuation.
 - [`text/word-counter`](src/text/word-counter.ts) — Word, character, sentence and paragraph counts of a text, with reading and speaking time and progress towards a word target.
-- [`text/word-frequency-counter`](src/text/word-frequency-counter.ts) — Word frequency list of a text with counts and percentages, optional stop-word filtering, CSV export, and the "classic nausea" keyword-stuffing figure.
+- [`text/word-frequency-counter`](src/text/word-frequency-counter.ts) — Word and phrase frequency list of a text: counts and shares, an optional stop-word filter, word forms merged through a dictionary, CSV export, the share of function words… *Uses Intl.Segmenter.*
 - [`text/words-to-minutes-calculator`](src/text/words-to-minutes-calculator.ts) — Speaking time of a script from its word count at a slow, average or fast pace, or the number of words that fit a given time.
 
 ### Developer
@@ -350,12 +350,12 @@ comment.
 - [`dev/jwt-decoder`](src/dev/jwt-decoder.ts) — Decode a JSON Web Token without verifying its signature.
 - [`dev/markdown-table-generator`](src/dev/markdown-table-generator.ts) — Markdown table generation and parsing. *Uses Intl.Segmenter.*
 - [`dev/number-base-converter`](src/dev/number-base-converter.ts) — Reads a whole non-negative number written in `fromBase` and returns it in all four bases, exactly (BigInt), up to MAX_BITS bits.
-- [`dev/px-to-rem-converter`](src/dev/px-to-rem-converter.ts) — Convert a CSS length between px, rem, and em using the given root font size.
+- [`dev/px-to-rem-converter`](src/dev/px-to-rem-converter.ts) — One length in every unit.
 - [`dev/regex-tester`](src/dev/regex-tester.ts) — Runs a JavaScript regular expression against a text the way the browser does: lists the matches with their positions and every capture group (numbered and named, with…
 - [`dev/sql-formatter`](src/dev/sql-formatter.ts) — Client-side SQL formatter and minifier.
 - [`dev/text-encryption`](src/dev/text-encryption.ts) — Password-based text encryption using AES-256-GCM with PBKDF2-HMAC-SHA256 key derivation, built on the Web Crypto API. *Uses Web Crypto.*
 - [`dev/text-to-binary`](src/dev/text-to-binary.ts) — Converts text to binary and back.
-- [`dev/text-to-hex-converter`](src/dev/text-to-hex-converter.ts) — Encode text to space-separated, lowercase, two-digit UTF-8 hex bytes.
+- [`dev/text-to-hex-converter`](src/dev/text-to-hex-converter.ts) — Converts text to hexadecimal bytes and back.
 - [`dev/timestamp-converter`](src/dev/timestamp-converter.ts) — Unix timestamp ⇄ date.
 - [`dev/url-encoder`](src/dev/url-encoder.ts) — URL percent-encoding and decoding.
 - [`dev/uuid-generator`](src/dev/uuid-generator.ts) — UUIDs of version 4 (random) and version 7 (Unix time in milliseconds first, then random bits), as in RFC 9562, in batches of up to MAX_UUIDS, from cryptographically random bytes. *Uses Web Crypto.*
@@ -368,33 +368,34 @@ comment.
 - [`math/triangle-geometry`](src/math/_triangle-geometry.ts) — Points and lines of a solved triangle: what the drawing needs.
 - [`math/triangle-number`](src/math/_triangle-number.ts) — Lengths as they are written in a problem: 3.5, 3/4, 1 1/2, √2, 5√3, √3/2, 3 cm.
 - [`math/triangle-steps`](src/math/_triangle-steps.ts) — A written solution for a triangle: given / steps / answer, with the user's own numbers substituted into every formula.
+- [`math/work-calendar`](src/math/_work-calendar.ts) — Calendar dates as UTC midnights, and working days under three calendars:
 - [`math/age-calculator`](src/math/age-calculator.ts) — Age from a date of birth to a reference date, on calendar dates only (no time, no time zone).
 - [`math/aspect-ratio-calculator`](src/math/aspect-ratio-calculator.ts) — Aspect ratio arithmetic: reduces a width and height to a ratio, solves a missing dimension, names the closest standard format, reads a format typed as text ("16 на 9",…
 - [`math/bmi-calculator`](src/math/bmi-calculator.ts) — Body mass index from weight and height: the value, its adult class (WHO, or the lower thresholds NICE uses for people of Asian, Middle Eastern and Black family background), the…
 - [`math/body-fat-calculator`](src/math/body-fat-calculator.ts) — Body fat percentage by the US Navy tape method, with the Deurenberg BMI-based estimate for comparison and a category for the person's sex.
-- [`math/burn-rate-calculator`](src/math/burn-rate-calculator.ts) — Project cash runway from a balance, monthly revenue and monthly spend.
+- [`math/burn-rate-calculator`](src/math/burn-rate-calculator.ts) — Burn rate and cash runway: gross and net burn, months of runway, the month revenue catches up with spend, and what it takes to reach a target runway.
 - [`math/calorie-calculator`](src/math/calorie-calculator.ts) — Daily calorie needs of an adult: resting energy (BMR) by the Mifflin-St Jeor, revised Harris-Benedict or Katch-McArdle equation, daily needs (TDEE) for an activity level,…
 - [`math/compound-interest-calculator`](src/math/compound-interest-calculator.ts) — Calculate compound growth of an investment or savings balance.
 - [`math/date-calculator`](src/math/date-calculator.ts) — Adds or subtracts a years/months/weeks/days offset from a date.
-- [`math/days-between-dates-calculator`](src/math/days-between-dates-calculator.ts) — Days between two dates, also as weeks, months and years plus days, with the number of weekdays and weekend days.
-- [`math/discount-calculator`](src/math/discount-calculator.ts) — Sale price, discount amount, and savings for an original price and a percentage off.
+- [`math/days-between-dates-calculator`](src/math/days-between-dates-calculator.ts) — Days between two dates, also as weeks, months and years plus days, with the number of working days and days off under a holiday calendar (plain Mon–Fri week, US federal…
+- [`math/discount-calculator`](src/math/discount-calculator.ts) — Discount arithmetic: the sale price from a price and one or two percentages off, the percentage from an old and a new price, and the price before a discount from the sale price.
 - [`math/fraction-calculator`](src/math/fraction-calculator.ts) — Apply an arithmetic operation to two fraction strings.
 - [`math/gpa-calculator`](src/math/gpa-calculator.ts) — Grade point average from course grades and credit hours on the 4.0 or 4.3 scale, with honors and AP/IB weighting, cumulative GPA and US letter-grade conversions.
 - [`math/grade-calculator`](src/math/grade-calculator.ts) — Test grade from the number of questions and the number missed, with grading scales, an optional curve, a full grade chart and the score needed for each letter.
 - [`math/loan-calculator`](src/math/loan-calculator.ts) — Fixed-rate loan: annuity (equal payments) or differentiated (equal principal, declining payments), with optional extra payments that shorten the term or lower the payment.
 - [`math/mortgage-calculator`](src/math/mortgage-calculator.ts) — Fixed-rate mortgage from home price, down payment, rate and term: the loan schedule of `math/loan-calculator` (equal or declining payments, extra payments that shorten the term…
 - [`math/ovulation-calculator`](src/math/ovulation-calculator.ts) — Project ovulation and fertile windows forward from one known period date.
-- [`math/pace-calculator`](src/math/pace-calculator.ts) — Running pace calculator: solves for pace, time or distance from the other two, in kilometres or miles, with split times.
+- [`math/pace-calculator`](src/math/pace-calculator.ts) — Running pace calculator: solves for pace, time or distance from the other two, in kilometres or miles, with split times (even or negative split), finish times for the standard…
 - [`math/percentage-calculator`](src/math/percentage-calculator.ts) — Percentage calculations, the six tasks people search for:
 - [`math/pregnancy-due-date-calculator`](src/math/pregnancy-due-date-calculator.ts) — Estimate a due date and the current stage of a pregnancy.
 - [`math/salary-to-hourly-calculator`](src/math/salary-to-hourly-calculator.ts) — Converts pay between hourly, daily, weekly, biweekly, semi-monthly, monthly, quarterly and annual amounts, from hours and days worked per week and days off.
 - [`math/sales-tax-calculator`](src/math/sales-tax-calculator.ts) — Sales tax both ways: the tax and total from a pre-tax price and rate, or the pre-tax price and tax contained in a total.
-- [`math/scientific-calculator`](src/math/scientific-calculator.ts) — Evaluates calculator expressions with its own parser (no eval): arithmetic, percent, powers, factorials, constants, trigonometry in degrees or radians, logarithms and roots.
+- [`math/scientific-calculator`](src/math/scientific-calculator.ts) — Evaluates calculator expressions with its own parser (no eval): arithmetic, percent, powers, factorials, combinations, constants, trigonometry in degrees or radians, angles in…
 - [`math/sleep-calculator`](src/math/sleep-calculator.ts) — Sleep-cycle arithmetic.
 - [`math/square-footage-calculator`](src/math/square-footage-calculator.ts) — Square footage for rooms and plots: five shapes, mixed input units, a project total across any number of rooms, and a materials estimate with a waste allowance.
-- [`math/statistics-calculator`](src/math/statistics-calculator.ts) — Descriptive statistics of a list of numbers: count, sum, mean, median, mode, range, variance and standard deviation, quartiles, interquartile range and outliers.
+- [`math/statistics-calculator`](src/math/statistics-calculator.ts) — Descriptive statistics of a list of numbers: count, sum, mean, median, mode, range, variance and standard deviation, quartiles, interquartile range, outliers, standard error of…
 - [`math/time-card-calculator`](src/math/time-card-calculator.ts) — Weekly time card maths: punch pairs per day, unpaid breaks, punch rounding, and the two-tier overtime rule (daily threshold first, then weekly).
-- [`math/time-duration-calculator`](src/math/time-duration-calculator.ts) — Time arithmetic: the duration between two clock times, shifting a time by hours and minutes, and adding or subtracting durations such as 1:30 or 2h 15m.
+- [`math/time-duration-calculator`](src/math/time-duration-calculator.ts) — Time arithmetic: the duration between two clock times (on the same day, overnight or several days apart), shifting a time by hours and minutes, and adding or subtracting…
 - [`math/tip-calculator`](src/math/tip-calculator.ts) — Tip and total for a bill, split between people, with optional round-up and tipping on the amount before tax.
 - [`math/triangle`](src/math/triangle.ts) — Solves a triangle from three known sides and angles (SSS, SAS, ASA, AAS, or SSA with its ambiguous case), or a right triangle from two sides.
 
@@ -424,6 +425,7 @@ comment.
 - [`utility/barcode-draw`](src/utility/_barcode-draw.ts) — Draws an encoded barcode: bars and text on a grid of whole dots (screen pixels or printer dots), as SVG, with the print sizes GS1 asks for and an estimate of how a red-light…
 - [`utility/barcode-gs1`](src/utility/_barcode-gs1.ts) — GS1 numbers: check digits, the GTIN family (EAN, UPC, ISBN), prefixes, random-weight labels and GS1-128 element strings.
 - [`utility/barcode-tables`](src/utility/_barcode-tables.ts) — Bar patterns of the symbologies, as data.
+- [`utility/emoji-data`](src/utility/_emoji-data.ts) — The emoji catalogue of the emoji picker: every fully-qualified emoji of Unicode's emoji-test.txt 18.0 with the English and Russian names and keywords of the CLDR 49.1…
 - [`utility/password-dict`](src/utility/_password-dict.ts) — Built-in word lists for the password strength estimator, hand-picked and small enough to ship with the page.
 - [`utility/password-match`](src/utility/_password-match.ts) — Pattern matchers for the password strength estimator, after the zxcvbn model (Wheeler, USENIX Security 2016): every substring that looks like something an attacker would try…
 - [`utility/pomodoro-core`](src/utility/_pomodoro-core.ts) — Pomodoro timer state machine: phase lengths, the move from work to a short or long break after a set number of sessions, and a run that is settled from the system clock, so a…
@@ -453,14 +455,14 @@ comment.
 - [`utility/barcode-generator`](src/utility/barcode-generator.ts) — Encodes 14 barcode formats as bar patterns (Code 128, GS1-128, EAN, UPC, ISBN, ITF, Code 39, Code 93, Codabar, MSI, Pharmacode), checking lengths, characters and check digits.
 - [`utility/chess-clock`](src/utility/chess-clock.ts) — Chess clock engine — a pure, deterministic state machine.
 - [`utility/click-speed-test`](src/utility/click-speed-test.ts) — Click speed test scoring: clicks per second over a run and the speed tier it falls into.
-- [`utility/coin-flip`](src/utility/coin-flip.ts) — Fair coin flips and statistics (percentages, current streak) over a flip history.
+- [`utility/coin-flip`](src/utility/coin-flip.ts) — Fair coin flips: single flips, batches, best-of-N matches, a running tally that keeps the current and the longest run, and the exact chance of a run of a given length in n flips.
 - [`utility/dice-roller`](src/utility/dice-roller.ts) — Fair dice rolls (d4 to d20 or any number of sides) and statistics over a roll history.
-- [`utility/emoji-picker`](src/utility/emoji-picker.ts) — Searchable emoji catalogue with English and Russian names and keywords, grouped like the Unicode emoji list, with skin-tone variants.
+- [`utility/emoji-picker`](src/utility/emoji-picker.ts) — Searchable emoji catalogue: every fully-qualified emoji of the Unicode emoji list (without the skin-tone variants, which are applied on request), grouped as Unicode groups…
 - [`utility/password-strength-checker`](src/utility/password-strength-checker.ts) — Estimates how many guesses a password takes to crack, the way cracking tools actually work: common passwords and words first (with capitals, look-alike symbols, reversals,… *Uses Web Crypto.*
 - [`utility/pomodoro-timer`](src/utility/pomodoro-timer.ts) — Pomodoro timer engine: the state machine of a run (`_pomodoro-core.ts`), timetables and calendar files (`_pomodoro-plan.ts`), settings, tasks and the daily log…
 - [`utility/qr-code-generator`](src/utility/qr-code-generator.ts) — QR code encoder (ISO/IEC 18004), versions 1-40, error correction levels L, M, Q and H, byte mode with UTF-8 text.
 - [`utility/random-name-picker`](src/utility/random-name-picker.ts) — Fair random draws from a list of names: winners (no repeats), giveaway clean-up (one entry per person) and a Secret Santa draw with private per-person links.
-- [`utility/random-number-generator`](src/utility/random-number-generator.ts) — Random integers in an inclusive range, optionally unique and sorted, drawn without modulo bias over ranges up to 2^53 wide.
+- [`utility/random-number-generator`](src/utility/random-number-generator.ts) — Random numbers in an inclusive range: whole numbers or numbers with up to six decimal places, optionally unique, sorted and with some values or ranges excluded.
 - [`utility/random-password-generator`](src/utility/random-password-generator.ts) — Random passwords from selected character classes, drawn without modulo bias, with at least one character of every selected class, and an exact entropy estimate.
 - [`utility/speech-to-text`](src/utility/speech-to-text.ts) — Transcript assembly and formatting for the Speech to Text tool.
 - [`utility/spin-the-wheel`](src/utility/spin-the-wheel.ts) — Geometry, fair winner selection and share-link encoding for a spinning prize wheel.

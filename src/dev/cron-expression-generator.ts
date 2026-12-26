@@ -25,7 +25,7 @@ export interface CronResult {
   expression: string;
   /** Plain-language description of the schedule, in the requested language. */
   description: string;
-  /** Up to five upcoming run times, formatted in local time. Empty for @reboot. */
+  /** The upcoming run times (five unless `count` asks otherwise). Empty for @reboot. */
   nextRuns: string[];
   /** The same runs with the daylight-saving flag. */
   runs: CronRun[];
@@ -34,6 +34,13 @@ export interface CronResult {
    * fields, a date that never occurs, a run time skipped by the clock change.
    */
   notes: string[];
+  /**
+   * For a Quartz, Spring or AWS EventBridge expression: the crontab lines that run at the same
+   * times (two when the weekday numbers read differently in Quartz and Spring). Empty otherwise.
+   */
+  conversions: CronConversion[];
+  /** The IANA time zone the runs are computed in, empty for the browser's own zone. */
+  timeZone: string;
   /** The five raw fields, useful for a breakdown view. */
   fields: {
     minute: string;
@@ -299,6 +306,10 @@ interface Locale {
   reboot: string;
   errFieldCount: string;
   errDialect: string;
+  dialectHead(dialect: CronDialect): string;
+  dialectSeconds(second: string): string;
+  dialectConvert(two: boolean): string;
+  dialectBlock(block: DialectBlock): string;
   errToken(part: string, spec: FieldSpec): string;
   errStep(part: string, step: number, first: number, spec: FieldSpec): string;
   errValueStep(part: string, value: string, step: string, spec: FieldSpec): string;
@@ -306,7 +317,8 @@ interface Locale {
   noteDomStep(raw: string, values: number[], step: number): string;
   noteAnd(starField: "dom" | "dow"): string;
   noteNever: string;
-  noteSkipped(t: WallTime): string;
+  /** zone: the IANA name the runs are computed in, null for the browser's own zone. */
+  noteSkipped(t: WallTime, zone: string | null): string;
   noteRepeated(t: WallTime): string;
 }
 
@@ -456,6 +468,36 @@ const EN: Locale = {
   errFieldCount: "A cron expression needs exactly 5 fields: minute hour day month weekday.",
   errDialect:
     "This looks like a Quartz, Spring or AWS EventBridge expression: they have 6 or 7 fields (seconds, a year) and use ? L W #. Classic crontab has 5 fields (minute hour day month weekday) and writes * where those write ?.",
+  dialectHead: (dialect) =>
+    ({
+      aws: "This is an AWS EventBridge expression: minute hour day month weekday year, with ? in one of the day fields and Sunday counted as 1.",
+      quartz:
+        "This is a Quartz expression: seconds first, a year last, ? where crontab writes *, and Sunday counted as 1.",
+      "quartz-spring":
+        "This is a Quartz or Spring expression: a seconds field first, and ? where crontab writes *.",
+      spring:
+        "This is a Spring expression: a seconds field first, and weekdays counted from Sunday as 0, as in crontab.",
+      unknown: EN.errDialect,
+    })[dialect],
+  dialectSeconds: (second) => `Crontab starts jobs at second 0, not ${second}.`,
+  dialectConvert: (two) =>
+    two
+      ? "Quartz counts Sunday as 1 and Spring as 0, so the weekday numbers give two crontab lines:"
+      : "The same schedule in crontab:",
+  dialectBlock: (block) =>
+    block.type === "seconds"
+      ? `Crontab starts a job at most once a minute, so the seconds field "${block.value}" has no crontab line.`
+      : block.type === "year"
+        ? `Crontab has no year field, so a schedule limited to "${block.value}" has no crontab line.`
+        : block.type === "special"
+          ? "Crontab has no L, W or # (last day, nearest weekday, nth weekday of the month), so this schedule has no 5-field line."
+          : block.type === "weekday"
+            ? "Write * for ?, and check the weekday numbers: Quartz and AWS count Sunday as 1, crontab counts it as 0."
+            : block.type === "question"
+              ? `${block.scheduler} needs ? in exactly one of the two day fields (day of month, weekday), so it refuses this expression.`
+              : block.type === "both-days"
+                ? "Both day fields are set: Spring runs only on days that match both, crontab runs on days that match either, so no crontab line has the same days."
+                : "Converted to crontab, its fields do not make a valid line.",
   errToken: (part, spec) =>
     `Invalid value "${part}" in the ${EN_FIELD[spec.kind]} field. Allowed: ${EN_ALLOWED[spec.kind]}, *, lists (1,5), ranges (1-5) and steps (*/5).`,
   errStep: (part, step, first, spec) =>
@@ -477,8 +519,8 @@ const EN: Locale = {
     `The ${starField === "dom" ? "day-of-month" : "weekday"} field starts with *, so cron runs only on days that match both fields. Cron reads the two day fields with OR only when neither starts with *.`,
   noteNever:
     "This schedule never runs: none of the chosen days of the month exists in the chosen months.",
-  noteSkipped: (t) =>
-    `${timeOfDay(t.hour, t.minute)} does not exist on ${t.day} ${EN_MONTHS[t.month]} ${t.year} in your time zone: the clocks go forward. cronie runs a job set for the skipped time right after the change; other cron versions and schedulers may skip it.`,
+  noteSkipped: (t, zone) =>
+    `${timeOfDay(t.hour, t.minute)} does not exist on ${t.day} ${EN_MONTHS[t.month]} ${t.year} in ${zone ?? "your time zone"}: the clocks go forward. cronie runs a job set for the skipped time right after the change; other cron versions and schedulers may skip it.`,
   noteRepeated: (t) =>
     `On ${t.day} ${EN_MONTHS[t.month]} ${t.year} the clocks go back and the hour from ${timeOfDay(t.hour, 0)} happens twice: cron runs this job in both, because its minute or hour field starts with *.`,
 };
@@ -699,6 +741,37 @@ const RU: Locale = {
     "Cron-выражение должно содержать ровно 5 полей: минута час день месяц день_недели.",
   errDialect:
     "Похоже на выражение Quartz, Spring или AWS EventBridge: в них 6 или 7 полей (секунды, год) и символы ? L W #. В классическом crontab 5 полей (минута час день месяц день_недели), а вместо ? пишут *.",
+  dialectHead: (dialect) =>
+    ({
+      aws: "Это выражение AWS EventBridge: минута час день месяц день_недели год, ? в одном из полей дней, воскресенье — день 1.",
+      quartz:
+        "Это выражение Quartz: сначала секунды, в конце год, ? там, где в crontab пишут *, воскресенье — день 1.",
+      "quartz-spring":
+        "Это выражение Quartz или Spring: первое поле — секунды, а ? стоит там, где в crontab пишут *.",
+      spring:
+        "Это выражение Spring: первое поле — секунды, дни недели считаются с воскресенья = 0, как в crontab.",
+      unknown: RU.errDialect,
+    })[dialect],
+  dialectSeconds: (second) =>
+    `Crontab запускает задачи в начале минуты, а не на ${second}-й секунде.`,
+  dialectConvert: (two) =>
+    two
+      ? "Quartz считает воскресенье днём 1, а Spring — днём 0, поэтому номера дней недели дают две строки crontab:"
+      : "То же расписание в crontab:",
+  dialectBlock: (block) =>
+    block.type === "seconds"
+      ? `Crontab запускает задачу не чаще раза в минуту, поэтому у поля секунд «${block.value}» нет аналога в crontab.`
+      : block.type === "year"
+        ? `В crontab нет поля года, поэтому для расписания с годом «${block.value}» строки crontab нет.`
+        : block.type === "special"
+          ? "В crontab нет символов L, W и # (последний день месяца, ближайший будний день, n-й день недели месяца), поэтому строки из пяти полей для этого расписания нет."
+          : block.type === "weekday"
+            ? "Замените ? на * и проверьте номера дней недели: в Quartz и AWS воскресенье — день 1, в crontab — день 0."
+            : block.type === "question"
+              ? `${block.scheduler} требует ? ровно в одном из двух полей дней (число месяца, день недели), поэтому не примет это выражение.`
+              : block.type === "both-days"
+                ? "Заданы оба поля дней: Spring запускает задачу только в дни, которые подходят под оба поля, а crontab — в дни, которые подходят хотя бы под одно, поэтому строки crontab с теми же днями нет."
+                : "После перевода в crontab поля не дают допустимой строки.",
   errToken: (part, spec) =>
     `Недопустимое значение «${part}» в поле ${RU_FIELD_GEN[spec.kind]}. Допустимо: ${RU_ALLOWED[spec.kind]}, *, списки (1,5), диапазоны (1-5) и шаги (*/5).`,
   errStep: (part, step, first, spec) =>
@@ -733,8 +806,8 @@ const RU: Locale = {
   noteAnd: (starField) =>
     `Поле ${starField === "dom" ? "дня месяца" : "дня недели"} начинается с *, поэтому cron срабатывает только в дни, подходящие под оба поля. По правилу ИЛИ cron читает поля дней, только когда ни одно из них не начинается с *.`,
   noteNever: "Это расписание никогда не сработает: выбранных чисел нет в выбранных месяцах.",
-  noteSkipped: (t) =>
-    `Времени ${timeOfDay(t.hour, t.minute)} ${t.day} ${RU_MONTHS_GEN[t.month]} ${t.year} в вашем часовом поясе нет: часы переводят вперёд. cronie запускает задачу на пропущенное время сразу после перевода, другие версии cron и планировщики могут её пропустить.`,
+  noteSkipped: (t, zone) =>
+    `Времени ${timeOfDay(t.hour, t.minute)} ${t.day} ${RU_MONTHS_GEN[t.month]} ${t.year} ${zone ? `в часовом поясе ${zone}` : "в вашем часовом поясе"} нет: часы переводят вперёд. cronie запускает задачу на пропущенное время сразу после перевода, другие версии cron и планировщики могут её пропустить.`,
   noteRepeated: (t) =>
     `${t.day} ${RU_MONTHS_GEN[t.month]} ${t.year} часы переводят назад и час с ${timeOfDay(t.hour, 0)} повторяется: cron запустит задачу в оба раза, потому что поле минут или часов начинается с *.`,
 };
@@ -794,7 +867,72 @@ interface FoundRun {
   repeated: boolean;
 }
 
-function computeNextRuns(fields: FieldParse[], now: Date, count: number): FoundRun[] {
+/** A time zone as a function: minutes east of UTC at an instant. */
+type OffsetFn = (ms: number) => number;
+
+const DAY_MS = 86_400_000;
+const MINUTE_MS = 60_000;
+
+const localOffset: OffsetFn = (ms) => -new Date(ms).getTimezoneOffset();
+
+/**
+ * The offset function of an IANA time zone ("UTC", "Europe/Moscow"), or null when the
+ * runtime does not know the name.
+ */
+function zoneOffset(timeZone: string): OffsetFn | null {
+  if (/^(utc|etc\/utc|gmt|etc\/gmt)$/i.test(timeZone)) return () => 0;
+  let fmt: Intl.DateTimeFormat;
+  try {
+    fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "numeric",
+      day: "numeric",
+      hour: "numeric",
+      minute: "numeric",
+      second: "numeric",
+    });
+  } catch {
+    return null;
+  }
+  return (ms) => {
+    const p: Record<string, number> = {};
+    for (const part of fmt.formatToParts(new Date(ms))) {
+      if (part.type !== "literal") p[part.type] = Number(part.value);
+    }
+    const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour % 24, p.minute, p.second);
+    return Math.round((asUtc - Math.floor(ms / 1000) * 1000) / MINUTE_MS);
+  };
+}
+
+/** Whether a name is a time zone this runtime can compute runs in. */
+export function isKnownTimeZone(timeZone: string): boolean {
+  return zoneOffset(timeZone) !== null;
+}
+
+/**
+ * The first minute at which the zone's offset differs from the offset at `lo` (an instant
+ * before the clock change; `hi` is one after it).
+ */
+function clockChange(lo: number, hi: number, offset: OffsetFn): number {
+  const start = offset(lo);
+  let a = lo;
+  let b = hi;
+  while (b - a > MINUTE_MS) {
+    const mid = a + Math.floor((b - a) / (2 * MINUTE_MS)) * MINUTE_MS;
+    if (offset(mid) === start) a = mid;
+    else b = mid;
+  }
+  return b;
+}
+
+function computeNextRuns(
+  fields: FieldParse[],
+  now: Date,
+  count: number,
+  offset: OffsetFn,
+): FoundRun[] {
   const [minute, hour, dom, month, dow] = fields;
   const monthSet = new Set(month.values);
   const domSet = new Set(dom.values);
@@ -804,49 +942,71 @@ function computeNextRuns(fields: FieldParse[], now: Date, count: number): FoundR
   // change run right after it; minute or hour wildcards inside the gap simply do not run.
   const fixedTime = !minute.star && !hour.star;
 
-  const start = new Date(now.getTime());
-  start.setSeconds(0, 0);
-  start.setMinutes(start.getMinutes() + 1);
-  const startMs = start.getTime();
-  const y0 = start.getFullYear();
-  const m0 = start.getMonth();
-  const d0 = start.getDate();
+  const startMs = Math.floor(now.getTime() / MINUTE_MS) * MINUTE_MS + MINUTE_MS;
+  // The calendar date of the first minute in the zone; days are then counted in UTC arithmetic,
+  // which has no clock changes.
+  const first = new Date(startMs + offset(startMs) * MINUTE_MS);
+  const y0 = first.getUTCFullYear();
+  const m0 = first.getUTCMonth();
+  const d0 = first.getUTCDate();
 
   const runs: FoundRun[] = [];
   for (let i = 0; i < SEARCH_DAYS && runs.length < count; i++) {
-    // Noon is never skipped by a clock change, so the calendar date is always right.
-    const day = new Date(y0, m0, d0 + i, 12);
-    if (!monthSet.has(day.getMonth() + 1)) continue;
-    const domMatch = domSet.has(day.getDate());
-    const dowMatch = dowSet.has(day.getDay());
+    const dayUtc = Date.UTC(y0, m0, d0 + i);
+    const day = new Date(dayUtc);
+    if (!monthSet.has(day.getUTCMonth() + 1)) continue;
+    const domMatch = domSet.has(day.getUTCDate());
+    const dowMatch = dowSet.has(day.getUTCDay());
     if (or ? !(domMatch || dowMatch) : !(domMatch && dowMatch)) continue;
 
-    const year = day.getFullYear();
-    const mon = day.getMonth();
-    const date = day.getDate();
-    // A day with a clock change has a different UTC offset at its start and its end.
-    const offStart = new Date(year, mon, date, 0).getTimezoneOffset();
-    const offEnd = new Date(year, mon, date + 1, 0).getTimezoneOffset();
-    // Minutes the clocks go back (positive) on this day, 0 on other days.
-    const back = offEnd - offStart;
+    const year = day.getUTCFullYear();
+    const mon = day.getUTCMonth();
+    const date = day.getUTCDate();
+    const weekday = day.getUTCDay();
+    // The offsets a day before and a day after: equal on a day without a clock change, so every
+    // wall time maps to one instant. Otherwise each wall time is checked against both.
+    const before = offset(dayUtc - DAY_MS);
+    const after = offset(dayUtc + 2 * DAY_MS);
     const found: { ms: number; run: FoundRun }[] = [];
+    let jump: number | null = null;
     for (const h of hour.values) {
       for (const mi of minute.values) {
-        const t = new Date(year, mon, date, h, mi);
-        const skipped = t.getHours() !== h || t.getMinutes() !== mi || t.getDate() !== date;
-        if (skipped && !fixedTime) continue;
-        const wall = { year, month: mon, day: date, weekday: day.getDay(), hour: h, minute: mi };
-        found.push({ ms: t.getTime(), run: { wall, skipped, repeated: false } });
-        if (back > 0 && !fixedTime && !skipped) {
-          // The same wall time again after the clocks go back (Date picks the earlier one).
-          const again = new Date(t.getTime() + back * 60000);
-          if (again.getHours() === h && again.getMinutes() === mi && again.getDate() === date) {
-            found.push({ ms: again.getTime(), run: { wall, skipped: false, repeated: true } });
-          }
+        const wallMs = dayUtc + (h * 60 + mi) * MINUTE_MS;
+        const wall = { year, month: mon, day: date, weekday, hour: h, minute: mi };
+        if (before === after) {
+          found.push({
+            ms: wallMs - before * MINUTE_MS,
+            run: { wall, skipped: false, repeated: false },
+          });
+          continue;
+        }
+        // The instants at which the zone's clock shows this wall time: none in the hour skipped
+        // when the clocks go forward, two in the hour repeated when they go back.
+        const instants = [...new Set([before, after])]
+          .map((o) => wallMs - o * MINUTE_MS)
+          .filter((ms) => ms + offset(ms) * MINUTE_MS === wallMs)
+          .sort((a, b) => a - b);
+        if (instants.length === 0) {
+          if (!fixedTime) continue;
+          // Listed at the moment the clocks jump, as cronie runs it right after the change.
+          jump ??= clockChange(wallMs - after * MINUTE_MS, wallMs - before * MINUTE_MS, offset);
+          found.push({ ms: jump, run: { wall, skipped: true, repeated: false } });
+          continue;
+        }
+        found.push({ ms: instants[0], run: { wall, skipped: false, repeated: false } });
+        if (instants.length > 1 && !fixedTime) {
+          found.push({ ms: instants[1], run: { wall, skipped: false, repeated: true } });
         }
       }
     }
-    found.sort((a, b) => a.ms - b.ms);
+    // Skipped times share the moment of the jump: they come first there, in wall-clock order.
+    const wallOrder = (r: FoundRun) => r.wall.hour * 60 + r.wall.minute;
+    found.sort(
+      (a, b) =>
+        a.ms - b.ms ||
+        Number(b.run.skipped) - Number(a.run.skipped) ||
+        wallOrder(a.run) - wallOrder(b.run),
+    );
     for (const f of found) {
       if (f.ms < startMs) continue;
       runs.push(f.run);
@@ -857,12 +1017,225 @@ function computeNextRuns(fields: FieldParse[], now: Date, count: number): FoundR
 }
 
 // ---------------------------------------------------------------------------
+// Quartz, Spring and AWS EventBridge expressions
+// ---------------------------------------------------------------------------
+
+/**
+ * Which scheduler an expression with a seconds or a year field is written for. "quartz-spring":
+ * six fields that Quartz and Spring read the same way (no weekday numbers).
+ */
+export type CronDialect = "quartz" | "spring" | "quartz-spring" | "aws" | "unknown";
+
+export interface CronConversion {
+  /** Whose reading of the weekday numbers this line follows. */
+  reading: "quartz" | "spring" | "aws" | "any";
+  /** The same schedule as a 5-field crontab line. */
+  expression: string;
+}
+
+type DialectBlock =
+  | { type: "seconds"; value: string }
+  | { type: "year"; value: string }
+  | { type: "special" }
+  | { type: "weekday" }
+  /** Quartz and AWS EventBridge need ? in exactly one of the two day fields. */
+  | { type: "question"; scheduler: "Quartz" | "AWS EventBridge" }
+  /** Both day fields set: Spring needs both to match, crontab runs on either. */
+  | { type: "both-days" }
+  | { type: "invalid" };
+
+interface DialectAnalysis {
+  dialect: CronDialect;
+  conversions: CronConversion[];
+  /** Why there is no crontab line, when there is none. */
+  block: DialectBlock | null;
+  /** A single non-zero second ("15"): crontab starts at second 0 instead. */
+  seconds: string | null;
+}
+
+const FIELD_MAX = [59, 23, 31, 12];
+
+/** Month and weekday names, which contain L and W ("jul", "wed") but are not those symbols. */
+const NAMES = new RegExp(`\\b(?:${[...MONTH_ABBR, ...DOW_ABBR].join("|")})\\b`, "gi");
+
+/** "?" means "no value" in these dialects; "N/S" means "from N every S" (crontab: N-max/S). */
+function convertField(token: string, index: number): string {
+  if (token === "?") return "*";
+  return token
+    .split(",")
+    .map((item) => {
+      const m = item.match(/^([0-9]+)\/([0-9]+)$/);
+      if (!m) return item;
+      const min = SPECS[index].min;
+      return Number(m[1]) === min ? `*/${m[2]}` : `${m[1]}-${FIELD_MAX[index]}/${m[2]}`;
+    })
+    .join(",");
+}
+
+/**
+ * The weekday field in crontab numbers (Sunday 0). Quartz and AWS count Sunday as 1, so their
+ * numbers move down by one; Spring counts like crontab. Null when a value is out of range.
+ */
+function convertWeekday(token: string, shift: number): string | null {
+  if (token === "?" || token === "*") return "*";
+  const items: string[] = [];
+  for (const item of token.split(",")) {
+    // Spring numbers the full week 1-7 from Monday, so its */S starts on Monday; Quartz and
+    // AWS number it 1-7 from Sunday, which is crontab's */S.
+    const all = item.match(/^[*?]\/([0-9]+)$/);
+    if (all) {
+      items.push(shift ? `*/${all[1]}` : `1-7/${all[1]}`);
+      continue;
+    }
+    const m = item.match(/^([0-9]+)(?:-([0-9]+))?(?:\/([0-9]+))?$/);
+    if (!m) {
+      items.push(item);
+      continue;
+    }
+    const lo = shift ? 1 : 0;
+    const a = Number(m[1]);
+    const b = m[2] === undefined ? null : Number(m[2]);
+    if (a < lo || a > 7 || (b !== null && (b < lo || b > 7))) return null;
+    let out = String(a - shift);
+    if (b !== null) out += `-${b - shift}`;
+    else if (m[3] !== undefined) out += shift ? "-6" : "-7";
+    if (m[3] !== undefined) out += `/${m[3]}`;
+    items.push(out);
+  }
+  return items.join(",");
+}
+
+function isValidCrontab(fields: string[]): boolean {
+  return fields.length === 5 && fields.every((t, i) => !isError(parseField(t, SPECS[i])));
+}
+
+/** Quartz and AWS EventBridge accept an expression only with ? in exactly one day field. */
+function hasOneQuestion(dom: string, dow: string): boolean {
+  return (dom === "?") !== (dow === "?");
+}
+
+/**
+ * Reads an expression of the Quartz / Spring (seconds first, 6 or 7 fields) or the AWS
+ * EventBridge dialect (a year last, "cron(...)" around it) and finds the crontab line that runs
+ * at the same times, if there is one.
+ */
+function analyseDialect(text: string): DialectAnalysis {
+  const wrapped = text.match(/^cron\((.*)\)$/i);
+  const tokens = (wrapped ? wrapped[1] : text).trim().split(/\s+/);
+  const n = tokens.length;
+  const result: DialectAnalysis = {
+    dialect: "unknown",
+    conversions: [],
+    block: null,
+    seconds: null,
+  };
+
+  let core: string[];
+  let year: string | undefined;
+  let readings: { reading: CronConversion["reading"]; shift: number }[];
+  const aws =
+    n === 6 &&
+    (wrapped !== null || ((tokens[2] === "?" || tokens[4] === "?") && tokens[3] !== "?"));
+  if (aws) {
+    result.dialect = "aws";
+    core = tokens.slice(0, 5);
+    year = tokens[5];
+    readings = [{ reading: "aws", shift: 1 }];
+    if (!hasOneQuestion(core[2], core[4])) {
+      result.block = { type: "question", scheduler: "AWS EventBridge" };
+      return result;
+    }
+  } else if (n === 6 || n === 7) {
+    const second = tokens[0];
+    core = tokens.slice(1, 6);
+    year = tokens[6];
+    // Without ? in exactly one day field Quartz refuses the line; six fields are then Spring.
+    const quartz = hasOneQuestion(core[2], core[4]);
+    if (!/^[0-9]+$/.test(second) || Number(second) > 59) {
+      result.dialect = n === 7 ? "quartz" : quartz ? "quartz-spring" : "spring";
+      result.block = { type: "seconds", value: second };
+      return result;
+    }
+    if (second !== "0") result.seconds = second;
+    const numeric = /[0-9]/.test(core[4]);
+    if (n === 7) {
+      result.dialect = "quartz";
+      readings = [{ reading: "quartz", shift: 1 }];
+      if (!quartz) {
+        result.block = { type: "question", scheduler: "Quartz" };
+        return result;
+      }
+    } else if (!quartz) {
+      result.dialect = "spring";
+      readings = [{ reading: "spring", shift: 0 }];
+    } else if (!numeric) {
+      result.dialect = "quartz-spring";
+      readings = [{ reading: "any", shift: 0 }];
+    } else if (/(^|[^0-9])0([^0-9]|$)/.test(core[4])) {
+      // Quartz has no weekday 0, so a 0 means Spring.
+      result.dialect = "spring";
+      readings = [{ reading: "spring", shift: 0 }];
+    } else {
+      result.dialect = "quartz-spring";
+      readings = [
+        { reading: "quartz", shift: 1 },
+        { reading: "spring", shift: 0 },
+      ];
+    }
+  } else {
+    core = tokens;
+    readings = [{ reading: "any", shift: 0 }];
+    // Five fields with ? or L W #: the dialect cannot be told from them.
+    if (n !== 5) return result;
+    if (/[0-9]/.test(core[4]) && !/^[*?]$/.test(core[4])) {
+      result.block = { type: "weekday" };
+      return result;
+    }
+  }
+
+  if (year !== undefined && year !== "*" && year !== "?") {
+    result.block = { type: "year", value: year };
+    return result;
+  }
+  if (core.some((t) => /[LW#]/i.test(t.replace(NAMES, "")))) {
+    result.block = { type: "special" };
+    return result;
+  }
+  let bothDays = false;
+  for (const { reading, shift } of readings) {
+    const dow = convertWeekday(core[4], shift);
+    if (dow === null) continue;
+    const fields = [...core.slice(0, 4).map(convertField), dow];
+    if (!isValidCrontab(fields)) continue;
+    // Spring runs on days that match both day fields; crontab, when neither starts with *, on
+    // days that match either.
+    if (!fields[2].startsWith("*") && !fields[4].startsWith("*")) {
+      bothDays = true;
+      continue;
+    }
+    const expression = fields.join(" ");
+    if (!result.conversions.some((c) => c.expression === expression)) {
+      result.conversions.push({ reading, expression });
+    }
+  }
+  if (result.conversions.length === 0) {
+    result.block = bothDays ? { type: "both-days" } : { type: "invalid" };
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
 const EMPTY_FIELDS = { minute: "", hour: "", dayOfMonth: "", month: "", dayOfWeek: "" };
 
-function invalid(error: string, expression: string, fields = { ...EMPTY_FIELDS }): CronResult {
+function invalid(
+  error: string,
+  expression: string,
+  fields = { ...EMPTY_FIELDS },
+  conversions: CronConversion[] = [],
+): CronResult {
   return {
     valid: false,
     error,
@@ -871,8 +1244,33 @@ function invalid(error: string, expression: string, fields = { ...EMPTY_FIELDS }
     nextRuns: [],
     runs: [],
     notes: [],
+    conversions,
+    timeZone: "",
     fields,
   };
+}
+
+/** The error for an expression of another dialect, and its crontab lines if it has any. */
+function dialectError(text: string, loc: Locale, fields = { ...EMPTY_FIELDS }): CronResult {
+  const a = analyseDialect(text);
+  const parts = [loc.dialectHead(a.dialect)];
+  if (a.block) parts.push(loc.dialectBlock(a.block));
+  else if (a.conversions.length > 0) {
+    if (a.seconds) parts.push(loc.dialectSeconds(a.seconds));
+    parts.push(loc.dialectConvert(a.conversions.length > 1));
+  }
+  return invalid(parts.join(" "), text, fields, a.conversions);
+}
+
+export interface CronOptions {
+  /**
+   * IANA time zone for the run times ("UTC", "Europe/Moscow"). Empty or missing: the zone of
+   * the device. An unknown name falls back to the device zone and is reported as "" in
+   * `timeZone`.
+   */
+  timeZone?: string;
+  /** How many upcoming runs to list, 1-50; 0 or a value that is not a number gives 5. */
+  count?: number;
 }
 
 /**
@@ -886,11 +1284,16 @@ export function describeCron(
   expression: string,
   lang: CronLang = "en",
   now: Date = new Date(),
+  options: CronOptions = {},
 ): CronResult {
   const loc = lang === "ru" ? RU : EN;
   const trimmed = expression.trim().replace(/\s+/g, " ");
+  const zoneFn = options.timeZone ? zoneOffset(options.timeZone) : null;
+  const timeZone = zoneFn && options.timeZone ? options.timeZone : "";
+  const count = Math.min(50, Math.max(1, Math.floor(options.count ?? 5) || 5));
 
   if (!trimmed) return invalid("", "");
+  if (/^cron\(.*\)$/i.test(trimmed)) return dialectError(trimmed, loc);
 
   if (trimmed.toLowerCase() === "@reboot") {
     return {
@@ -901,13 +1304,15 @@ export function describeCron(
       nextRuns: [],
       runs: [],
       notes: [],
+      conversions: [],
+      timeZone,
       fields: { ...EMPTY_FIELDS },
     };
   }
 
   const normalized = MACROS[trimmed.toLowerCase()] ?? trimmed;
   const tokens = normalized.split(" ");
-  if (tokens.length === 6 || tokens.length === 7) return invalid(loc.errDialect, normalized);
+  if (tokens.length === 6 || tokens.length === 7) return dialectError(normalized, loc);
   if (tokens.length !== 5) return invalid(loc.errFieldCount, normalized);
 
   const fields = {
@@ -920,7 +1325,7 @@ export function describeCron(
 
   const parsed = tokens.map((t, i) => parseField(t, SPECS[i]));
   const errors = parsed.filter(isError);
-  if (errors.some((e) => e.type === "dialect")) return invalid(loc.errDialect, normalized, fields);
+  if (errors.some((e) => e.type === "dialect")) return dialectError(normalized, loc, fields);
   const err = errors[0];
   if (err?.type === "token") return invalid(loc.errToken(err.part, err.spec), normalized, fields);
   if (err?.type === "step") {
@@ -944,10 +1349,10 @@ export function describeCron(
   ]);
 
   const notes = scheduleNotes(f, loc);
-  const found = computeNextRuns(f, now, 5);
+  const found = computeNextRuns(f, now, count, zoneFn ?? localOffset);
   if (found.length === 0) notes.push(loc.noteNever);
   const firstSkipped = found.find((r) => r.skipped);
-  if (firstSkipped) notes.push(loc.noteSkipped(firstSkipped.wall));
+  if (firstSkipped) notes.push(loc.noteSkipped(firstSkipped.wall, timeZone || null));
   const firstRepeated = found.find((r) => r.repeated);
   if (firstRepeated) notes.push(loc.noteRepeated(firstRepeated.wall));
 
@@ -967,6 +1372,8 @@ export function describeCron(
     nextRuns: runs.map((r) => r.text),
     runs,
     notes,
+    conversions: [],
+    timeZone,
     fields,
   };
 }

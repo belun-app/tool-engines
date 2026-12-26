@@ -33,8 +33,12 @@ export interface Seg extends Box {
 }
 
 function makeSeg(words: Word[], row: Row): Seg {
-  const x0 = Math.min(...words.map((w) => w.x0));
-  const x1 = Math.max(...words.map((w) => w.x1));
+  let x0 = Number.POSITIVE_INFINITY;
+  let x1 = Number.NEGATIVE_INFINITY;
+  for (const w of words) {
+    x0 = Math.min(x0, w.x0);
+    x1 = Math.max(x1, w.x1);
+  }
   const y = median(words.map((w) => w.y));
   // The row may hold a heading of the next column: the piece is measured by itself.
   const size = words.length === row.words.length ? row.size : median(words.map((w) => w.size));

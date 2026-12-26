@@ -5,12 +5,16 @@
  */
 
 import { countSyllables } from "./_syllables.js";
-import { type SentenceRange, findSentences, tallyCharacters } from "./_text-stats.js";
+import { type SentenceRange, findSentences, tallyCharacters, trimMarks } from "./_text-stats.js";
 
 /** Below this many words the formulas say little: Flesch scored samples of 100 words. */
 export const MIN_WORDS = 30;
 /** A sentence longer than this is listed as one to split. */
 export const LONG_SENTENCE_WORDS = 25;
+/** How many different long words are returned, most frequent first. */
+export const HARD_WORDS_LISTED = 20;
+/** How many places in the text are kept for one long word. */
+const HARD_WORD_PLACES = 100;
 
 export type ReadabilityBand =
   | "very-easy"
@@ -63,6 +67,16 @@ export interface LongSentence {
   words: number;
 }
 
+export interface HardWord {
+  /** Lower case, or as written for a name: capitalised inside a sentence, never in lower case. */
+  word: string;
+  syllables: number;
+  /** Uses in the text, whatever the case. */
+  count: number;
+  /** Where the uses start (the first {@link HARD_WORD_PLACES}); each is `word.length` long. */
+  at: number[];
+}
+
 export interface ReadabilityResult {
   /** Words with at least one letter: "123" and "$5.99" are not words here. */
   words: number;
@@ -93,6 +107,13 @@ export interface ReadabilityResult {
   ari: number | null;
   /** Sentences of more than {@link LONG_SENTENCE_WORDS} words, in text order. */
   longSentences: LongSentence[];
+  /**
+   * The long words (see {@link longWordSyllables}), most used first, then longest; at most
+   * {@link HARD_WORDS_LISTED}.
+   */
+  hardWords: HardWord[];
+  /** How many different long words the text has. */
+  hardWordsDistinct: number;
 }
 
 /** The band of a Flesch Reading Ease score. */
@@ -123,6 +144,8 @@ const EMPTY: ReadabilityResult = {
   colemanLiau: null,
   ari: null,
   longSentences: [],
+  hardWords: [],
+  hardWordsDistinct: 0,
 };
 
 /** Ukrainian and Belarusian letters that Russian does not have. */
@@ -192,7 +215,7 @@ function countLetters(token: string): number {
 }
 
 export function checkReadability(text: string): ReadabilityResult {
-  if (!text.trim()) return { ...EMPTY, longSentences: [] };
+  if (!text.trim()) return { ...EMPTY, longSentences: [], hardWords: [] };
 
   const tally = tallyCharacters(text);
   const cyrillic = tally.cyrillic > tally.latin;
@@ -222,6 +245,11 @@ export function checkReadability(text: string): ReadabilityResult {
   let longWords = 0;
   /** Gunning's complex words: 3+ syllables, not names, compounds or "-es/-ed/-ing" forms. */
   let complexWords = 0;
+  /** Long words by their lower-case form. */
+  const hard = new Map<
+    string,
+    HardWord & { spelling: string; name: boolean; lower: boolean; first: number }
+  >();
   // Words repeat, so each spelling is worked out once.
   const seen = new Map<string, WordInfo | null>();
   const infoOf = (token: string): WordInfo | null => {
@@ -266,7 +294,36 @@ export function checkReadability(text: string): ReadabilityResult {
       perSentence[k]++;
       syllables += info.syllables;
       letters += info.letters;
-      if (info.syllables >= longWordSyllables) longWords++;
+      if (info.syllables >= longWordSyllables) {
+        longWords++;
+        const token = text.slice(i, j);
+        const bare = trimMarks(token);
+        const key = bare.toLowerCase();
+        const at = i + token.indexOf(bare);
+        // A capital at the start of a sentence says nothing; inside one it marks a name.
+        const name = info.capital && !first;
+        const entry = hard.get(key);
+        if (!entry) {
+          hard.set(key, {
+            word: key,
+            spelling: bare,
+            name,
+            lower: !info.capital,
+            syllables: info.syllables,
+            count: 1,
+            at: [at],
+            first: at,
+          });
+        } else {
+          entry.count++;
+          if (name && !entry.name) {
+            entry.name = true;
+            entry.spelling = bare;
+          }
+          if (!info.capital) entry.lower = true;
+          if (entry.at.length < HARD_WORD_PLACES) entry.at.push(at);
+        }
+      }
       // A capital inside a sentence is a name, which Gunning did not count.
       if (!cyrillic && info.complex && (first || !info.capital)) complexWords++;
     }
@@ -285,7 +342,7 @@ export function checkReadability(text: string): ReadabilityResult {
   }
 
   if (!words) {
-    return { ...EMPTY, language, longWordSyllables, longSentences: [] };
+    return { ...EMPTY, language, longWordSyllables, longSentences: [], hardWords: [] };
   }
 
   const avgWordsPerSentence = words / sentences;
@@ -304,6 +361,15 @@ export function checkReadability(text: string): ReadabilityResult {
     : 0.39 * avgWordsPerSentence + 11.8 * avgSyllablesPerWord - 15.59;
 
   const grade = (x: number) => round1(Math.max(0, x));
+  const hardWords = [...hard.values()]
+    .sort((a, b) => b.count - a.count || b.syllables - a.syllables || a.first - b.first)
+    .slice(0, HARD_WORDS_LISTED)
+    .map(({ word, spelling, name, lower, syllables, count, at }) => ({
+      word: name && !lower ? spelling : word,
+      syllables,
+      count,
+      at,
+    }));
   const band = getBand(fleschScore);
 
   return {
@@ -333,5 +399,7 @@ export function checkReadability(text: string): ReadabilityResult {
     // Senter and Smith (1967): letters per word and words per sentence.
     ari: cyrillic ? null : grade(4.71 * (letters / words) + 0.5 * avgWordsPerSentence - 21.43),
     longSentences,
+    hardWords,
+    hardWordsDistinct: hard.size,
   };
 }

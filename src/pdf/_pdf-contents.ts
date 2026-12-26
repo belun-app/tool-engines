@@ -1315,18 +1315,26 @@ function labelledKey(text: string): string {
   return squashed(text.normalize("NFKC").trim().replace(SECTION, ""));
 }
 
-/** The number of the label a text opens with when a stop or a colon follows it, in small letters. */
-function markedLabelOf(text: string): string | null {
-  const label = labelOf(text.normalize("NFKC").trim().replace(SECTION, ""));
-  return label?.marked ? label.number.toLowerCase() : null;
-}
-
-/** The number a text opens with, in small letters, without its last dot; null when it has none. */
-function sectionOf(text: string): string | null {
+/**
+ * The keys of a text as entries and paragraphs are compared (`Read`), its normal form, its number
+ * and its label read once: `titleKey`, `labelledKey`; the number it opens with in small letters
+ * without its last dot, else its label's, else null (`section`); and the number of its label when
+ * a stop or a colon follows it, in small letters (`label`).
+ */
+function keysOf(text: string): Pick<Read, "key" | "labelled" | "section" | "label"> {
   const t = text.normalize("NFKC").trim();
+  const bare = t.replace(SECTION, "");
+  const label = labelOf(bare);
   const section = SECTION.exec(t);
-  if (section) return section[0].trim().replace(/\.$/u, "").toLowerCase();
-  return labelOf(t)?.number.toLowerCase() ?? null;
+  return {
+    key: squashed(bare.slice(label?.length ?? 0)),
+    labelled: squashed(bare),
+    // Without a number `bare` is `t`: its label is the text's.
+    section: section
+      ? section[0].trim().replace(/\.$/u, "").toLowerCase()
+      : (label?.number.toLowerCase() ?? null),
+    label: label?.marked ? label.number.toLowerCase() : null,
+  };
 }
 
 function distance(a: string, b: string): number {
@@ -1360,7 +1368,7 @@ interface Title {
   section: string | null;
   /** It opens with a caption's lead (`Figure 3.`). */
   caption: boolean;
-  /** `markedLabelOf`. */
+  /** The number of its label when a stop or a colon follows it (`keysOf`). */
   label: string | null;
 }
 
@@ -1417,7 +1425,7 @@ interface Read {
   key: string;
   labelled: string;
   section: string | null;
-  /** `markedLabelOf`. */
+  /** The number of its label when a stop or a colon follows it (`keysOf`). */
   label: string | null;
 }
 
@@ -1478,13 +1486,7 @@ export function confirmContents(
   for (const { p, page } of others) {
     const text = paraText(p);
     if (!text.trim()) continue;
-    read.set(p, {
-      text,
-      key: titleKey(text),
-      labelled: labelledKey(text),
-      section: sectionOf(text),
-      label: markedLabelOf(text),
-    });
+    read.set(p, { text, ...keysOf(text) });
     const paras = byPage.get(page);
     if (paras) paras.push(p);
     else byPage.set(page, [p]);
@@ -1557,9 +1559,7 @@ export function confirmContents(
           j++
         ) {
           text += `\n${readOf(paras[j]).text}`;
-          key = titleKey(text);
-          labelled = labelledKey(text);
-          section = sectionOf(text);
+          ({ key, labelled, section } = keysOf(text));
         }
         // Two heads of one name (`4.6.1. Countermeasures`, `4.7.1. Countermeasures`) are told
         // apart by their numbers when both print one.
@@ -1591,12 +1591,13 @@ export function confirmContents(
     // the commonest offset gives, where none of them holds the title.
     const pages = to !== null ? [to] : (printed.get(`${kind}:${ref.value}`) ?? []);
     const shifted = ref.value + offset;
+    const { key, labelled, section, label } = keysOf(toc.title);
     const title: Title = {
-      key: titleKey(toc.title),
-      labelled: labelledKey(toc.title),
-      section: sectionOf(toc.title),
+      key,
+      labelled,
+      section,
       caption: CAPTION_RE.test(toc.title.trimStart()),
-      label: markedLabelOf(toc.title),
+      label,
     };
     const from = near;
     const order =

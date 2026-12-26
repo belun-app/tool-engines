@@ -64,8 +64,9 @@ function textCompare(locale?: string | string[]): (a: string, b: string) => numb
 
 const WORD_RE = /[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu;
 
+/** Lower-cased words; a typographic apostrophe (’ ʼ) is read as ', so don’t = don't. */
 function tokenize(text: string): string[] {
-  const matches = text.toLowerCase().match(WORD_RE);
+  const matches = text.toLowerCase().replace(/[’ʼ]/g, "'").match(WORD_RE);
   return matches ?? [];
 }
 

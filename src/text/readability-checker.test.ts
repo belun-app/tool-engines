@@ -113,7 +113,7 @@ describe("checkReadability", () => {
     expect(r.gradeLevel).toBe(0);
   });
 
-  // Regression (N3/N5): "Hello" got 36.6 "Difficult", a list 0 "Very Difficult", numbers 100.
+  // "Hello" used to get 36.6 "Difficult", a list 0 "Very Difficult", numbers 100.
   it("gives no verdict below 30 words and does not count numbers as words", () => {
     expect(checkReadability("Hello").tooShort).toBe(true);
     const digits = checkReadability("123 456 789.");
@@ -190,12 +190,50 @@ describe("checkReadability", () => {
     expect(r.longWords).toBe(3);
   });
 
-  // Regression (N4/N8): і, ї, є were not vowels, the Ukrainian sample had 13 syllables.
+  // і, ї, є used to be skipped as vowels: the Ukrainian sample had 13 syllables.
   it("counts Ukrainian vowels and marks Ukrainian text as approximate", () => {
     const r = checkReadability("Привіт, як справи? Це український текст для перевірки.");
     expect(r.syllables).toBe(16);
     expect(r.language).toBe("cyrillic");
     expect(checkReadability("Мама мыла раму.").language).toBe("ru");
+  });
+
+  it("lists the long words, most used first, with where they are", () => {
+    const text =
+      "Usually the committee met. The committee usually voted. Remarkably, Maria agreed. The committee left.";
+    const r = checkReadability(text);
+    expect(r.hardWords.map((w) => [w.word, w.count, w.syllables])).toEqual([
+      ["committee", 3, 3],
+      ["usually", 2, 4],
+      ["remarkably", 1, 4],
+      ["Maria", 1, 3],
+    ]);
+    expect(r.hardWordsDistinct).toBe(4);
+    const usually = r.hardWords[1];
+    // The first use is capitalised, the second is not: shown in lower case.
+    expect(usually.at.map((at) => text.slice(at, at + usually.word.length))).toEqual([
+      "Usually",
+      "usually",
+    ]);
+    // Marks around a word are not part of it.
+    const [remarkably] = r.hardWords.filter((w) => w.word === "remarkably");
+    expect(text.slice(remarkably.at[0], remarkably.at[0] + 10)).toBe("Remarkably");
+    expect(checkReadability("").hardWords).toEqual([]);
+  });
+
+  it("counts Russian long words from 4 syllables and caps the list", () => {
+    const r = checkReadability("Удивительная история. История удивительная, история!");
+    expect(r.hardWords.map((w) => [w.word, w.count])).toEqual([
+      ["история", 3],
+      ["удивительная", 2],
+    ]);
+    const many = Array.from({ length: 30 }, (_, i) => `beautiful${"a".repeat(i)}`).join(" ");
+    const capped = checkReadability(many);
+    expect(capped.hardWordsDistinct).toBe(30);
+    expect(capped.hardWords).toHaveLength(20);
+    const repeated = checkReadability("beautiful ".repeat(150));
+    expect(repeated.hardWords[0].count).toBe(150);
+    expect(repeated.hardWords[0].at).toHaveLength(100);
   });
 
   it("stays fast on a large text", () => {

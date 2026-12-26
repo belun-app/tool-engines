@@ -5,7 +5,7 @@ A few modules contain data, or follow rules, that come from third parties. Their
 
 | Module | What is reused | Licence |
 | --- | --- | --- |
-| `text/text-to-ascii-art-generator` | Glyphs of the FIGlet fonts `standard.flf`, `slant.flf`, `big.flf` and `small.flf` (printable ASCII and Latin-1 letters), and FIGlet's horizontal smushing rules from `figlet.c` | [BSD 3-Clause](#figlet-fonts-standard-slant-big-small-and-figletc) |
+| `text/text-to-ascii-art-generator` | Glyphs of the FIGlet fonts `standard.flf`, `slant.flf`, `big.flf`, `small.flf`, `lean.flf`, `script.flf`, `bubble.flf`, `digital.flf` and `smslant.flf` (printable ASCII and Latin-1 letters), and FIGlet's horizontal smushing rules from `figlet.c` | [BSD 3-Clause](#figlet-fonts-and-figletc) |
 | `pdf/_pdf-lib` | Advance widths (code points 32–126) of Helvetica, Helvetica-Bold, Times-Roman, Times-Bold, Times-Italic, Times-BoldItalic and Courier, and the widths of the WinAnsi typographic characters in Helvetica and Times-Roman, from the Adobe Core 14 AFM files | [Adobe AFM notice](#adobe-core-14-afm-font-metrics) |
 | `pdf/pdf-to-jpg` | Advance widths (code points 32–126) of Helvetica and Times-Roman from the Adobe Core 14 AFM files | [Adobe AFM notice](#adobe-core-14-afm-font-metrics) |
 | `pdf/_pdf-contents` | The rules, not the code, of OpenDataLoader PDF's `TableOfContentsProcessor.java` (at commit `f4993de3`): a contents item is a line that ends in a page number with text before it, the numbers of one list end at one right edge within 0.3 of their size, and the lines between two items belong to the item after them | [Apache License 2.0](#opendataloader-pdf) |
@@ -30,7 +30,7 @@ A few modules contain data, or follow rules, that come from third parties. Their
 | `pdf/_pdf-lattice` | The rules, not the code, of Camelot's hybrid parser (`camelot/parsers/hybrid.py` at commit `cc60ee97`): the aligned rows (a line that fills two columns or more), a line of one column goes on in the row above, and the rows of rules trusted from 0.55 of the aligned rows | [MIT](#camelot) |
 | `pdf/_pdf-lattice` | The rule, not the code, of pdfplumber's alignment edges (`pdfplumber/table.py` `words_to_edges_v` at commit `af4c1b14`): words whose left or right edges lie within 1 pt stand on one edge of a column | [MIT](#pdfplumber) |
 | `seo/serp-snippet-preview` | Advance widths of Liberation Sans Regular (an Arial-compatible font) for printable ASCII, Cyrillic U+0401, U+0410–U+044F and U+0451, and 16 punctuation marks, read from the font's `hmtx` table and scaled to 1/1000 em. The ASCII widths are identical to Helvetica's in the Adobe Core 14 AFM files. | [SIL Open Font License 1.1](#liberation-sans-font-metrics) |
-| `utility/emoji-picker` | Emoji sequences and English short names, which follow the Unicode emoji data and CLDR | [Unicode License v3](#unicode-data-files) |
+| `utility/emoji-picker` | The emoji catalogue `_emoji-data.ts`: every fully-qualified emoji of the Unicode `emoji-test.txt` 18.0 with its group and version, and the English and Russian names and keywords of the CLDR 49.1 annotations (`common/annotations` and `common/annotationsDerived`), built by `scripts/build-emoji-data.mjs` | [Unicode License v3](#unicode-data-files) |
 
 Not included in the package, used only by the test suite (installed as dev dependencies):
 the Hunspell dictionaries `dictionary-en` (SCOWL, MIT AND BSD) and `dictionary-ru`
@@ -41,8 +41,9 @@ the Hunspell dictionaries `dictionary-en` (SCOWL, MIT AND BSD) and `dictionary-r
 These data sets are listed for transparency. They are original work of this package (MIT)
 or uncopyrightable facts; no third-party file was copied.
 
-- `utility/emoji-picker`: the Russian names and the English and Russian search keywords
-  were written for this package. They are not the CLDR Russian annotations.
+- `utility/emoji-picker`: the extra search words added to the CLDR keywords (slang,
+  emoticons, Russian everyday words) and the Russian names of the two emoji CLDR 49.1 does
+  not name were written for this package (`scripts/emoji-extra-keywords.tsv`).
 - `utility/typing-speed-test`: the 200 English words follow the order of Edward Fry's
   "Instant Words" frequency list of common English words; the first ~150 Russian words
   follow the lemma frequency ranking of the Russian National Corpus (Lyashevskaya and
@@ -56,12 +57,21 @@ or uncopyrightable facts; no third-party file was copied.
   digits and punctuation follow the common 5×7 dot-matrix character shapes (as in the Hitachi
   HD44780 LCD character set) and were drawn by hand as `#`/`.` rows; the Cyrillic letters were
   drawn for this package.
+- `pdf/_pdf-font-decode`: the family names Word knows Chinese, Japanese and Korean fonts by
+  (MingLiU, SimSun, MS Mincho, Malgun Gothic, Noto Sans CJK JP, Kozuka Mincho Pro R and so on),
+  matched to the fonts' PostScript names and to their own names in Chinese, Japanese and
+  Korean, are facts taken from the font lists that Microsoft (the fonts of Windows and Office),
+  Adobe (Acrobat's Asian fonts, Source Han, Kozuka), Google (Noto CJK), Apple (macOS) and Naver
+  (Nanum) publish. `pdf/_pdf-blocks`: the line heights of `CJK_LINE_HEIGHTS` (ascender,
+  descender and line gap of the font's `hhea` table) and the advances of `FIXED_ADVANCE_EM` (its
+  `hmtx` table) are numbers read from the fonts. `pdf/_pdf-tags`: the PDFDocEncoding table is
+  the one in annex D of ISO 32000-1.
 
 Published formulas, constants and format tables (Flesch and Oborneva readability,
 Mifflin-St Jeor, US Navy body fat, GS1 check digits, ISO/IEC 18004 QR
 code tables, CRC-32, the PDF and ZIP specifications, and so on) are not listed here.
 
-## FIGlet fonts (standard, slant, big, small) and figlet.c
+## FIGlet fonts and figlet.c
 
 ```
 Copyright (C) 1991, 1993, 1994 Glenn Chappell and Ian Chai

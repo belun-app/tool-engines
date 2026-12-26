@@ -8,7 +8,7 @@
 
 import { type ArabicLetters, foldPresentationForms } from "./_pdf-arabic.js";
 import { readLines } from "./_pdf-bidi.js";
-import { symbolWordFont, wordFamily } from "./_pdf-font-decode.js";
+import { cjkFamily, symbolWordFont, wordFamily } from "./_pdf-font-decode.js";
 import {
   BASELINE_TOLERANCE_EM,
   type Box,
@@ -71,6 +71,11 @@ export interface TextStyle {
   strike: boolean;
   vert: "" | "superscript" | "subscript";
   link: string;
+  /**
+   * The family Word sets the run's Chinese, Japanese and Korean characters in (`w:eastAsia`):
+   * that of the CJK font the PDF draws them in (`cjkFamily`); absent for any other font.
+   */
+  eastAsia?: string;
 }
 
 export interface Glyph {
@@ -343,6 +348,18 @@ function wordFontNameOf(baseFont: string, family: string): string {
   fontNames.set(family, names);
   fontNamesKept++;
   return name;
+}
+
+/** The CJK family of each base font (`cjkFamily`), read once; started again past FONT_NAMES_KEPT. */
+const eastAsiaNames = new Map<string, string | null>();
+
+function eastAsiaOf(baseFont: string): string | null {
+  const known = eastAsiaNames.get(baseFont);
+  if (known !== undefined) return known;
+  if (eastAsiaNames.size >= FONT_NAMES_KEPT) eastAsiaNames.clear();
+  const family = cjkFamily(baseFont);
+  eastAsiaNames.set(baseFont, family);
+  return family;
 }
 
 /**
@@ -826,6 +843,8 @@ function readOps(page: RenderedPage, tags: PageTags | undefined, textClip: boole
           vert: "",
           link: "",
         };
+        const eastAsia = eastAsiaOf(op.fontName ?? "");
+        if (eastAsia !== null) style.eastAsia = eastAsia;
         const mono = op.mono === true;
         const symbol = symbolWordFont(op.fontName) !== null;
         const upright = Math.abs(angle) < 0.035;

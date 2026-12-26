@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  MAX_LUHN_DIGITS,
+  checkLuhnNumber,
   detectBrand,
   formatCardNumber,
   getBrandInfo,
   listBrands,
+  luhnBreakdown,
   luhnCheck,
+  luhnCheckDigit,
   prefixesByFirstDigit,
   validateCardNumber,
 } from "./credit-card-validator.js";
@@ -247,5 +251,109 @@ describe("prefixesByFirstDigit", () => {
     for (const brand of ["discover", "unionpay", "maestro"]) expect(six).toContain(brand);
     const nine = rows.find((r) => r.digit === "9")?.networks.map((n) => n.brand);
     expect(nine).toEqual(["troy", "belkart", "humo"]);
+  });
+});
+
+describe("luhnCheckDigit", () => {
+  it("computes the digit that makes the number pass", () => {
+    expect(luhnCheckDigit("7992739871")).toBe(3);
+    expect(luhnCheckDigit("411111111111111")).toBe(1);
+    expect(luhnCheckDigit("35693803564380")).toBe(9); // IMEI 356938035643809
+    expect(luhnCheckDigit("")).toBe(0);
+  });
+
+  it("agrees with an independent generator on many payloads", () => {
+    for (let n = 0; n < 2000; n += 1) {
+      const payload = String(n * 7919 + 13).padStart(1 + (n % 18), "5");
+      const full = withCheckDigit(payload);
+      expect(luhnCheckDigit(payload)).toBe(Number(full.at(-1)));
+      expect(luhnCheck(full)).toBe(true);
+    }
+  });
+
+  it("refuses anything that is not ASCII digits", () => {
+    expect(() => luhnCheckDigit("12a4")).toThrow(TypeError);
+    expect(() => luhnBreakdown("4111 1111")).toThrow(TypeError);
+  });
+});
+
+describe("luhnBreakdown", () => {
+  it("doubles every second digit from the right and subtracts 9 above 9", () => {
+    const b = luhnBreakdown("79927398713");
+    expect(b.steps.map((s) => s.doubled)).toEqual([
+      false,
+      true,
+      false,
+      true,
+      false,
+      true,
+      false,
+      true,
+      false,
+      true,
+      false,
+    ]);
+    // 7 9 9 2 7 3 9 8 7 1 3 -> 7 (18-9) 9 4 7 6 9 (16-9) 7 2 3
+    expect(b.steps.map((s) => s.value)).toEqual([7, 9, 9, 4, 7, 6, 9, 7, 7, 2, 3]);
+    expect(b.sum).toBe(70);
+    expect(b.valid).toBe(true);
+    expect(b.expectedCheckDigit).toBe(3);
+  });
+
+  it("names the right check digit for a mistyped last digit", () => {
+    const b = luhnBreakdown("4111111111111112");
+    expect(b.valid).toBe(false);
+    expect(b.sum % 10).toBe(1);
+    expect(b.expectedCheckDigit).toBe(1);
+    expect(b.appendDigit).toBe(Number(withCheckDigit("4111111111111112").at(-1)));
+  });
+
+  it("matches luhnCheck on random numbers of every length", () => {
+    let seed = 42;
+    for (let n = 0; n < 3000; n += 1) {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      const len = 2 + (seed % 30);
+      let digits = "";
+      for (let i = 0; i < len; i += 1) digits += String((seed >> (i % 24)) % 10);
+      expect(luhnBreakdown(digits).valid).toBe(luhnCheck(digits));
+    }
+  });
+
+  it("a single digit never passes", () => {
+    expect(luhnBreakdown("0").valid).toBe(false);
+    expect(luhnBreakdown("").steps).toEqual([]);
+  });
+});
+
+describe("checkLuhnNumber", () => {
+  it("checks numbers that are not cards, such as an IMEI or a Canadian SIN", () => {
+    const imei = checkLuhnNumber("35-693803-564380-9");
+    expect(imei.status).toBe("valid");
+    expect(imei.digits).toBe("356938035643809");
+    expect(checkLuhnNumber("046 454 286").status).toBe("valid"); // SIN example
+    expect(checkLuhnNumber("046 454 287").status).toBe("invalid");
+  });
+
+  it("reports empty, a single digit, dropped characters and the length cap", () => {
+    expect(checkLuhnNumber("").status).toBe("empty");
+    expect(checkLuhnNumber("abc").status).toBe("empty");
+    expect(checkLuhnNumber("abc").ignored).toBe(3);
+    expect(checkLuhnNumber("7").status).toBe("too-short");
+    const long = checkLuhnNumber("1".repeat(MAX_LUHN_DIGITS + 25));
+    expect(long.length).toBe(MAX_LUHN_DIGITS);
+    expect(long.truncated).toBe(25);
+  });
+
+  it("keeps 20+ digit numbers that the card check would cut at 19", () => {
+    const n = withCheckDigit("1234567890123456789012");
+    expect(checkLuhnNumber(n).status).toBe("valid");
+    expect(validateCardNumber(n).truncated).toBe(4);
+  });
+
+  it("reads a pasted megabyte of digits without hanging", () => {
+    const start = performance.now();
+    const r = checkLuhnNumber("4".repeat(1_000_000));
+    expect(r.length).toBe(MAX_LUHN_DIGITS);
+    expect(performance.now() - start).toBeLessThan(10_000);
   });
 });

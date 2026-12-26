@@ -266,9 +266,37 @@ export function detectBrand(digits: string): CardBrand {
  */
 export function luhnCheck(digits: string): boolean {
   if (digits.length < 2 || !/^\d+$/.test(digits)) return false;
+  return luhnSum(digits, false) % 10 === 0;
+}
 
+/** One digit of the Luhn calculation, in the order the digits were entered. */
+export interface LuhnStep {
+  digit: number;
+  /** True for every second digit counted from the right (the check digit itself is not doubled). */
+  doubled: boolean;
+  /** What the digit adds to the sum: the digit, or its double minus 9 when the double is over 9. */
+  value: number;
+}
+
+export interface LuhnBreakdown {
+  steps: LuhnStep[];
+  sum: number;
+  /** The sum divides by 10 (and there are at least two digits). */
+  valid: boolean;
+  /** The last digit that would make the number pass, given every digit before it. */
+  expectedCheckDigit: number;
+  /** The digit to append after all the digits so that the longer number passes. */
+  appendDigit: number;
+}
+
+function assertDigits(digits: string): void {
+  if (!/^\d*$/.test(digits)) throw new TypeError("Luhn input must contain ASCII digits only");
+}
+
+/** Sum of the digits with every second one from the right doubled, starting with the last. */
+function luhnSum(digits: string, doubleLast: boolean): number {
   let sum = 0;
-  let double = false;
+  let double = doubleLast;
   for (let i = digits.length - 1; i >= 0; i -= 1) {
     let value = digits.charCodeAt(i) - 48;
     if (double) {
@@ -278,7 +306,39 @@ export function luhnCheck(digits: string): boolean {
     sum += value;
     double = !double;
   }
-  return sum % 10 === 0;
+  return sum;
+}
+
+/**
+ * The Luhn check digit for a payload: the digit that, appended at the right, makes the whole
+ * number pass. "7992739871" -> 3.
+ */
+export function luhnCheckDigit(payload: string): number {
+  assertDigits(payload);
+  return (10 - (luhnSum(payload, true) % 10)) % 10;
+}
+
+/** Every step of the Luhn check, for showing the calculation. */
+export function luhnBreakdown(digits: string): LuhnBreakdown {
+  assertDigits(digits);
+  const steps: LuhnStep[] = [];
+  let sum = 0;
+  const last = digits.length - 1;
+  for (let i = 0; i < digits.length; i += 1) {
+    const digit = digits.charCodeAt(i) - 48;
+    const doubled = (last - i) % 2 === 1;
+    let value = doubled ? digit * 2 : digit;
+    if (value > 9) value -= 9;
+    steps.push({ digit, doubled, value });
+    sum += value;
+  }
+  return {
+    steps,
+    sum,
+    valid: digits.length >= 2 && sum % 10 === 0,
+    expectedCheckDigit: digits ? luhnCheckDigit(digits.slice(0, -1)) : 0,
+    appendDigit: luhnCheckDigit(digits),
+  };
 }
 
 export function formatCardNumber(digits: string, gaps: number[]): string {
@@ -365,4 +425,38 @@ export function validateCardNumber(input: string): CardValidationResult {
 
   const status = valid ? "valid" : issue === "unknown-brand" ? "unrecognised" : "invalid";
   return { ...base, luhnValid, lengthValid, valid, status, issue };
+}
+
+/** A Luhn number that is not a card (IMEI, SIN, NPI…) may be longer; this keeps the page fast. */
+export const MAX_LUHN_DIGITS = 100;
+
+export interface LuhnNumberResult {
+  /** The digits (ASCII, at most MAX_LUHN_DIGITS). */
+  digits: string;
+  length: number;
+  /** "too-short" — a single digit, which has nothing to check. */
+  status: "valid" | "invalid" | "too-short" | "empty";
+  /** Characters dropped because they are neither digits nor spaces / dashes. */
+  ignored: number;
+  /** Digits dropped beyond MAX_LUHN_DIGITS. */
+  truncated: number;
+  breakdown: LuhnBreakdown;
+}
+
+/** Luhn check of any digit string, without card-network rules. */
+export function checkLuhnNumber(input: string): LuhnNumberResult {
+  const normalized = normalizeCardInput(input);
+  const digits = normalized.digits.slice(0, MAX_LUHN_DIGITS);
+  const breakdown = luhnBreakdown(digits);
+  let status: LuhnNumberResult["status"] = breakdown.valid ? "valid" : "invalid";
+  if (digits.length === 0) status = "empty";
+  else if (digits.length === 1) status = "too-short";
+  return {
+    digits,
+    length: digits.length,
+    status,
+    ignored: normalized.ignored,
+    truncated: normalized.digits.length - digits.length,
+    breakdown,
+  };
 }

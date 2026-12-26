@@ -1,7 +1,18 @@
 /**
  * Days between two dates, also as weeks, months and years plus days, with the number of
- * weekdays and weekend days.
+ * working days and days off under a holiday calendar (plain Mon–Fri week, US federal
+ * holidays or the Russian production calendar).
  */
+
+import {
+  type HolidayCalendar,
+  MS_PER_DAY,
+  addMonthsClamped,
+  countWorkingDays,
+  parseIsoDate,
+} from "./_work-calendar.js";
+
+export type { HolidayCalendar } from "./_work-calendar.js";
 
 export interface DaysBetweenDatesResult {
   isValid: boolean;
@@ -12,8 +23,18 @@ export interface DaysBetweenDatesResult {
   years: number;
   months: number;
   days: number;
+  /** Monday–Friday days in the span. */
   weekdays: number;
+  /** Saturdays and Sundays in the span. */
   weekendDays: number;
+  /** Working days under the chosen calendar. */
+  workingDays: number;
+  /** totalDays − workingDays: weekends and holidays. */
+  daysOff: number;
+  /** Weekday holidays of the calendar inside the span. */
+  holidays: number;
+  /** True when part of the span lies in a year the calendar has no holiday data for. */
+  calendarGap: boolean;
 }
 
 const EMPTY_RESULT: DaysBetweenDatesResult = {
@@ -27,30 +48,11 @@ const EMPTY_RESULT: DaysBetweenDatesResult = {
   days: 0,
   weekdays: 0,
   weekendDays: 0,
+  workingDays: 0,
+  daysOff: 0,
+  holidays: 0,
+  calendarGap: false,
 };
-
-const MS_PER_DAY = 86_400_000;
-
-function parseIsoDate(value: string): number | null {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
-  if (!match) return null;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const utc = Date.UTC(year, month - 1, day);
-  const check = new Date(utc);
-  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1) return null;
-  if (check.getUTCDate() !== day) return null;
-  return utc;
-}
-
-function addMonthsClamped(utc: number, count: number): number {
-  const date = new Date(utc);
-  const year = date.getUTCFullYear();
-  const month = date.getUTCMonth() + count;
-  const lastDayOfTarget = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
-  return Date.UTC(year, month, Math.min(date.getUTCDate(), lastDayOfTarget));
-}
 
 function calendarBreakdown(
   fromUtc: number,
@@ -69,24 +71,20 @@ function calendarBreakdown(
   return { years: Math.floor(totalMonths / 12), months: totalMonths % 12, days };
 }
 
-function countWeekdays(startUtc: number, totalDays: number): number {
-  const fullWeeks = Math.floor(totalDays / 7);
-  let weekdays = fullWeeks * 5;
-  for (let i = fullWeeks * 7; i < totalDays; i++) {
-    const dayOfWeek = new Date(startUtc + i * MS_PER_DAY).getUTCDay();
-    if (dayOfWeek !== 0 && dayOfWeek !== 6) weekdays += 1;
-  }
-  return weekdays;
-}
-
+/**
+ * The span from the earlier to the later date (order does not matter). Without
+ * `includeEndDate` the later date is not counted (Monday to Friday = 4 days); with it both
+ * ends are (5 days), which is also how NETWORKDAYS counts working days.
+ */
 export function daysBetweenDates(
   startDate: string,
   endDate: string,
   includeEndDate: boolean,
+  calendar: HolidayCalendar = "none",
 ): DaysBetweenDatesResult {
   const startUtc = parseIsoDate(startDate);
   const endUtc = parseIsoDate(endDate);
-  if (startUtc === null || endUtc === null) return EMPTY_RESULT;
+  if (startUtc === null || endUtc === null) return { ...EMPTY_RESULT };
 
   const fromUtc = Math.min(startUtc, endUtc);
   const toUtc = Math.max(startUtc, endUtc);
@@ -94,7 +92,8 @@ export function daysBetweenDates(
 
   const totalDays = Math.round((toAdjustedUtc - fromUtc) / MS_PER_DAY);
   const breakdown = calendarBreakdown(fromUtc, toAdjustedUtc);
-  const weekdays = countWeekdays(fromUtc, totalDays);
+  const plain = countWorkingDays(fromUtc, totalDays, "none");
+  const work = countWorkingDays(fromUtc, totalDays, calendar);
 
   return {
     isValid: true,
@@ -105,7 +104,11 @@ export function daysBetweenDates(
     years: breakdown.years,
     months: breakdown.months,
     days: breakdown.days,
-    weekdays,
-    weekendDays: totalDays - weekdays,
+    weekdays: plain.workingDays,
+    weekendDays: totalDays - plain.workingDays,
+    workingDays: work.workingDays,
+    daysOff: totalDays - work.workingDays,
+    holidays: work.holidays,
+    calendarGap: work.partlyUncovered,
   };
 }

@@ -30,6 +30,7 @@ import {
   nameOf,
   parsePageRanges,
 } from "./_pdf-lib.js";
+import { forgetFormulas } from "./_pdf-math.js";
 import { type OcrPage, ocrContent, ocrSizes } from "./_pdf-ocr.js";
 import {
   type LinkArea,
@@ -452,33 +453,26 @@ async function pngFile(
   deflate?: (data: Uint8Array) => Promise<Uint8Array>,
 ): Promise<Uint8Array> {
   const idat = deflate ? await deflate(raw) : storedZlib(raw);
-  const chunk = (type: string, body: Uint8Array): Uint8Array => {
-    const out = new Uint8Array(12 + body.length);
-    const view = new DataView(out.buffer);
-    view.setUint32(0, body.length);
-    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
-    out.set(body, 8);
-    view.setUint32(8 + body.length, crc32(out.subarray(4, 8 + body.length)));
-    return out;
+  // The file is written in one array: the compressed rows are copied once.
+  const out = new Uint8Array(8 + 25 + 12 + idat.length + 12);
+  const view = new DataView(out.buffer);
+  out.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  let at = 8;
+  const chunk = (type: string, length: number, body: (start: number) => void): void => {
+    view.setUint32(at, length);
+    for (let i = 0; i < 4; i++) out[at + 4 + i] = type.charCodeAt(i);
+    body(at + 8);
+    view.setUint32(at + 8 + length, crc32(out.subarray(at + 4, at + 8 + length)));
+    at += 12 + length;
   };
-  const ihdr = new Uint8Array(13);
-  const view = new DataView(ihdr.buffer);
-  view.setUint32(0, width);
-  view.setUint32(4, height);
-  ihdr[8] = depth;
-  ihdr[9] = colourType;
-  const parts = [
-    Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    chunk("IHDR", ihdr),
-    chunk("IDAT", idat),
-    chunk("IEND", new Uint8Array(0)),
-  ];
-  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-  let at = 0;
-  for (const p of parts) {
-    out.set(p, at);
-    at += p.length;
-  }
+  chunk("IHDR", 13, (start) => {
+    view.setUint32(start, width);
+    view.setUint32(start + 4, height);
+    out[start + 8] = depth;
+    out[start + 9] = colourType;
+  });
+  chunk("IDAT", idat.length, (start) => out.set(idat, start));
+  chunk("IEND", 0, () => {});
   return out;
 }
 
@@ -852,11 +846,12 @@ async function drawFigures(
   const byPage = new Map<number, Picture[]>();
   for (const page of doc.pages) undrawn(page.blocks, media, byPage);
   kept.keepOnly(new Set(byPage.keys()));
-  for (const [index, pictures] of byPage) {
+  // One page drawn: its rendering is let go when the call returns, before the next is rendered.
+  const drawOne = async (index: number, pictures: Picture[]): Promise<void> => {
     let shown = kept.take(index);
     if (!shown) {
       const rendered = await renderPage(pdf, index, inflate, reading);
-      if (!rendered) continue;
+      if (!rendered) return;
       shown = shownPage(textFrame(rendered));
     }
     const packed = await rasterize(shown, pictures);
@@ -865,7 +860,8 @@ async function drawFigures(
       if (file) media.set(p, file);
     }
     await tick();
-  }
+  };
+  for (const [index, pictures] of byPage) await drawOne(index, pictures);
 }
 
 /* ---------------- plain mode and statistics ---------------- */
@@ -1025,205 +1021,15 @@ export async function convertPdf(
     text: "",
   });
   try {
-    const opened = await openPdf(data, inflate, { password: options.password ?? "" });
-    if (!opened.ok || !opened.doc) return fail(errorCode(opened.error));
-    const pdf = opened.doc;
-    stats.totalPages = pdf.pages.length;
-    let numbers = pdf.pages.map((_, i) => i + 1);
-    if (options.pages?.trim()) {
-      const parsed = parsePageRanges(options.pages, pdf.pages.length);
-      if (!parsed.ok) return fail("range");
-      numbers = parsed.pages;
-    }
-    stats.pages = numbers.length;
-
+    // The pages as read, the parsed file, its fonts and pictures live only while the document is
+    // read and laid out: the .docx is written from the layout alone.
+    const read = await readDocument(data, inflate, options, stats);
+    if (typeof read === "string") return fail(read);
+    const { doc, media } = read;
     const layout = options.mode !== "plain";
-    const wantImages = layout && options.images !== false;
-    // Drawings are the seeds of figure zones, drawn once the layout knows each figure's box
-    // (`drawFigures`).
-    const media = new Map<Picture, Media>();
-    const byRef = new Map<number, Media>();
-    const pages: PageContent[] = [];
-    // How every page is read, the first time and when its figures are drawn: fonts are read
-    // and pictures decoded once a document.
-    const reading: RenderOptions = {
-      text: true,
-      builtinEncoding: texEncoding,
-      builtinNames: texNames,
-      glyphInk: glyphInkOf,
-      fontCache: new Map(),
-      imageMemo: new ImageMemo(),
-    };
-    // Damaged tags or bookmarks are no reason to refuse the file.
-    const attempt = <T>(read: () => T, none: T): T => {
-      try {
-        return read();
-      } catch {
-        return none;
-      }
-    };
-    const tags = attempt(() => readTags(pdf), null);
-    // Where internal links lead, read on the first page that has one.
-    let destinations: ((dest: PVal | undefined) => number) | null = null;
-    const destination = () => {
-      destinations ??= attempt(
-        () => destinationPages(pdf),
-        () => -1,
-      );
-      return destinations;
-    };
-    // The first rendering of the pages whose figures are drawn after the layout, under the budget.
-    const kept = new KeptPages(options.keepBytes);
-
-    for (const [i, n] of numbers.entries()) {
-      // Images are decoded in plain mode too: they tell a scan from a blank page. A scan whose
-      // text layer is turned is read, and its figures drawn, in the frame of that text. The scan
-      // under an OCR layer is left out of the page and is not decoded.
-      const found = await renderPage(pdf, n - 1, inflate, { ...reading, deferScans: true });
-      if (found?.ops.some((op) => op.t === "image" && op.decode)) {
-        const hidden = found.ops.some((op) => op.t === "text" && op.hidden);
-        const unused = hidden ? scansUnderOcr(textFrame(found), tags?.get(n - 1)) : new Set();
-        await resolveImages(found, (image) => !unused.has(image));
-      }
-      const rendered = found && textFrame(found);
-      if (rendered) {
-        if (rendered.lostParts > 0) stats.unreadable.push(n);
-        const page = analyzePage(rendered, {
-          links: pageLinks(pdf, n - 1, rendered, destination),
-          tags: tags?.get(n - 1),
-          drawings: wantImages,
-        });
-        stats.lostGlyphs += page.lostGlyphs;
-        for (const lost of rendered.lostBy ?? []) addLost(stats.lostBy, lost);
-        for (const group of page.dropped)
-          if (group.reason === "clipped")
-            for (const id of group.ids) if (page.glyphs[id]?.c.trim()) stats.clippedGlyphs++;
-        if (page.unclipped) stats.unclippedPages.push(n);
-        stats.symbolGlyphs += rendered.symbolGlyphs ?? 0;
-        stats.skippedImages += page.skippedImages;
-        stats.partialImages += page.partialImages;
-        stats.drawnWords += page.drawnWords;
-        if (page.stamped) stats.edgePages.push(n);
-        const given = options.ocr?.get(n);
-        const ocr =
-          typeof given === "string" ? given.trim() !== "" : (given?.lines.length ?? 0) > 0;
-        if (page.scanned || (page.chars === 0 && page.skippedImages > 0)) {
-          stats.scanned.push(n);
-          if (ocr) {
-            stats.recognized.push(n);
-            page.scanned = true;
-          }
-        }
-        if (!wantImages || ocr) {
-          page.pictures = [];
-          if (wantImages && given && typeof given !== "string")
-            for (const p of given.pictures ?? []) {
-              const picture: Picture = { ...pagePicture(page), ...boxOf(p), vector: false };
-              page.pictures.push(picture);
-              media.set(picture, { bytes: p.bytes, ext: p.ext });
-            }
-        } else if (page.scanned && page.pictures.length !== 1 && options.rasterize)
-          page.pictures = [pagePicture(page)];
-
-        // The seeds of figure zones (drawings and pictures) are drawn as their figures, after the
-        // layout: the drawing data of their page is kept for that under the budget.
-        const drawn = page.pictures.filter((p) => p.vector && page.scanned);
-        // Drawn or kept for drawing, the page is drawn whole, its scan included.
-        const drawing =
-          options.rasterize && (drawn.length > 0 || page.pictures.some((p) => p.vector));
-        if (drawing) {
-          await resolveImages(rendered);
-          if (rendered.lostParts > 0 && stats.unreadable.at(-1) !== n) stats.unreadable.push(n);
-        }
-        if (!page.scanned && wantImages && options.rasterize) kept.offer(rendered, page.pictures);
-        if (drawn.length > 0 && options.rasterize) {
-          const shown = shownPage(rendered);
-          const packed = await options.rasterize(shown, drawn);
-          for (const [k, p] of drawn.entries()) {
-            const file = packed[k];
-            if (file) media.set(p, file);
-          }
-        }
-        for (const p of page.pictures) {
-          if (p.vector || !p.source) continue;
-          const known = p.ref !== null ? byRef.get(p.ref) : undefined;
-          const encoded = known ?? (await encodePicture(p.source, options));
-          p.source = null; // decoded pixels are large: only the packed file is kept
-          if (!encoded) continue;
-          media.set(p, encoded);
-          if (p.ref !== null) byRef.set(p.ref, encoded);
-        }
-        page.pictures = page.pictures.filter((p) => media.has(p) || (p.vector && !page.scanned));
-        pages.push(page);
-      }
-      if (options.onPage) await options.onPage(i + 1, numbers.length);
-    }
-    // Yeh and heh drawn with a glyph that Persian and Urdu fonts share with Arabic read as one
-    // letter over the document.
-    const arabic = readsAsArabic(pages);
-    if (arabic) for (const page of pages) foldSharedForms(page);
-
-    const ocrByIndex = new Map<number, string>();
-    const read = new Map<number, OcrPage>();
-    for (const [n, ocr] of options.ocr ?? []) {
-      if (typeof ocr !== "string") read.set(n - 1, ocr);
-      else if (ocr.trim()) ocrByIndex.set(n - 1, ocr);
-    }
-    if (read.size > 0) {
-      const sizes = ocrSizes([...read.values()]);
-      const font = commonFont(pages) ?? "Arial";
-      for (const [i, page] of pages.entries()) {
-        const ocr = read.get(page.index);
-        if (!ocr || !page.scanned || ocr.lines.length === 0) continue;
-        pages[i] = ocrContent(page, ocr, sizes, { font });
-        stats.drawnWords += pages[i].drawnWords - page.drawnWords;
-      }
-    }
-    // The pages around a range: their text and rules, no pictures, no links.
-    const context: PageContent[] = [];
-    if (numbers.length < pdf.pages.length)
-      for (const n of neighbourPages(numbers, pdf.pages.length)) {
-        const found = await renderPage(pdf, n - 1, inflate, { ...reading, images: false });
-        const rendered = found && textFrame(found);
-        if (!rendered) continue;
-        const page = analyzePage(rendered, { tags: tags?.get(n - 1) });
-        if (arabic) foldSharedForms(page);
-        context.push(page);
-      }
-    const pageBreaks = options.pageBreaks ?? "auto";
-    const trace: LayoutTrace | undefined = options.debug ? { pages: [], running: [] } : undefined;
-    const doc = layoutDocument(pages, {
-      joinPages: pageBreaks !== "all",
-      running: options.running ?? "word",
-      lines: options.lines ?? "drop",
-      ...(context.length ? { context } : {}),
-      pageCount: pdf.pages.length,
-      dehyphenate: options.dehyphenate !== false,
-      ocr: ocrByIndex,
-      outline: attempt(() => readOutline(pdf), []),
-      trace,
-      drawFigures: wantImages && options.rasterize !== undefined,
-      ...options.debugLayout,
-    });
-    // The pages drawn again report progress as done, so the caller can still repaint or stop.
-    const total = numbers.length;
-    if (wantImages && options.rasterize)
-      await drawFigures(pdf, inflate, doc, media, options.rasterize, reading, kept, () =>
-        options.onPage?.(total, total),
-      );
-    kept.clear();
-    // The labels of figure zones are in their pictures, as the words inside drawings were.
-    stats.drawnWords += doc.ledger.figureWords;
-    if (options.debug && trace) {
-      for (const t of trace.pages) {
-        const page = pages.find((p) => p.index === t.index);
-        const width = (page?.width ?? 0) - doc.margins.left - doc.margins.right;
-        t.front = page ? isFrontPage(page, doc.body, width) : false;
-      }
-      options.debug({ pages, doc, trace, lostBy: stats.lostBy });
-    }
     if (!layout) doc.pages = doc.pages.map((p) => ({ ...p, blocks: plainBlocks(p.blocks) }));
     collectStats(doc, stats);
+    const pageBreaks = options.pageBreaks ?? "auto";
 
     const notesOf = (from: number, to: number) =>
       doc.notes
@@ -1268,5 +1074,221 @@ export async function convertPdf(
     return { ok: true, error: null, docx, stats, text };
   } catch {
     return fail("unreadable");
+  } finally {
+    forgetFormulas();
   }
+}
+
+/**
+ * Reads the pages of a PDF, lays them out and draws their figures: the layout and the files of
+ * its pictures, or the error that stops the conversion. Counts what it finds into `stats`.
+ */
+async function readDocument(
+  data: Uint8Array,
+  inflate: PdfInflate,
+  options: ConvertOptions,
+  stats: ConvertStats,
+): Promise<{ doc: DocumentBlocks; media: Map<Picture, Media> } | ConvertError> {
+  const opened = await openPdf(data, inflate, { password: options.password ?? "" });
+  if (!opened.ok || !opened.doc) return errorCode(opened.error);
+  const pdf = opened.doc;
+  stats.totalPages = pdf.pages.length;
+  let numbers = pdf.pages.map((_, i) => i + 1);
+  if (options.pages?.trim()) {
+    const parsed = parsePageRanges(options.pages, pdf.pages.length);
+    if (!parsed.ok) return "range";
+    numbers = parsed.pages;
+  }
+  stats.pages = numbers.length;
+
+  const layout = options.mode !== "plain";
+  const wantImages = layout && options.images !== false;
+  // Drawings are the seeds of figure zones, drawn once the layout knows each figure's box
+  // (`drawFigures`).
+  const media = new Map<Picture, Media>();
+  const byRef = new Map<number, Media>();
+  const pages: PageContent[] = [];
+  // How every page is read, the first time and when its figures are drawn: fonts are read
+  // and pictures decoded once a document.
+  const reading: RenderOptions = {
+    text: true,
+    builtinEncoding: texEncoding,
+    builtinNames: texNames,
+    glyphInk: glyphInkOf,
+    fontCache: new Map(),
+    imageMemo: new ImageMemo(),
+  };
+  // Damaged tags or bookmarks are no reason to refuse the file.
+  const attempt = <T>(read: () => T, none: T): T => {
+    try {
+      return read();
+    } catch {
+      return none;
+    }
+  };
+  const tags = attempt(() => readTags(pdf), null);
+  // Where internal links lead, read on the first page that has one.
+  let destinations: ((dest: PVal | undefined) => number) | null = null;
+  const destination = () => {
+    destinations ??= attempt(
+      () => destinationPages(pdf),
+      () => -1,
+    );
+    return destinations;
+  };
+  // The first rendering of the pages whose figures are drawn after the layout, under the budget.
+  const kept = new KeptPages(options.keepBytes);
+
+  // One page read. What it rendered, decoded pictures included, is let go when the call returns,
+  // before the next page is rendered.
+  const readOne = async (n: number): Promise<void> => {
+    // Images are decoded in plain mode too: they tell a scan from a blank page. A scan whose
+    // text layer is turned is read, and its figures drawn, in the frame of that text. The scan
+    // under an OCR layer is left out of the page and is not decoded.
+    const found = await renderPage(pdf, n - 1, inflate, { ...reading, deferScans: true });
+    if (found?.ops.some((op) => op.t === "image" && op.decode)) {
+      const hidden = found.ops.some((op) => op.t === "text" && op.hidden);
+      const unused = hidden ? scansUnderOcr(textFrame(found), tags?.get(n - 1)) : new Set();
+      await resolveImages(found, (image) => !unused.has(image));
+    }
+    const rendered = found && textFrame(found);
+    if (rendered) {
+      if (rendered.lostParts > 0) stats.unreadable.push(n);
+      const page = analyzePage(rendered, {
+        links: pageLinks(pdf, n - 1, rendered, destination),
+        tags: tags?.get(n - 1),
+        drawings: wantImages,
+      });
+      stats.lostGlyphs += page.lostGlyphs;
+      for (const lost of rendered.lostBy ?? []) addLost(stats.lostBy, lost);
+      for (const group of page.dropped)
+        if (group.reason === "clipped")
+          for (const id of group.ids) if (page.glyphs[id]?.c.trim()) stats.clippedGlyphs++;
+      if (page.unclipped) stats.unclippedPages.push(n);
+      stats.symbolGlyphs += rendered.symbolGlyphs ?? 0;
+      stats.skippedImages += page.skippedImages;
+      stats.partialImages += page.partialImages;
+      stats.drawnWords += page.drawnWords;
+      if (page.stamped) stats.edgePages.push(n);
+      const given = options.ocr?.get(n);
+      const ocr = typeof given === "string" ? given.trim() !== "" : (given?.lines.length ?? 0) > 0;
+      if (page.scanned || (page.chars === 0 && page.skippedImages > 0)) {
+        stats.scanned.push(n);
+        if (ocr) {
+          stats.recognized.push(n);
+          page.scanned = true;
+        }
+      }
+      if (!wantImages || ocr) {
+        page.pictures = [];
+        if (wantImages && given && typeof given !== "string")
+          for (const p of given.pictures ?? []) {
+            const picture: Picture = { ...pagePicture(page), ...boxOf(p), vector: false };
+            page.pictures.push(picture);
+            media.set(picture, { bytes: p.bytes, ext: p.ext });
+          }
+      } else if (page.scanned && page.pictures.length !== 1 && options.rasterize)
+        page.pictures = [pagePicture(page)];
+
+      // The seeds of figure zones (drawings and pictures) are drawn as their figures, after the
+      // layout: the drawing data of their page is kept for that under the budget.
+      const drawn = page.pictures.filter((p) => p.vector && page.scanned);
+      // Drawn or kept for drawing, the page is drawn whole, its scan included.
+      const drawing =
+        options.rasterize && (drawn.length > 0 || page.pictures.some((p) => p.vector));
+      if (drawing) {
+        await resolveImages(rendered);
+        if (rendered.lostParts > 0 && stats.unreadable.at(-1) !== n) stats.unreadable.push(n);
+      }
+      if (!page.scanned && wantImages && options.rasterize) kept.offer(rendered, page.pictures);
+      if (drawn.length > 0 && options.rasterize) {
+        const shown = shownPage(rendered);
+        const packed = await options.rasterize(shown, drawn);
+        for (const [k, p] of drawn.entries()) {
+          const file = packed[k];
+          if (file) media.set(p, file);
+        }
+      }
+      for (const p of page.pictures) {
+        if (p.vector || !p.source) continue;
+        const known = p.ref !== null ? byRef.get(p.ref) : undefined;
+        const encoded = known ?? (await encodePicture(p.source, options));
+        p.source = null; // decoded pixels are large: only the packed file is kept
+        if (!encoded) continue;
+        media.set(p, encoded);
+        if (p.ref !== null) byRef.set(p.ref, encoded);
+      }
+      page.pictures = page.pictures.filter((p) => media.has(p) || (p.vector && !page.scanned));
+      pages.push(page);
+    }
+  };
+  for (const [i, n] of numbers.entries()) {
+    await readOne(n);
+    if (options.onPage) await options.onPage(i + 1, numbers.length);
+  }
+  // Yeh and heh drawn with a glyph that Persian and Urdu fonts share with Arabic read as one
+  // letter over the document.
+  const arabic = readsAsArabic(pages);
+  if (arabic) for (const page of pages) foldSharedForms(page);
+
+  const ocrByIndex = new Map<number, string>();
+  const read = new Map<number, OcrPage>();
+  for (const [n, ocr] of options.ocr ?? []) {
+    if (typeof ocr !== "string") read.set(n - 1, ocr);
+    else if (ocr.trim()) ocrByIndex.set(n - 1, ocr);
+  }
+  if (read.size > 0) {
+    const sizes = ocrSizes([...read.values()]);
+    const font = commonFont(pages) ?? "Arial";
+    for (const [i, page] of pages.entries()) {
+      const ocr = read.get(page.index);
+      if (!ocr || !page.scanned || ocr.lines.length === 0) continue;
+      pages[i] = ocrContent(page, ocr, sizes, { font });
+      stats.drawnWords += pages[i].drawnWords - page.drawnWords;
+    }
+  }
+  // The pages around a range: their text and rules, no pictures, no links.
+  const context: PageContent[] = [];
+  if (numbers.length < pdf.pages.length)
+    for (const n of neighbourPages(numbers, pdf.pages.length)) {
+      const found = await renderPage(pdf, n - 1, inflate, { ...reading, images: false });
+      const rendered = found && textFrame(found);
+      if (!rendered) continue;
+      const page = analyzePage(rendered, { tags: tags?.get(n - 1) });
+      if (arabic) foldSharedForms(page);
+      context.push(page);
+    }
+  const pageBreaks = options.pageBreaks ?? "auto";
+  const trace: LayoutTrace | undefined = options.debug ? { pages: [], running: [] } : undefined;
+  const doc = layoutDocument(pages, {
+    joinPages: pageBreaks !== "all",
+    running: options.running ?? "word",
+    lines: options.lines ?? "drop",
+    ...(context.length ? { context } : {}),
+    pageCount: pdf.pages.length,
+    dehyphenate: options.dehyphenate !== false,
+    ocr: ocrByIndex,
+    outline: attempt(() => readOutline(pdf), []),
+    trace,
+    drawFigures: wantImages && options.rasterize !== undefined,
+    ...options.debugLayout,
+  });
+  // The pages drawn again report progress as done, so the caller can still repaint or stop.
+  const total = numbers.length;
+  if (wantImages && options.rasterize)
+    await drawFigures(pdf, inflate, doc, media, options.rasterize, reading, kept, () =>
+      options.onPage?.(total, total),
+    );
+  kept.clear();
+  // The labels of figure zones are in their pictures, as the words inside drawings were.
+  stats.drawnWords += doc.ledger.figureWords;
+  if (options.debug && trace) {
+    for (const t of trace.pages) {
+      const page = pages.find((p) => p.index === t.index);
+      const width = (page?.width ?? 0) - doc.margins.left - doc.margins.right;
+      t.front = page ? isFrontPage(page, doc.body, width) : false;
+    }
+    options.debug({ pages, doc, trace, lostBy: stats.lostBy });
+  }
+  return { doc, media };
 }

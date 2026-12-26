@@ -3,6 +3,7 @@ import {
   type EvaluateOptions,
   closeBrackets,
   evaluateExpression,
+  formatDms,
   formatNumber,
 } from "./scientific-calculator.js";
 
@@ -281,5 +282,137 @@ describe("digit groups, decimal commas and edge values", () => {
     expect(val("7 mod -3")).toBe(-2);
     expect(val("-7 % 3")).toBe(2);
     expect(val("6 mod 3")).toBe(0);
+  });
+});
+
+describe("combinations and permutations", () => {
+  it("counts unordered and ordered selections", () => {
+    expect(val("ncr(5, 2)")).toBe(10);
+    expect(val("nCr(5,2)")).toBe(10);
+    expect(val("npr(5, 2)")).toBe(20);
+    expect(val("nPr(10, 0)")).toBe(1);
+    expect(val("ncr(49, 6)")).toBe(13983816);
+    expect(val("ncr(52, 5)")).toBe(2598960);
+    expect(val("ncr(3, 5)")).toBe(0);
+    expect(val("npr(3, 5)")).toBe(0);
+  });
+
+  it("stays exact up to 2^53 and reports overflow", () => {
+    expect(fmt("ncr(60, 30)")).toBe("1.18264581565e17");
+    expect(val("ncr(56, 28)")).toBe(7648690600760440);
+    expect(val("ncr(1000000, 2)")).toBe(499999500000);
+    expect(err("ncr(5000, 2500)")).toBe("overflow");
+    expect(err("npr(1000000000, 500000000)")).toBe("overflow");
+  });
+
+  it("refuses fractions and negatives in words", () => {
+    expect(err("ncr(5.5, 2)")).toBe("combinations");
+    expect(err("npr(-5, 2)")).toBe("combinations");
+    expect(err("ncr(5)")).toBe("arguments");
+    expect(err("ncr(5, 2, 1)")).toBe("arguments");
+    expect(evaluateExpression("ncr(5.5, 2)").error).toMatch(/whole numbers/);
+  });
+
+  it("takes ';' and ', ' as the separator with a decimal comma", () => {
+    expect(val("ncr(5; 2)", "deg", { decimalComma: true })).toBe(10);
+    expect(val("ncr(5, 2)", "deg", { decimalComma: true })).toBe(10);
+  });
+});
+
+describe("n-th root", () => {
+  it("takes real roots, odd roots of negatives included", () => {
+    expect(val("root(27, 3)")).toBe(3);
+    expect(val("root(1000, 3)")).toBe(10);
+    expect(val("root(-8, 3)")).toBe(-2);
+    expect(val("root(16, 4)")).toBe(2);
+    expect(val("root(2, 2)")).toBeCloseTo(Math.SQRT2, 14);
+    expect(val("nthroot(32, 5)")).toBe(2);
+    expect(val("root(4, -2)")).toBe(0.5);
+  });
+
+  it("says when a root is not real or undefined", () => {
+    expect(err("root(-16, 4)")).toBe("domain");
+    expect(err("root(-8, 1.5)")).toBe("domain");
+    expect(err("root(8, 0)")).toBe("undefined");
+    expect(err("root(8)")).toBe("arguments");
+  });
+});
+
+describe("degrees, minutes and seconds", () => {
+  it("reads an angle with minute and second marks", () => {
+    expect(val("30°15′20″")).toBeCloseTo(30 + 15 / 60 + 20 / 3600, 12);
+    expect(val("30°15'20\"")).toBeCloseTo(30 + 15 / 60 + 20 / 3600, 12);
+    expect(val("30°15′")).toBe(30.25);
+    expect(val("45′")).toBe(0.75);
+    expect(val("36″")).toBe(0.01);
+    expect(val("30° 15′ 20.5″")).toBeCloseTo(30 + 15 / 60 + 20.5 / 3600, 12);
+    expect(val("12º")).toBe(12);
+  });
+
+  it("works inside functions and sums", () => {
+    expect(fmt("sin(30°)")).toBe("0.5");
+    expect(val("sin(29°59′60″)")).toBeNull();
+    expect(fmt("tan(26°33′54″)")).toBe("0.49999888349");
+    expect(val("90° - 30°15′")).toBe(59.75);
+    expect(val("-30°15′")).toBe(-30.25);
+    expect(val("2*45°")).toBe(90);
+  });
+
+  it("converts the angle to radians in radian mode", () => {
+    expect(val("sin(30°)", "rad")).toBeCloseTo(0.5, 15);
+    expect(val("cos(90°)", "rad")).toBe(0);
+    expect(val("180°", "rad")).toBeCloseTo(Math.PI, 15);
+    expect(val("sin(30)", "rad")).toBeCloseTo(-0.988031624093, 12);
+  });
+
+  it("refuses minutes or seconds of 60 and parts out of order", () => {
+    expect(err("30°75′")).toBe("angle-format");
+    expect(err("30°15′60″")).toBe("angle-format");
+    expect(err("30°15")).toBe("angle-format");
+    expect(err("30′15°")).toBe("angle-format");
+    expect(err("30.5°15′")).toBe("angle-format");
+  });
+
+  it("reads a decimal comma in seconds", () => {
+    expect(val("10°0′1,5″", "deg", { decimalComma: true })).toBeCloseTo(10 + 1.5 / 3600, 12);
+  });
+});
+
+describe("formatDms", () => {
+  it("splits degrees into minutes and seconds, rounding seconds to hundredths", () => {
+    expect(formatDms(30.25)).toBe("30°15′0″");
+    expect(formatDms(36.86989764584402)).toBe("36°52′11.63″");
+    expect(formatDms(-0.5)).toBe("-0°30′0″");
+    expect(formatDms(0)).toBe("0°0′0″");
+    expect(formatDms(59.9999999)).toBe("60°0′0″");
+    expect(formatDms(36.86989764584402, true)).toBe("36°52′11,63″");
+    expect(formatDms(1e13)).toBe("10000000000000°");
+    expect(formatDms(Number.NaN)).toBe("");
+  });
+
+  it("reads back to the same angle", () => {
+    for (const angle of [0.1, 12.3456, 36.86989764584402, 89.99, 359.5]) {
+      expect(val(formatDms(angle))).toBeCloseTo(angle, 5);
+    }
+  });
+});
+
+describe("Russian function names", () => {
+  it("reads tg, ctg, arcsin, arctg, lg and sh as the same functions", () => {
+    expect(fmt("tg(45)")).toBe("1");
+    expect(fmt("ctg(45)")).toBe("1");
+    expect(err("tg(90)")).toBe("undefined");
+    expect(fmt("arcsin(0.5)")).toBe("30");
+    expect(fmt("arccos(0.5)")).toBe("60");
+    expect(val("arctg(1)")).toBe(45);
+    expect(val("arctan(1)")).toBe(45);
+    expect(fmt("cosec(30)")).toBe("2");
+    expect(val("lg(1000)")).toBe(3);
+    expect(err("lg(0)")).toBe("undefined");
+    expect(err("lg(8; 2)", { decimalComma: true })).toBe("arguments");
+    expect(val("sh(0)")).toBe(0);
+    expect(val("ch(0)")).toBe(1);
+    expect(val("th(0)")).toBe(0);
+    expect(fmt("TG 45")).toBe("1");
   });
 });

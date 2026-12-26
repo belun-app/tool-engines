@@ -11,16 +11,45 @@ export interface YearlyGrowthEntry {
 
 /** Why there is no result; the page shows a message for each code. */
 export type CompoundInterestError =
-  /** A required field is empty or not a number, or there is nothing to grow. */
-  | "invalid"
-  /** The term rounds to less than one month. */
+  /** The starting amount is empty or not a number. */
+  | "principal-invalid"
+  /** The starting amount is below zero. */
+  | "principal-negative"
+  /** The rate is empty or not a number. */
+  | "rate-invalid"
+  /** −100 % or lower: the balance would go below zero. */
+  | "rate-too-low"
+  /** The term is empty or not a number. */
+  | "term-invalid"
+  /** The term is zero, negative or rounds to less than one month. */
   | "term-too-short"
   /** More than MAX_YEARS: a 100 000-year table would freeze the tab. */
   | "term-too-long"
-  /** −100 % or lower: the balance would go below zero. */
-  | "rate-too-low"
+  /** The contribution is not a number (an empty field means no contribution). */
+  | "contribution-invalid"
+  /** The contribution is below zero. */
+  | "contribution-negative"
+  /** Starting amount 0 and no contribution: there is nothing to grow. */
+  | "nothing-to-grow"
+  /** The inflation rate is not a number, or −100 % or lower. */
+  | "inflation-invalid"
+  /** An unsupported compounding or contribution frequency (a programming error). */
+  | "invalid"
   /** The result does not fit in a number. */
   | "overflow";
+
+/** The input field an error code is about, so the page can mark that field. */
+export function errorField(
+  error: CompoundInterestError | null,
+): "principal" | "rate" | "years" | "contribution" | "inflation" | null {
+  if (!error) return null;
+  if (error.startsWith("principal") || error === "nothing-to-grow") return "principal";
+  if (error.startsWith("rate")) return "rate";
+  if (error.startsWith("term")) return "years";
+  if (error.startsWith("contribution")) return "contribution";
+  if (error.startsWith("inflation")) return "inflation";
+  return null;
+}
 
 /** Longest term the calculator accepts, in years. */
 export const MAX_YEARS = 100;
@@ -33,6 +62,11 @@ export interface CompoundInterestOptions {
   contributionEvery?: ContributionEvery;
   /** "end" (default): added at the end of the period; "start": at its start, so it earns that period too. */
   contributionTiming?: "start" | "end";
+  /**
+   * Yearly inflation in percent. When given, `realFinalAmount` is the final amount
+   * in today's money: finalAmount / (1 + inflation)^(months / 12).
+   */
+  inflationPct?: number;
 }
 
 export interface CompoundInterestResult {
@@ -46,6 +80,8 @@ export interface CompoundInterestResult {
   months: number;
   /** Effective annual rate (APY) in percent for the chosen compounding. */
   effectiveRate: number;
+  /** The final amount in today's money; null when no inflation was given. */
+  realFinalAmount: number | null;
   schedule: YearlyGrowthEntry[];
 }
 
@@ -57,6 +93,7 @@ function empty(error: CompoundInterestError): CompoundInterestResult {
     totalInterest: 0,
     months: 0,
     effectiveRate: 0,
+    realFinalAmount: null,
     schedule: [],
   };
 }
@@ -70,7 +107,8 @@ function roundCents(value: number): number {
  *
  * Interest accrues monthly at the effective rate implied by the nominal
  * annual rate and the compounding frequency, so the principal grows exactly
- * as P × (1 + r/n)^(n·t). Contributions are added at the end of each month.
+ * as P × (1 + r/n)^(n·t). Contributions are added on their schedule, at the end
+ * of the period or, with `contributionTiming: "start"`, at its start.
  *
  * @param principal           Starting amount. May be 0 when contributing monthly.
  * @param annualRatePct       Nominal annual interest rate as a percentage (e.g. 7 for 7%).
@@ -80,6 +118,7 @@ function roundCents(value: number): number {
  *                            (monthly by default). Defaults to 0.
  *
  * The term is counted in whole months (1.04 years is 12 months, 2.5 years is 30).
+ * An infinite term counts as longer than MAX_YEARS.
  * A negative rate (fees, a currency losing value) is allowed above −100 %.
  */
 export function calculateCompoundInterest(
@@ -92,26 +131,24 @@ export function calculateCompoundInterest(
 ): CompoundInterestResult {
   const every = options.contributionEvery ?? 1;
   const atStart = options.contributionTiming === "start";
-  if (
-    !Number.isFinite(principal) ||
-    !Number.isFinite(annualRatePct) ||
-    !Number.isFinite(years) ||
-    !Number.isFinite(compoundsPerYear) ||
-    !Number.isFinite(contribution) ||
-    principal < 0 ||
-    years <= 0 ||
-    compoundsPerYear < 1 ||
-    contribution < 0 ||
-    ![1, 3, 6, 12].includes(every) ||
-    (principal === 0 && contribution === 0)
-  ) {
-    return empty("invalid");
-  }
+  const inflation = options.inflationPct;
+  // Checked in the order of the form, so the message names the first field to fix.
+  if (!Number.isFinite(principal)) return empty("principal-invalid");
+  if (principal < 0) return empty("principal-negative");
+  if (!Number.isFinite(annualRatePct)) return empty("rate-invalid");
   if (annualRatePct <= -100) return empty("rate-too-low");
+  if (Number.isNaN(years)) return empty("term-invalid");
   if (years > MAX_YEARS) return empty("term-too-long");
-
   const months = Math.round(years * 12);
-  if (months <= 0) return empty("term-too-short");
+  if (!(months > 0)) return empty("term-too-short");
+  if (!Number.isFinite(compoundsPerYear) || compoundsPerYear < 1) return empty("invalid");
+  if (![1, 3, 6, 12].includes(every)) return empty("invalid");
+  if (!Number.isFinite(contribution)) return empty("contribution-invalid");
+  if (contribution < 0) return empty("contribution-negative");
+  if (principal === 0 && contribution === 0) return empty("nothing-to-grow");
+  if (inflation !== undefined && !(Number.isFinite(inflation) && inflation > -100)) {
+    return empty("inflation-invalid");
+  }
 
   const rate = annualRatePct / 100;
   const monthlyRate = (1 + rate / compoundsPerYear) ** (compoundsPerYear / 12) - 1;
@@ -161,8 +198,23 @@ export function calculateCompoundInterest(
     totalInterest: roundCents(finalAmount - totalDeposits),
     months,
     effectiveRate: ((1 + rate / compoundsPerYear) ** compoundsPerYear - 1) * 100,
+    realFinalAmount:
+      inflation === undefined
+        ? null
+        : roundCents(finalAmount / (1 + inflation / 100) ** (months / 12)),
     schedule,
   };
+}
+
+/**
+ * Years for a lump sum to double at a nominal rate compounded n times a year:
+ * ln 2 / (n · ln(1 + r/n)). Null for a rate of 0 or below, which never doubles.
+ */
+export function yearsToDouble(annualRatePct: number, compoundsPerYear: number): number | null {
+  if (!Number.isFinite(annualRatePct) || annualRatePct <= 0) return null;
+  if (!Number.isFinite(compoundsPerYear) || compoundsPerYear < 1) return null;
+  const r = annualRatePct / 100;
+  return Math.log(2) / (compoundsPerYear * Math.log1p(r / compoundsPerYear));
 }
 
 export interface DepositTaxYear {
@@ -181,6 +233,13 @@ export interface DepositTaxResult {
   netInterest: number;
   byYear: DepositTaxYear[];
 }
+
+/**
+ * The highest Bank of Russia key rate in force on the first day of a month of the tax
+ * year: 1 000 000 ₽ times this rate is the tax-free deposit interest of that year.
+ * 16 % for 2026 (the rate on 1 January 2026, cbr.ru); update each January.
+ */
+export const RU_KEY_RATE_MAX = { year: 2026, ratePct: 16 } as const;
 
 /** Russian personal income tax (NDFL) on deposit interest, 2025 rules. */
 export const RU_DEPOSIT_TAX = {

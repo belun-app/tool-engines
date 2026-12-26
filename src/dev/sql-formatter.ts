@@ -7,19 +7,43 @@
  * CREATE TABLE one per line). Nothing here parses a full grammar: it works on token shape,
  * so the dialect matters only where the same characters mean different things — MySQL
  * `#` comments and back-slash escapes, PostgreSQL $tag$ strings and #> / @> operators,
- * SQL Server [brackets], #temp tables and N'…' strings. The text of every token is
+ * SQL Server [brackets], #temp tables and N'…' strings, Oracle q'[…]' strings and names
+ * with # in them, BigQuery "…" and r'…' strings, triple-quoted blocks and ARRAY<…> /
+ * STRUCT<…> types, SQLite [brackets] and :1 parameters. The text of every token is
  * written back exactly as it was read; only the blanks between tokens and, when asked,
  * the letter case of keywords change.
  */
 
-export type SqlDialect = "standard" | "mysql" | "postgresql" | "sqlserver";
+export type SqlDialect =
+  | "standard"
+  | "mysql"
+  | "postgresql"
+  | "sqlserver"
+  | "sqlite"
+  | "oracle"
+  | "bigquery";
 export type KeywordCase = "upper" | "lower" | "preserve";
+/** Where the comma of a list laid out one item per line goes. */
+export type CommaPosition = "trailing" | "leading";
+
+/** The dialects the tokenizer knows, in the order the page lists them. */
+export const SQL_DIALECTS: readonly SqlDialect[] = [
+  "standard",
+  "mysql",
+  "postgresql",
+  "sqlserver",
+  "sqlite",
+  "oracle",
+  "bigquery",
+];
 
 export interface SqlFormatOptions {
   dialect?: SqlDialect;
   /** Indentation string per level. Defaults to two spaces. */
   indent?: string;
   keywordCase?: KeywordCase;
+  /** "leading" starts each item of a one-per-line list with its comma. Ignored by minifySql. */
+  commaPosition?: CommaPosition;
   /** Remove comments when minifying. Ignored by formatSql. */
   removeComments?: boolean;
 }
@@ -74,6 +98,10 @@ interface Token {
   nl?: boolean;
   /** A + or - sign in front of an operand (-5, = -x), printed without a space after it. */
   unary?: boolean;
+  /** The last part of a table name after INTO, TABLE, ON …: its column list keeps its blank. */
+  table?: boolean;
+  /** The colon of an array slice a[1:2], printed tight. */
+  slice?: boolean;
 }
 
 /* ------------------------------------------------------------------ *
@@ -86,8 +114,10 @@ const TOP_LEVEL = new Set([
   "SELECT",
   "FROM",
   "WHERE",
+  "PREWHERE",
   "GROUP BY",
   "HAVING",
+  "QUALIFY",
   "ORDER BY",
   "LIMIT",
   "OFFSET",
@@ -102,6 +132,9 @@ const TOP_LEVEL = new Set([
   "INTERSECT ALL",
   "MINUS",
   "INSERT INTO",
+  "INSERT OR IGNORE INTO",
+  "INSERT OR REPLACE INTO",
+  "INSERT IGNORE INTO",
   "REPLACE INTO",
   "UPDATE",
   "DELETE FROM",
@@ -114,6 +147,10 @@ const TOP_LEVEL = new Set([
 // Clauses that begin a new line at the clause indent and keep their arguments beside them.
 const CLAUSE_INLINE = new Set([
   "ON CONFLICT",
+  "START WITH",
+  "CONNECT BY",
+  "FETCH FIRST",
+  "FETCH NEXT",
   "FOR UPDATE",
   "FOR SHARE",
   "FOR NO KEY UPDATE",
@@ -134,6 +171,8 @@ const NEWLINE_KW = new Set([
   "FULL OUTER JOIN",
   "CROSS APPLY",
   "OUTER APPLY",
+  "ARRAY JOIN",
+  "LEFT ARRAY JOIN",
   "AND",
   "OR",
 ]);
@@ -142,6 +181,17 @@ const NEWLINE_KW = new Set([
 // particular keyword: `OR REPLACE` after CREATE, `SET NULL` after ON DELETE / ON UPDATE.
 const PHRASES = new Map<string, readonly string[] | null>([
   ["ON DUPLICATE KEY UPDATE", null],
+  ["INSERT OR IGNORE INTO", null],
+  ["INSERT OR REPLACE INTO", null],
+  ["INSERT IGNORE INTO", null],
+  ["LEFT ARRAY JOIN", null],
+  ["ARRAY JOIN", null],
+  ["START WITH", null],
+  ["CONNECT BY", null],
+  ["FETCH FIRST", null],
+  ["FETCH NEXT", null],
+  ["NULLS FIRST", null],
+  ["NULLS LAST", null],
   ["FOR NO KEY UPDATE", null],
   ["IS NOT DISTINCT FROM", null],
   ["IS DISTINCT FROM", null],
@@ -180,6 +230,13 @@ const PHRASES = new Map<string, readonly string[] | null>([
   ["SET DEFAULT", ["ON DELETE", "ON UPDATE"]],
 ]);
 
+// First words of the phrases: only these can start a merge.
+const PHRASE_FIRST = new Set([...PHRASES.keys()].map((p) => p.split(" ")[0]));
+
+// Words that are keywords only inside a phrase (START WITH, NULLS FIRST): alone they are
+// common column names and keep the case they were typed in.
+const SOFT_WORDS = new Set(["START", "CONNECT", "FIRST", "LAST"]);
+
 // Keywords and type names cased by the Keywords option: reserved words of standard SQL,
 // MySQL, PostgreSQL and SQL Server that show up in everyday queries and DDL. Function
 // names (count, sum, now) are left as typed, except the ones that are reserved words.
@@ -187,8 +244,8 @@ const KEYWORDS = new Set([
   ...TOP_LEVEL,
   ...NEWLINE_KW,
   ...CLAUSE_INLINE,
-  ...[...PHRASES.keys()].flatMap((p) => p.split(" ")),
-  ..."ADD AFTER ALL ALTER ANALYZE ANY ARRAY AS ASC AUTHORIZATION AUTO_INCREMENT BEFORE BEGIN BETWEEN BIGINT BINARY BIT BLOB BOOLEAN BOTH BY CALL CASCADE CASE CAST CHAR CHARACTER CHECK CLUSTERED COALESCE COLLATE COLUMN COMMIT CONCURRENTLY CONSTRAINT CONVERT CREATE CROSS CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER CURSOR DATABASE DATE DATETIME DATETIME2 DEALLOCATE DECIMAL DECLARE DEFAULT DEFERRABLE DELETE DESC DESCRIBE DISTINCT DO DOUBLE DROP EACH ELSE ELSEIF END ESCAPE EXCEPT EXEC EXECUTE EXISTS EXPLAIN FALSE FETCH FILTER FLOAT FOLLOWING FOR FOREIGN FROM FULL FUNCTION GO GRANT GROUP HAVING IDENTITY IF IGNORE ILIKE IN INDEX INNER INSERT INSTEAD INT INTEGER INTERSECT INTERVAL INTO IS ISNULL JOIN KEY LANGUAGE LATERAL LEADING LEFT LIKE LIMIT LOCK MATCHED MATERIALIZED MERGE MINUS NATURAL NCHAR NEXT NOLOCK NONCLUSTERED NOT NOTHING NOTNULL NOWAIT NULL NULLS NUMERIC NVARCHAR OF OFFSET ON ONLY OR ORDER OUTER OUTPUT OVER PARTITION PRECEDING PRIMARY PRINT PROCEDURE RANGE REAL RECURSIVE REFERENCES REGEXP RENAME REPLACE RESTRICT RETURN RETURNING RETURNS REVOKE RIGHT ROLLBACK ROLLUP ROW ROWS SAVEPOINT SCHEMA SELECT SEQUENCE SERIAL SET SHOW SIMILAR SMALLINT SOME TABLE TEMP TEMPORARY TEXT THEN TIES TIME TIMESTAMP TIMESTAMPTZ TINYINT TO TOP TRAILING TRANSACTION TRIGGER TRUE TRUNCATE UNBOUNDED UNION UNIQUE UNSIGNED UPDATE USE USING VACUUM VALUES VARCHAR VARYING VIEW WHEN WHERE WHILE WINDOW WITH WITHIN ZONE".split(
+  ...[...PHRASES.keys()].flatMap((p) => p.split(" ")).filter((w) => !SOFT_WORDS.has(w)),
+  ..."ADD AFTER ALL ALTER ANALYZE ANY ARRAY AS ASC AUTHORIZATION AUTO_INCREMENT BEFORE BEGIN BETWEEN BIGINT BINARY BIT BLOB BOOLEAN BOTH BY CALL CASCADE CASE CAST CHAR CHARACTER CHECK CLUSTERED COALESCE COLLATE COLUMN COMMIT CONCURRENTLY CONSTRAINT CONVERT CREATE CROSS CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER CURSOR DATABASE DATE DATETIME DATETIME2 DEALLOCATE DECIMAL DECLARE DEFAULT DEFERRABLE DELETE DESC DESCRIBE DISTINCT DO DOUBLE DROP EACH ELSE ELSEIF END ESCAPE EXCEPT EXEC EXECUTE EXISTS EXPLAIN FALSE FETCH FILTER FLOAT FOLLOWING FOR FOREIGN FROM FULL FUNCTION GO GRANT GROUP HAVING IDENTITY IF IGNORE ILIKE IN INDEX INNER INSERT INSTEAD INT INTEGER INTERSECT INTERVAL INTO IS ISNULL JOIN KEY LANGUAGE LATERAL LEADING LEFT LIKE LIMIT LOCK MATCHED MATERIALIZED MERGE MINUS NATURAL NCHAR NEXT NOLOCK NONCLUSTERED NOT NOTHING NOTNULL NOWAIT NULL NULLS NUMERIC NVARCHAR OF OFFSET ON ONLY OR ORDER OUTER OUTPUT OVER PARTITION PRECEDING PRIMARY PRINT PROCEDURE RANGE REAL RECURSIVE REFERENCES REGEXP RENAME REPLACE RESTRICT RETURN RETURNING RETURNS REVOKE RIGHT ROLLBACK ROLLUP ROW ROWS SAVEPOINT SCHEMA SELECT SEQUENCE SERIAL SET SHOW SIMILAR SMALLINT SOME TABLE TEMP TEMPORARY TEXT THEN TIES TIME TIMESTAMP TIMESTAMPTZ TINYINT TO TOP TRAILING TRANSACTION TRIGGER TRUE TRUNCATE UNBOUNDED UNION UNIQUE UNSIGNED UPDATE USE USING VACUUM VALUES VARCHAR VARYING VIEW WHEN WHERE WHILE WINDOW WITH WITHIN ZONE CLOB FLOAT64 INT64 NVARCHAR2 STRUCT SYSDATE UNNEST VARCHAR2 PRIOR AUTOINCREMENT PRAGMA PREWHERE".split(
     " ",
   ),
 ]);
@@ -198,7 +255,7 @@ const STATEMENT_WORDS = new Set([
   ...TOP_LEVEL,
   ...NEWLINE_KW,
   ...CLAUSE_INLINE,
-  ..."ALTER ANALYZE BEGIN CALL COMMIT CREATE DECLARE DELETE DESCRIBE DROP EXEC EXECUTE EXPLAIN GRANT INSERT MERGE PRINT REVOKE ROLLBACK SAVEPOINT TRUNCATE USE VACUUM".split(
+  ..."ALTER ANALYZE BEGIN CALL COMMIT CREATE DECLARE DELETE DESCRIBE DROP EXEC EXECUTE EXPLAIN GRANT INSERT MERGE PRAGMA PRINT REVOKE ROLLBACK SAVEPOINT TRUNCATE USE VACUUM".split(
     " ",
   ),
 ]);
@@ -291,6 +348,8 @@ const PG_OP_SPECIAL = /[~!@#%^&|`?]/;
 // PostgreSQL operators that end in @ and may stand right before a name (a<@b, s^@prefix,
 // doc@@query).
 const PG_AT_OPERATORS = new Set(["<@", "^@", "@@", "@@@", "@-@"]);
+// Words before a table name (single words, before phrases are merged).
+const TABLE_PATH_INTRO = new Set(["FROM", "JOIN", "INTO", "TABLE", "UPDATE", "USING", "MERGE"]);
 // Python DB-API / printf placeholders: %s, %d, %(name)s.
 const PLACEHOLDER_PERCENT = /^%(?:\([\p{L}\p{N}_]+\))?[sdifbr](?![\p{L}\p{N}_])/u;
 
@@ -329,12 +388,15 @@ function tokenize(sql: string, dialect: SqlDialect): TokenizeResult {
   let code: SqlErrorCode | undefined;
   let gap = false;
   let nl = false;
+  let brackets = 0; // open [ of array subscripts (not SQL Server / SQLite [names])
 
   const push = (type: TokenType, text: string) => {
     const canon = type === "word" ? text.toUpperCase() : "";
     tokens.push({ type, text, canon, keyword: false, gap, nl });
     gap = type === "comment-line" || type === "comment-block";
     nl = type === "comment-line";
+    if (type === "punct" && text === "[") brackets++;
+    else if (type === "punct" && text === "]" && brackets > 0) brackets--;
   };
   const fail = (c: SqlErrorCode) => {
     code ??= c;
@@ -411,6 +473,15 @@ function tokenize(sql: string, dialect: SqlDialect): TokenizeResult {
     return false;
   };
 
+  // The word being read is part of a table path after FROM, JOIN, INTO …: in BigQuery
+  // `from my-project.ds.events` names a project with a dash in it.
+  const inTablePath = (): boolean => {
+    let k = tokens.length - 1;
+    while (k >= 1 && tokens[k].text === "." && /^(word|ident)$/.test(tokens[k - 1].type)) k -= 2;
+    const t = tokens[k];
+    return t?.type === "word" && TABLE_PATH_INTRO.has(t.canon);
+  };
+
   while (i < n) {
     const c = sql[i];
     const next = sql[i + 1] ?? "";
@@ -422,13 +493,14 @@ function tokenize(sql: string, dialect: SqlDialect): TokenizeResult {
       continue;
     }
 
-    // Line comments: -- always, and # for MySQL. MySQL needs a blank or control character
-    // after --, so there `5--1` is 5 minus -1. MyBatis #{id} stays a placeholder.
+    // Line comments: -- always, and # for MySQL and BigQuery. MySQL needs a blank or control
+    // character after --, so there `5--1` is 5 minus -1. MyBatis #{id} stays a placeholder.
     const dashComment =
       c === "-" &&
       next === "-" &&
       (dialect !== "mysql" || i + 2 >= n || sql.charCodeAt(i + 2) <= 32);
-    if (dashComment || (c === "#" && dialect === "mysql" && next !== "{")) {
+    const hashComment = c === "#" && (dialect === "mysql" || dialect === "bigquery");
+    if (dashComment || (hashComment && next !== "{")) {
       let j = i;
       while (j < n && sql[j] !== "\n") j++;
       push("comment-line", sql.slice(i, j).trimEnd());
@@ -451,7 +523,7 @@ function tokenize(sql: string, dialect: SqlDialect): TokenizeResult {
 
     // PostgreSQL dollar-quoted string: $$…$$ or $tag$…$tag$, read verbatim (function
     // bodies with their own semicolons and quotes).
-    if (c === "$" && dialect !== "mysql" && dialect !== "sqlserver") {
+    if (c === "$" && (dialect === "postgresql" || dialect === "standard")) {
       const tag = DOLLAR_TAG.exec(sql.slice(i, i + 66))?.[0];
       if (tag) {
         const end = sql.indexOf(tag, i + tag.length);
@@ -462,6 +534,54 @@ function tokenize(sql: string, dialect: SqlDialect): TokenizeResult {
         }
         push("string", sql.slice(i, end + tag.length));
         i = end + tag.length;
+        continue;
+      }
+    }
+
+    // BigQuery strings: '…' and "…" with back-slash escapes, triple-quoted blocks that may
+    // span lines, and the r (raw) and b (bytes) prefixes in any order and case. In a raw
+    // string a backslash escapes nothing but is kept with the character after it, so r'\''
+    // still does not end at that quote: the reader skips the pair either way.
+    if (dialect === "bigquery" && !isWordPart(sql[i - 1] ?? "")) {
+      let p = i;
+      while (p < i + 2 && (sql[p] === "r" || sql[p] === "R" || sql[p] === "b" || sql[p] === "B"))
+        p++;
+      const q = sql[p];
+      const prefix = sql.slice(i, p).toLowerCase();
+      if ((q === "'" || q === '"') && prefix !== "rr" && prefix !== "bb") {
+        const triple = sql.startsWith(q + q + q, p);
+        let end = -1;
+        if (triple) {
+          for (let j = p + 3; j < n; j++) {
+            if (sql[j] === "\\") j++;
+            else if (sql.startsWith(q + q + q, j)) {
+              end = j + 3;
+              break;
+            }
+          }
+        } else {
+          end = readQuoted(p, q, true);
+        }
+        if (end === -1) fail("unterminated-string");
+        const j = end === -1 ? n : end;
+        push("string", sql.slice(i, j));
+        i = j;
+        continue;
+      }
+    }
+
+    // Oracle alternative quoting: q'[…]', q'{…}', q'<…>', q'(…)' or q'X…X' with any other
+    // character, so the text may hold single quotes; nq'…' is the national form.
+    if (dialect === "oracle" && !isWordPart(sql[i - 1] ?? "")) {
+      const qAt = c === "n" || c === "N" ? i + 1 : i;
+      if ((sql[qAt] === "q" || sql[qAt] === "Q") && sql[qAt + 1] === "'" && qAt + 2 < n) {
+        const open = sql[qAt + 2];
+        const close = ({ "[": "]", "{": "}", "<": ">", "(": ")" } as Record<string, string>)[open];
+        const end = sql.indexOf(`${close ?? open}'`, qAt + 3);
+        if (end === -1) fail("unterminated-string");
+        const j = end === -1 ? n : end + 2;
+        push("string", sql.slice(i, j));
+        i = j;
         continue;
       }
     }
@@ -515,8 +635,8 @@ function tokenize(sql: string, dialect: SqlDialect): TokenizeResult {
       continue;
     }
 
-    // SQL Server bracket identifier (]] is an escaped bracket).
-    if (c === "[" && dialect === "sqlserver") {
+    // SQL Server and SQLite bracket identifier (]] is an escaped bracket).
+    if (c === "[" && (dialect === "sqlserver" || dialect === "sqlite")) {
       const end = readQuoted(i, "]", false);
       if (end === -1) fail("unterminated-ident");
       const j = end === -1 ? n : end;
@@ -526,7 +646,7 @@ function tokenize(sql: string, dialect: SqlDialect): TokenizeResult {
     }
 
     // SQL Server temporary tables: #local and ##global (PostgreSQL reads # as an operator).
-    if (c === "#" && dialect !== "postgresql" && next !== "{") {
+    if (c === "#" && (dialect === "sqlserver" || dialect === "standard") && next !== "{") {
       let j = i + 1;
       if (sql[j] === "#") j++;
       if (isWordStart(sql[j] ?? "")) {
@@ -595,12 +715,69 @@ function tokenize(sql: string, dialect: SqlDialect): TokenizeResult {
       i = j;
       continue;
     }
-    if ((c === ":" || c === "@") && isWordStart(next)) {
+    // SQL*Plus substitution variables of Oracle scripts: &name, &1, &&name (SQL itself has
+    // no & operator there).
+    if (c === "&" && dialect === "oracle") {
+      let j = next === "&" ? i + 2 : i + 1;
+      if (isWordPart(sql[j] ?? "")) {
+        while (j < n && isWordPart(sql[j])) j++;
+        push("param", sql.slice(i, j));
+        i = j;
+        continue;
+      }
+    }
+
+    // Inside [ ] a colon after an operand or right after the [ is an array slice (PostgreSQL
+    // a[1:2], a[lo:hi], a[:3]); anywhere else :name and :1 are bind parameters.
+    if (
+      c === ":" &&
+      next !== ":" &&
+      next !== "=" &&
+      brackets > 0 &&
+      (afterOperand() || tokens[tokens.length - 1]?.text === "[")
+    ) {
+      push("op", ":");
+      tokens[tokens.length - 1].slice = true;
+      i++;
+      continue;
+    }
+    if ((c === "@" || c === ":") && isWordStart(next)) {
       let j = i + 1;
       while (j < n && isWordPart(sql[j])) j++;
       push("param", sql.slice(i, j));
       i = j;
       continue;
+    }
+    // Numbered binds of Oracle and SQLite: :1.
+    if (c === ":" && /[0-9]/.test(next) && sql[i - 1] !== ":") {
+      let j = i + 1;
+      while (j < n && /[0-9]/.test(sql[j])) j++;
+      push("param", sql.slice(i, j));
+      i = j;
+      continue;
+    }
+
+    // BigQuery parameterised types: ARRAY<INT64>, STRUCT<a STRING, b ARRAY<INT64>> are kept
+    // as written, so < and > are not spaced out as comparisons.
+    if (c === "<" && dialect === "bigquery") {
+      const last = tokens[tokens.length - 1];
+      if (last?.type === "word" && !gap && (last.canon === "ARRAY" || last.canon === "STRUCT")) {
+        let depth = 0;
+        let j = i;
+        for (; j < n; j++) {
+          if (sql[j] === "<") depth++;
+          else if (sql[j] === ">" && --depth === 0) break;
+          else if (sql[j] === ";" || sql[j] === "'" || sql[j] === '"') {
+            j = n;
+            break;
+          }
+        }
+        if (j < n) {
+          push("ident", sql.slice(i, j + 1));
+          i = j + 1;
+          continue;
+        }
+      }
     }
 
     // Numbers (including decimals, hex, and scientific notation).
@@ -622,10 +799,21 @@ function tokenize(sql: string, dialect: SqlDialect): TokenizeResult {
       continue;
     }
 
-    // Words (keywords and identifiers).
+    // Words (keywords and identifiers). Oracle names may also hold # (emp#, v$session);
+    // BigQuery table paths may hold dashes (my-project.ds.events).
     if (isWordStart(c)) {
       let j = i + 1;
-      while (j < n && isWordPart(sql[j])) j++;
+      while (j < n && (isWordPart(sql[j]) || (sql[j] === "#" && dialect === "oracle"))) j++;
+      if (
+        dialect === "bigquery" &&
+        sql[j] === "-" &&
+        isWordPart(sql[j + 1] ?? "") &&
+        inTablePath()
+      ) {
+        while (j < n && (isWordPart(sql[j]) || (sql[j] === "-" && isWordPart(sql[j + 1] ?? "")))) {
+          j++;
+        }
+      }
       push("word", sql.slice(i, j));
       i = j;
       continue;
@@ -692,11 +880,26 @@ function classify(tokens: Token[]): Token[] {
     for (let k = out.length - 1; k >= 0; k--) if (!isComment(out[k])) return out[k].canon;
     return "";
   };
+  // A keyword, or a word that is one only inside a phrase (START of START WITH).
+  const phraseWord = (k: number): boolean => {
+    const t = tokens[k];
+    if (t?.keyword) return true;
+    return (
+      t?.type === "word" &&
+      SOFT_WORDS.has(t.canon) &&
+      tokens[k - 1]?.text !== "." &&
+      tokens[k + 1]?.text !== "."
+    );
+  };
   for (let i = 0; i < tokens.length; i++) {
+    if (!phraseWord(i) || !PHRASE_FIRST.has(tokens[i].canon)) {
+      out.push(tokens[i]);
+      continue;
+    }
     let merged = false;
     for (let len = 4; len >= 2 && !merged; len--) {
       const part = tokens.slice(i, i + len);
-      if (part.length < len || part.some((t) => !t.keyword)) continue;
+      if (part.length < len || part.some((_, k) => !phraseWord(i + k))) continue;
       const phrase = part.map((t) => t.canon).join(" ");
       if (!PHRASES.has(phrase)) continue;
       const after = PHRASES.get(phrase);
@@ -712,6 +915,21 @@ function classify(tokens: Token[]): Token[] {
       merged = true;
     }
     if (!merged) out.push(tokens[i]);
+  }
+
+  // The name after INTO, TABLE, VIEW, ON, REFERENCES: schema.table (a, b) keeps the blank
+  // before its column list like a bare table (a, b) does.
+  for (let k = 0; k < out.length; k++) {
+    if (!out[k].keyword || !TABLE_INTRO.has(out[k].canon)) continue;
+    let j = k + 1;
+    while (
+      (out[j]?.type === "word" || out[j]?.type === "ident") &&
+      out[j + 1]?.text === "." &&
+      (out[j + 2]?.type === "word" || out[j + 2]?.type === "ident")
+    ) {
+      j += 2;
+    }
+    if (j > k + 1 && (out[j]?.type === "word" || out[j]?.type === "ident")) out[j].table = true;
   }
 
   // A + or - is a sign when nothing that ends an operand stands before it.
@@ -753,6 +971,9 @@ const NO_SPACE_AFTER = new Set(["(", ".", "["]);
 const TABLE_INTRO = new Set([
   "INTO",
   "INSERT INTO",
+  "INSERT OR IGNORE INTO",
+  "INSERT OR REPLACE INTO",
+  "INSERT IGNORE INTO",
   "REPLACE INTO",
   "TABLE",
   "VIEW",
@@ -771,8 +992,18 @@ function spaceBetween(a: Token | null, b: Token, beforeA: Token | null): boolean
     return true;
   // PostgreSQL cast operator hugs its operands: value::type, not value :: type.
   if (a.text === "::" || b.text === "::") return false;
+  // An array slice a[1:2] (PostgreSQL) keeps its colon tight; a colon written against the
+  // word before it stays there (a T-SQL label:).
+  if (a.slice || b.slice) return false;
+  if (b.type === "op" && b.text === ":" && !b.gap) return false;
+  // psql interpolation :'var' and :"var" keeps the colon on its quote.
+  if (a.type === "op" && a.text === ":" && !b.gap && (b.type === "string" || b.type === "ident")) {
+    return false;
+  }
   if (NO_SPACE_BEFORE.has(b.text)) return false;
   if (NO_SPACE_AFTER.has(a.text)) return false;
+  // BigQuery ARRAY<INT64>: the type parameters hug their keyword.
+  if (b.type === "ident" && b.text.startsWith("<")) return false;
   if (a.type === "op" && a.unary) return false;
   // Operator characters written together stay together (pgvector <#>, ~= in standard SQL),
   // unless the second is a sign: = -1.
@@ -783,7 +1014,7 @@ function spaceBetween(a: Token | null, b: Token, beforeA: Token | null): boolean
     // keeps its space. MySQL reads CAST (… as a column name unless IGNORE_SPACE is set.
     if (a.keyword) return b.gap;
     if (a.type === "word" || a.type === "ident") {
-      return b.gap && beforeA !== null && TABLE_INTRO.has(beforeA.canon);
+      return b.gap && (a.table === true || (beforeA !== null && TABLE_INTRO.has(beforeA.canon)));
     }
   }
   return true;
@@ -801,6 +1032,8 @@ interface Frame {
   list: boolean;
   /** BETWEEN was waiting for its AND when the paren opened. */
   between: boolean;
+  /** A JOIN was waiting for its ON when the paren opened (JOIN (SELECT …) x ON …). */
+  join: boolean;
 }
 
 /** Spaces and tabs removed from the end, in one pass from the end. */
@@ -810,13 +1043,60 @@ function trimSpacesEnd(text: string): string {
   return end === text.length ? text : text.slice(0, end);
 }
 
-function formatTokens(tokens: Token[], indent: string, kc: KeywordCase): string {
+/** An open CASE expression. */
+interface CaseFrame {
+  /** WHEN, ELSE and END each start a line. */
+  multi: boolean;
+  /** Indent of the line CASE was written on; END comes back to it. */
+  indent: number;
+  /** Blanks after the indent, so END lines up under a CASE written after a leading comma. */
+  pad: string;
+  /** Paren depth and block depth at CASE, so a WHEN of a nested query is not taken. */
+  paren: number;
+  depth: number;
+}
+
+// Deeper nesting is printed at this indent level: thousands of unclosed CASE or ( would
+// otherwise make every line thousands of blanks long and the output grow quadratically.
+const MAX_INDENT = 40;
+
+// A CASE with more than one WHEN, or longer than this many characters, is laid out with a
+// line per branch; a short CASE WHEN … THEN … ELSE … END stays on its line.
+const CASE_INLINE_MAX = 50;
+
+/** Whether the CASE at `at` gets a line per branch. The scan stops as soon as the answer
+ * is known, so it reads at most about CASE_INLINE_MAX characters of tokens. */
+function caseIsLong(tokens: Token[], at: number): boolean {
+  let depth = 1;
+  let whens = 0;
+  let length = 0;
+  for (let k = at + 1; k < tokens.length; k++) {
+    const t = tokens[k];
+    if (t.text === ";") return false;
+    if (t.type === "comment-line") return true;
+    if (t.keyword && t.canon === "CASE") depth++;
+    else if (t.keyword && t.canon === "END" && --depth === 0) return false;
+    if (depth === 1 && t.keyword && t.canon === "WHEN") whens++;
+    length += t.text.length + 1;
+    if (whens > 1 || length > CASE_INLINE_MAX) return true;
+  }
+  return false;
+}
+
+function formatTokens(
+  tokens: Token[],
+  indent: string,
+  kc: KeywordCase,
+  commas: CommaPosition,
+): string {
   // Finished lines plus the line being written. Trimming and appending touch only the
   // current line, so the output is built in linear time however many lines it has.
   const lines: string[] = [];
   let out = "";
   let lineStart = true;
   let curIndent = 0;
+  let curPad = ""; // blanks after the indent on the current line (a CASE branch line)
+  let commaLine = false; // the current line starts with a leading comma
   let base = 0; // indent of top-level clause keywords in the current (sub)query
   let line = 0; // indent used for argument lines in the current clause
   let inlineParen = 0; // depth of function-call / grouping parens and [ ] brackets
@@ -829,6 +1109,8 @@ function formatTokens(tokens: Token[], indent: string, kc: KeywordCase): string 
   let pendingIndent = 0;
   let afterLineComment = false; // the current line ends in a -- comment
   let between = false; // BETWEEN seen: its AND stays on the line
+  let afterJoin = false; // the last line started with a JOIN
+  let joinOn = false; // inside that JOIN's ON condition: AND / OR go one level deeper
   // Statement state: CREATE … TABLE opens a column list at its first paren.
   let stmtCreate = false;
   let stmtTable = false;
@@ -836,15 +1118,17 @@ function formatTokens(tokens: Token[], indent: string, kc: KeywordCase): string 
   let stmtAlter = false; // ALTER: SET is part of the action (ALTER COLUMN c SET NOT NULL)
   let stmtMerge = false; // MERGE: USING and WHEN … THEN start lines, THEN UPDATE stays
   let triggerHead = false; // CREATE TRIGGER up to FOR EACH / AS: event words stay together
-  let caseDepth = 0; // open CASE expressions: their WHEN is not MERGE's WHEN
+  const cases: CaseFrame[] = []; // open CASE expressions: their WHEN is not MERGE's WHEN
   let mergeWhen = false; // MERGE's WHEN … THEN: its AND stays on the line
   let listOpened = false;
 
-  const newline = (indentLevel: number) => {
-    const level = Math.max(0, indentLevel);
+  const newline = (indentLevel: number, pad = "") => {
+    const level = Math.min(MAX_INDENT, Math.max(0, indentLevel));
     if (!lineStart) lines.push(trimSpacesEnd(out));
-    out = indent.repeat(level);
+    out = indent.repeat(level) + pad;
     curIndent = level;
+    curPad = pad;
+    commaLine = false;
     lineStart = true;
     afterLineComment = false;
   };
@@ -912,15 +1196,45 @@ function formatTokens(tokens: Token[], indent: string, kc: KeywordCase): string 
       triggerHead = false;
     }
     if (tok.keyword && canon === "THEN") mergeWhen = false;
-    if (tok.keyword && canon === "CASE") caseDepth++;
-    if (tok.keyword && canon === "END" && caseDepth > 0) caseDepth--;
     const inList = stack.length > 0 && stack[stack.length - 1].list;
+
+    // CASE: a long one gets a line per WHEN / ELSE, one level in, and END under CASE (also
+    // inside a function call: sum(CASE … END)).
+    if (tok.keyword && canon === "CASE") {
+      flushBreak();
+      // On a line that starts with a leading comma the branches line up under the item,
+      // not under the comma.
+      const afterComma = commaLine;
+      write(applyCase(tok, kc), spaceBetween(prev, tok, beforePrev));
+      cases.push({
+        multi: !stmtGrant && caseIsLong(tokens, i),
+        indent: curIndent,
+        pad: afterComma ? `${curPad}  ` : curPad,
+        paren: inlineParen,
+        depth: stack.length,
+      });
+      remember(tok);
+      continue;
+    }
+    const openCase = cases[cases.length - 1];
+    const ownCase =
+      openCase !== undefined && openCase.paren === inlineParen && openCase.depth === stack.length;
+    if (ownCase && tok.keyword && (canon === "WHEN" || canon === "ELSE" || canon === "END")) {
+      if (canon === "END") cases.pop();
+      if (openCase.multi) {
+        newline(openCase.indent + (canon === "END" ? 0 : 1), openCase.pad);
+        write(applyCase(tok, kc), false);
+        pendingBreak = false;
+        remember(tok);
+        continue;
+      }
+    }
 
     // MERGE: USING and each WHEN … THEN branch start a line at the statement indent.
     if (
       stmtMerge &&
       clauseLevel &&
-      caseDepth === 0 &&
+      cases.length === 0 &&
       tok.keyword &&
       (canon === "USING" || canon === "WHEN")
     ) {
@@ -960,6 +1274,8 @@ function formatTokens(tokens: Token[], indent: string, kc: KeywordCase): string 
       pendingBreak = true;
       pendingIndent = line;
       between = false;
+      afterJoin = false;
+      joinOn = false;
       listOpened = true;
       remember(tok);
       continue;
@@ -980,15 +1296,23 @@ function formatTokens(tokens: Token[], indent: string, kc: KeywordCase): string 
       !mergeWhen &&
       tok.keyword &&
       NEWLINE_KW.has(canon) &&
-      !(between && canon === "AND")
+      !(between && canon === "AND") &&
+      // AND / OR inside a CASE belong to its WHEN condition.
+      !(ownCase && (canon === "AND" || canon === "OR"))
     ) {
-      newline(line);
+      const isJoin = canon.endsWith("JOIN") || canon.endsWith("APPLY");
+      if (isJoin) {
+        afterJoin = true;
+        joinOn = false;
+      }
+      newline(joinOn && !isJoin ? line + 1 : line);
       write(applyCase(tok, kc), false);
       pendingBreak = false;
       remember(tok);
       continue;
     }
     if (canon === "AND" && tok.keyword) between = false;
+    if (clauseLevel && tok.keyword && canon === "ON" && afterJoin) joinOn = true;
     if (clauseLevel && tok.keyword && canon === "BETWEEN") between = true;
 
     // ---- Parentheses and brackets ----
@@ -999,14 +1323,14 @@ function formatTokens(tokens: Token[], indent: string, kc: KeywordCase): string 
       flushBreak();
       write(tok.text, spaceBetween(prev, tok, beforePrev));
       if (sub || sub2) {
-        stack.push({ base, line, open: curIndent, list: false, between });
+        stack.push({ base, line, open: curIndent, list: false, between, join: afterJoin });
         base = line + 1;
         line = base;
         pendingBreak = true;
         pendingIndent = base;
       } else if (list) {
         listOpened = true;
-        stack.push({ base, line, open: curIndent, list: true, between });
+        stack.push({ base, line, open: curIndent, list: true, between, join: afterJoin });
         base = curIndent + 1;
         line = base;
         pendingBreak = true;
@@ -1027,6 +1351,8 @@ function formatTokens(tokens: Token[], indent: string, kc: KeywordCase): string 
         base = f.base;
         line = f.line;
         between = f.between;
+        afterJoin = f.join;
+        joinOn = false;
         newline(f.list ? f.open : line);
         write(")", false);
         pendingBreak = false;
@@ -1041,14 +1367,20 @@ function formatTokens(tokens: Token[], indent: string, kc: KeywordCase): string 
     if (tok.type === "punct" && tok.text === ",") {
       // After a -- comment the comma starts the next line (leading-comma style).
       const leading = afterLineComment;
-      write(",", false);
       // A comment written after the comma stays on the comma's line.
       const note = tokens[i + 1];
       const trailingNote = note?.type === "comment-line" && !note.nl;
-      if (clauseLevel && !leading && !stmtGrant && !triggerHead && !trailingNote) {
+      const breaks = clauseLevel && !leading && !stmtGrant && !triggerHead && !trailingNote;
+      // Leading commas: the comma opens the next item's line, unless a comment follows it.
+      if (breaks && commas === "leading" && !isComment(note)) {
         newline(line);
-        pendingBreak = false;
+        write(",", false);
+        commaLine = true;
+      } else {
+        write(",", false);
+        if (breaks) newline(line);
       }
+      if (breaks) pendingBreak = false;
       remember(tok);
       continue;
     }
@@ -1062,13 +1394,15 @@ function formatTokens(tokens: Token[], indent: string, kc: KeywordCase): string 
       inlineParen = 0;
       stack.length = 0;
       between = false;
+      afterJoin = false;
+      joinOn = false;
       stmtCreate = false;
       stmtTable = false;
       stmtGrant = false;
       stmtAlter = false;
       stmtMerge = false;
       triggerHead = false;
-      caseDepth = 0;
+      cases.length = 0;
       mergeWhen = false;
       listOpened = false;
       if (nextVisible(i + 1)) {
@@ -1192,7 +1526,7 @@ export function formatSql(sql: string, options: SqlFormatOptions = {}): SqlResul
 
   const { tokens: raw, code } = tokenize(sql, dialect);
   const tokens = classify(raw);
-  const output = formatTokens(tokens, indent, kc);
+  const output = formatTokens(tokens, indent, kc, options.commaPosition ?? "trailing");
   return stats(output, tokens, code);
 }
 

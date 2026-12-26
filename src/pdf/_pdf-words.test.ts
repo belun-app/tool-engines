@@ -660,6 +660,23 @@ describe("hyphenLink", () => {
     expect(hyphenLink("self-", "incompatibility", v)).toBe("keep");
   });
 
+  // arxiv-math-2612.10479's references: "Commentarii Math-" / "ematici Helvetici", where
+  // "Math." abbreviates other journals' names and the text writes "mathematical".
+  it("joins a long head the document never writes apart when a solid word runs on into it", () => {
+    const lines = (...more: string[]) =>
+      vocabularyOf([
+        ["Trans.", "Amer.", "Math.", "Soc.", "and", "Math.", "Ann.", "Commentarii", "Math-"],
+        ["ematici", "Helvetici", "and", "the", "Gulf", "security", ...more],
+      ]);
+    expect(hyphenLink("Math-", "ematici", lines())).toBe("keep");
+    expect(hyphenLink("Math-", "ematici", lines("mathematical", "surveys"))).toBe("join");
+    // A solid word that runs on from the tail into other letters says nothing of this head.
+    expect(hyphenLink("Gulf-", "wide", lines("gulfstream"))).toBe("keep");
+    expect(hyphenLink("security-", "critical", lines("securityguard"))).toBe("keep");
+    // A head written apart from the break stays a word whatever runs on from the tail.
+    expect(hyphenLink("Math-", "ematici", lines("ematici", "mathematical"))).toBe("keep");
+  });
+
   it("keeps a hyphen at parts the document writes in other compounds", () => {
     const v = vocabularyOf([
       ["three-sevenths", "in", "2000,", "four-"],

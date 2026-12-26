@@ -16,6 +16,9 @@
  * on the page. The stamp is written into its own content stream after a restore, which keeps
  * it in place when the original page leaves an unbalanced `q` behind. Bookmarks, links, form
  * fields, page labels and the title are carried into the new file.
+ *
+ * For printed books the facing layout mirrors left and right on even pages, so the number
+ * stays on the outer edge; the selection can be narrowed to odd or even pages.
  */
 
 import {
@@ -59,6 +62,16 @@ export type NumberPosition =
 export type NumberFont = "helvetica" | "helvetica-bold" | "times" | "times-bold" | "courier";
 
 /**
+ * `single`: every page uses the chosen position. `facing`: a printed book or a booklet — odd
+ * pages (right-hand) use it, even pages (left-hand) get it mirrored, so a right corner becomes
+ * the left one and the number always sits on the outer edge.
+ */
+export type PageLayout = "single" | "facing";
+
+/** Narrows the selection to odd or even physical pages. */
+export type PageParity = "all" | "odd" | "even";
+
+/**
  * File names (without .ttf) of the bundled Belun Sans / Serif / Mono faces that stand in for
  * each built-in font when a label needs letters outside Latin-1. They are subsets of Arimo,
  * Tinos and Cousine (SIL OFL), whose letters are as wide as Helvetica, Times and Courier.
@@ -92,6 +105,12 @@ export interface PageNumberOptions {
   margin?: number;
   /** Which pages get a number, e.g. "2-". Empty or omitted means every page. */
   ranges?: string;
+  /** Only odd or only even pages of the selection. Numbers still count every page. */
+  parity?: PageParity;
+  /** `facing` mirrors left and right on even pages. Defaults to `single`. */
+  layout?: PageLayout;
+  /** Text colour as #rrggbb or #rgb. Defaults to black. */
+  color?: string;
   /**
    * A TrueType font for labels with letters the built-in fonts lack (see `needsUnicodeFont`),
    * normally the `UNICODE_FACES` face of `font`. Not used for Latin labels.
@@ -111,6 +130,8 @@ export type NumberError =
   | "format_empty"
   | "bad_range"
   | "out_of_range"
+  | "parity_empty"
+  | "color"
   | "glyphs"
   | "font"
   | "failed";
@@ -156,6 +177,7 @@ const DEFAULTS = {
   font: "helvetica" as NumberFont,
   fontSize: 11,
   margin: 36,
+  color: "#000000",
 };
 
 const BASE_FONTS: Record<NumberFont, string> = {
@@ -304,10 +326,53 @@ export function clampedValues(options: PageNumberOptions): {
   };
 }
 
+/** A colour component with three decimals, enough for 8-bit channels. */
+function fmt3(n: number): string {
+  return String(Math.round(n * 1000) / 1000);
+}
+
 function fmt(n: number): string {
   if (!Number.isFinite(n)) return "0";
   const rounded = Math.round(n * 100) / 100;
   return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2);
+}
+
+/**
+ * A CSS hex colour as PDF fill components 0–1, or null when it is not one. Accepts #rgb and
+ * #rrggbb, with or without the hash.
+ */
+export function parseHexColor(value: string | undefined): [number, number, number] | null {
+  const raw = (value ?? DEFAULTS.color).trim().replace(/^#/, "");
+  const hex = /^[0-9a-f]{3}$/i.test(raw)
+    ? raw.replace(/./g, (c) => c + c)
+    : /^[0-9a-f]{6}$/i.test(raw)
+      ? raw
+      : null;
+  if (!hex) return null;
+  return [0, 2, 4].map((i) => Number.parseInt(hex.slice(i, i + 2), 16) / 255) as [
+    number,
+    number,
+    number,
+  ];
+}
+
+/** The position mirrored left to right: bottom-left becomes bottom-right; centres stay. */
+export function mirrorPosition(position: NumberPosition): NumberPosition {
+  if (position.endsWith("-left")) return position.replace("-left", "-right") as NumberPosition;
+  if (position.endsWith("-right")) return position.replace("-right", "-left") as NumberPosition;
+  return position;
+}
+
+/**
+ * Where the number goes on physical page `page` (1-based). In a facing layout even pages are
+ * left-hand pages and get the mirror image of the chosen position.
+ */
+export function positionForPage(
+  position: NumberPosition,
+  layout: PageLayout | undefined,
+  page: number,
+): NumberPosition {
+  return layout === "facing" && page % 2 === 0 ? mirrorPosition(position) : position;
 }
 
 /* ------------------------------------------------------------------ *
@@ -345,12 +410,12 @@ interface Shaped {
 
 function stampContent(
   shaped: Shaped,
-  placement: { position: NumberPosition; fontSize: number; margin: number },
+  placement: { position: NumberPosition; fontSize: number; margin: number; fill: string },
   rotation: number,
   box: { x0: number; y0: number; width: number; height: number },
 ): string {
   const { matrix, viewWidth, viewHeight } = viewTransform(rotation, box);
-  const { fontSize, margin, position } = placement;
+  const { fontSize, margin, position, fill } = placement;
   const { x, y } = stampPosition(position, shaped.width, fontSize, margin, viewWidth, viewHeight);
 
   return [
@@ -358,7 +423,7 @@ function stampContent(
     `${matrix.map(fmt).join(" ")} cm`,
     "BT",
     `/${FONT_RESOURCE} ${fmt(fontSize)} Tf`,
-    "0 g",
+    fill,
     `${fmt(x)} ${fmt(y)} Td`,
     `<${shaped.hex}> Tj`,
     "ET",
@@ -476,9 +541,12 @@ export async function addPageNumbers(
   const format = cleanFormat(options.format);
   const { fontSize, margin, startNumber: start } = clampedValues(options);
   const font = options.font ?? DEFAULTS.font;
-  const placement = { position: options.position ?? DEFAULTS.position, fontSize, margin };
+  const position = options.position ?? DEFAULTS.position;
+  const rgb = parseHexColor(options.color);
 
   if (!format.includes("{n}")) return { ...empty, error: "no_n" };
+  if (!rgb) return { ...empty, error: "color", errorToken: options.color ?? "" };
+  const fill = rgb.every((c) => c === 0) ? "0 g" : `${rgb.map(fmt3).join(" ")} rg`;
 
   const parsed = await open(data, inflate);
   if (!parsed.doc) return { ...empty, error: parsed.error ?? "damaged" };
@@ -499,6 +567,11 @@ export async function addPageNumbers(
     targets = ranges.pages;
   } else {
     targets = Array.from({ length: pageCount }, (_, i) => i + 1);
+  }
+  const parity = options.parity ?? "all";
+  if (parity !== "all") {
+    targets = targets.filter((page) => page % 2 === (parity === "odd" ? 1 : 0));
+    if (targets.length === 0) return { ...empty, pageCount, error: "parity_empty" };
   }
 
   // Numbers advance with the physical page, not with the selection, so skipping a cover page
@@ -564,6 +637,12 @@ export async function addPageNumbers(
   const selections: PageSelection[] = doc.pages.map((page, i) => {
     const label = labels.get(i + 1);
     if (label === undefined || !label.trim()) return { index: i };
+    const placement = {
+      position: positionForPage(position, options.layout, i + 1),
+      fontSize,
+      margin,
+      fill,
+    };
     const content = stampContent(
       shape(label),
       placement,

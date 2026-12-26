@@ -5,7 +5,7 @@
  */
 
 /** The version of this package. */
-export const version = "0.4.0";
+export const version = "0.5.0";
 
 /** Every module subpath: `import("@belun-app/tool-engines/" + subpath)`. */
 export const modules = [
@@ -85,6 +85,7 @@ export const modules = [
   "math/triangle-geometry",
   "math/triangle-number",
   "math/triangle-steps",
+  "math/work-calendar",
   "math/age-calculator",
   "math/aspect-ratio-calculator",
   "math/bmi-calculator",
@@ -277,6 +278,7 @@ export const modules = [
   "utility/barcode-draw",
   "utility/barcode-gs1",
   "utility/barcode-tables",
+  "utility/emoji-data",
   "utility/password-dict",
   "utility/password-match",
   "utility/pomodoro-core",

@@ -4,6 +4,417 @@ All notable changes to this package are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/) (before 1.0, minor versions may break APIs).
 
+## [0.5.0] - 2026-12-26
+
+PDF to Word (`pdf/pdf-to-word`, `convertPdf`) repairs its output in these cases: tables in pages
+of columns; typewritten scans and code set in a fixed-pitch font; paragraphs cut by a proof's end
+mark, a bibliography label, a stack of scripts or a figure; a line whose last piece is a lone
+square; some words divided at a line end; headings found from bookmark titles; and the fonts Word
+is given for Chinese, Japanese and Korean text. It takes less time and memory for the same
+output. Other documents convert as with 0.4.0, and its API does not change.
+
+Engines rebuilt with their tools change their output or their API, among them
+`math/discount-calculator`, `text/remove-line-breaks`, `text/word-frequency-counter`,
+`utility/random-number-generator` and `dev/text-to-hex-converter`: read **Changed** before
+upgrading.
+
+### Added
+
+- `math/work-calendar`: dates as UTC midnights and working days under three calendars (`"none"` for
+  Monday to Friday, `"us"` for the US federal holidays as observed from 1986, `"ru"` for the Russian
+  production calendar of 2025–2027), used by `math/date-calculator` and
+  `math/days-between-dates-calculator`.
+- `utility/emoji-data`: the emoji rows of Unicode Emoji 18.0 with the English and Russian names and
+  keywords of CLDR 49.1, which `utility/emoji-picker` reads (`EMOJI_ROWS`, `EMOJI_VERSION`,
+  `CLDR_VERSION`).
+
+### Fixed
+
+PDF to Word
+
+- A table in a page of columns keeps the width of the column it stands in. 0.4.0 fitted it to
+  the narrowest column of the page, so a table could come out far narrower than in the PDF and
+  Word set its cells one character to a line. NIST FIPS 197: 60 → 51 Word pages. A table scaled
+  down to its column scales its cell margins, decimal tab stops and indents with it. A page
+  whose table Word would run across the next column is written column after column, the table
+  at its own width.
+- Scanned typewritten pages are written at the size of their typewriter's pitch, so their lines
+  no longer wrap in Word. Code or typescript that a page break cuts goes on line by line, not
+  joined into one long line. Code of several lines set in TeX's typewriter font comes out 1.5–2
+  pt smaller than printed, since Courier New is wider than that font: its lines stay whole.
+- The last line of a proof with its end mark at the right edge stays in its paragraph, also
+  across a page break, and the mark keeps its place. Two-line bibliography entries with labels
+  such as "[8]" or "[BS94]" stay one paragraph. A line containing a stack of sub- and
+  superscripts no longer breaks its paragraph or turns into tabs.
+- A paragraph that a figure or a table with its caption cuts in two (at a page break, a column
+  break or in the middle of a page) is one paragraph again, with the figure after it.
+- A word divided at a line end whose second part the document never writes on its own is
+  joined when the document writes a whole word that runs on into it ("Commentarii Math-" /
+  "ematici" beside "mathematical"); it had kept its hyphen, read as a compound of two words.
+- A line whose last piece is a lone square (a form's "text … □") sets the square at a right
+  tab.
+- Chinese, Japanese and Korean fonts are given to Word by the names Word knows them by
+  (MingLiU, SimSun, MS Mincho, Yu Gothic, Malgun Gothic, Noto and Source Han CJK, Kozuka,
+  Adobe's Asian fonts and others), not split at the capitals ("Ming Li U"), so Word sets CJK
+  text in the PDF's typeface where the font is installed. Names spelled in GBK, Big5, Shift JIS
+  or EUC-KR are read too. CJK text is never given a Latin font as its East Asian face, and CJK
+  text of two CJK fonts in one line keeps each font. Paragraphs in Microsoft JhengHei,
+  Microsoft YaHei, Malgun Gothic, Yu Gothic or Meiryo are spaced for Word's own line height of
+  those fonts.
+- Bookmark titles are read in the PDF's own text encoding (PDFDocEncoding), so a heading whose
+  bookmark title holds typographic quotes or dashes is found in every browser and Node version,
+  and the output is the same on all of them.
+
+### Changed
+
+PDF to Word
+
+- Faster: documents with many ruled tables convert in less time (IRS Publication 596: 6% less
+  than with 0.4.0), and JPEG 2000 pictures decode about 8% faster; the output is unchanged.
+- Lower peak memory: the parsed file, pages, fonts and decoded pictures are let go before the
+  .docx is written, and the document XML is no longer copied whole; the output is unchanged.
+  The largest document we test peaks at 1,211 MB instead of 1,349 MB. The formula reader
+  empties its caches when a conversion ends. `pdf/pdf-to-jpg` counts a decoded picture's
+  memory by the buffer it holds.
+
+Engines rebuilt with their tools
+
+- `dev/credit-card-validator`: a Luhn check of any digit string, without the card-network rules.
+  `checkLuhnNumber(input)` returns `status` (`"valid" | "invalid" | "too-short" | "empty"`), the
+  `digits` read (at most `MAX_LUHN_DIGITS`, 100), the `ignored` and `truncated` counts and a
+  `breakdown`. `luhnBreakdown(digits)` gives every step of the sum (`steps` with `digit`, `doubled`
+  and `value`; `sum`, `valid`, `expectedCheckDigit`, `appendDigit`) and `luhnCheckDigit(payload)`
+  the digit to append; both throw a `TypeError` on anything but ASCII digits. `luhnCheck` and
+  `validateCardNumber` are unchanged. New `checkLuhnNumber`, `luhnBreakdown`, `luhnCheckDigit`,
+  `MAX_LUHN_DIGITS` and the types `LuhnNumberResult`, `LuhnBreakdown`, `LuhnStep`.
+- `dev/cron-expression-generator`: `describeCron(expression, lang?, now?, options?)` takes
+  `CronOptions`: `timeZone`, an IANA name ("UTC", "Europe/Moscow") in which the runs and the skipped
+  and repeated hours are computed (an unknown name falls back to the device's zone), and `count`, 1
+  to 50 upcoming runs (5 by default). The result adds `timeZone` (the zone used, "" for the
+  device's) and `conversions`. A Quartz, Spring or AWS EventBridge expression (six or seven fields,
+  `cron(...)`, or `?` in a day field) is still invalid, but its error now names the dialect, and
+  `conversions` gives the 5-field crontab lines that run at the same times (`reading`, `expression`;
+  two lines when Quartz and Spring read the weekday numbers differently) or the error says why there
+  is none (a seconds or year field, L, W or #, both day fields set). A fixed time that the clocks
+  skip is listed at the moment they jump, before the runs of that minute. New `isKnownTimeZone` and
+  the types `CronOptions`, `CronConversion`, `CronDialect`.
+- `dev/px-to-rem-converter`: `CssUnit` adds `"pt"` and `"%"` (`CSS_UNITS`), which `convertCssUnits`
+  also takes. `convertCssLength(value, unit, rootFontSize, parentFontSize?)` returns px, rem, em, pt
+  and `percent` (`CssLengths`), em and % following the parent's font size, and `null` for invalid
+  input instead of zeros. `parseCssLength(input, lang?)` reads a typed or pasted length (`24px`,
+  `150%`, `1e3px`, `font-size: 16px;`, `1,5rem` with `lang` "ru") as `value` and `unit` (`null`
+  without one), or gives an `error` (`LengthError`: `empty`, `invalid`, `unsupported-unit` with the
+  unit, `not-positive`); `parseFontSize` reads a root or parent size, `62.5%` as 10px.
+  `convertStylesheetPx(css, { rootFontSize, keepHairlines?, decimals? })` turns px into rem in
+  declaration values and leaves selectors, names, comments, strings, `url()`, at-rule conditions and
+  (by default) values of 1px or less alone, counting them in `converted`, `keptHairlines` and
+  `keptInQueries`. `formatCssNumber` now keeps 5 decimals by default instead of 4 (`CSS_DECIMALS`)
+  and never writes "-0". New `formatCssLength`, `isRounded`, `PT_PER_PX`.
+- `dev/sql-formatter`: three more dialects, `"sqlite"`, `"oracle"` and `"bigquery"` (`SQL_DIALECTS`
+  lists all seven): SQLite brackets and `:1` binds; Oracle `q'[…]'` strings, names with `#` and
+  `&name` substitution variables; BigQuery double-quoted, raw, bytes and triple-quoted strings, `#`
+  comments, `ARRAY<…>` and `STRUCT<…>` types and table paths with dashes. New option
+  `commaPosition: "trailing" | "leading"` (`CommaPosition`) for lists laid out one item per line;
+  `minifySql` ignores it. The same input is laid out differently in every dialect: a CASE with more
+  than one WHEN or over 50 characters gets a line per WHEN and ELSE, with END under CASE; AND and OR
+  that continue a JOIN's ON go one level under the JOIN, and inside a CASE stay on its line;
+  `QUALIFY` and `PREWHERE` are clauses, and `INSERT OR IGNORE INTO`, `INSERT OR REPLACE INTO`,
+  `INSERT IGNORE INTO`, `START WITH`, `CONNECT BY`, `FETCH FIRST`, `FETCH NEXT` and `ARRAY JOIN`
+  start their own lines; an array slice `a[1:2]` keeps its colon tight, `:1` is one bind parameter,
+  and `schema.table (a, b)` keeps the blank before its column list. Indentation stops growing after
+  40 levels.
+- `dev/text-to-hex-converter`: `textToHex(text, options?)` takes `encoding` (`HexEncoding`: UTF-8 by
+  default, `"utf-16le"`, `"utf-16be"`, `"windows-1251"`, `"koi8-r"`, `"ibm866"`, `"windows-1252"`),
+  `separator`, `prefix` (`0x`, `\x`, `%`) and `case`; the result adds `unencodable`, the characters
+  the code page lacks, which are left out of the hex. `hexToText(hex, options?)` takes `encoding`
+  and no longer refuses the whole input over one bad group: a group that is not hex or has an odd
+  number of digits is skipped and listed in `issues` (`HexIssue`: `not-hex`, `odd-digits`,
+  `odd-bytes`, `invalid-utf8`, `invalid-utf16`) and the rest is decoded; `isValid` is false whenever
+  there is an issue, invalid UTF-8 included. Digits are read in the groups the separators make, so
+  `4 865` is no longer `48 65`. It also reads `\x`, `%` and a trailing `h`, pipes between bytes, and
+  `xxd` or `hexdump -C` dumps (`dump`), and reports a byte-order mark of the chosen encoding in
+  `bom`. New `encodeText`, `decodeBytes`, `parseHex`, `formatBytes`, `breakdown` (each character's
+  code point and bytes), `suggestEncodings` (other encodings that read as text, best first),
+  `HEX_ENCODINGS`, `HEX_SEPARATORS`, `HEX_PREFIXES`.
+- `image/exif-metadata-remover`: WebP files are cleaned too (`StrippableFormat` adds `"webp"`). Only
+  the blocks needed to show the picture as before are kept: in JPEG the JFIF header, the ICC profile
+  and Adobe's colour marker, so thumbnails, multi-picture data, C2PA Content Credentials and vendor
+  segments are removed as well; in PNG the colour, transparency, density and animation chunks, so
+  unknown ancillary chunks are removed; in every format the data after the end of the image (extra
+  pictures, Motion Photo video) is removed. A PNG without `IEND` is `corrupt`. `keepOrientation` now
+  also writes the orientation into PNG and WebP files. `removed` lists its keys in file order and
+  gains `c2pa`, `mpf`, `thumbnail`, `vendor` and `trailer`; XMP in a PNG text chunk counts as `xmp`.
+  The result adds `removedBytes`, `kept`, `gps` (signed decimal degrees) and `detected` (`heic`,
+  `avif`, `gif`, `tiff` or `bmp` for an unsupported file). `fields` reads far more from EXIF, IPTC
+  and XMP (artist, the name the camera is registered to, copyright, serial numbers, lens,
+  description, title, keywords, location, PNG text by keyword in `name`), most sensitive first,
+  values cut at 300 characters, and writes dates as `YYYY-MM-DD HH:MM:SS` (`normaliseDate`). New
+  `zipCleanFiles` (the clean copies in one stored ZIP) and `MAX_BATCH_FILES`.
+- `image/online-signature`: the existing exports are unchanged. New `SignaturePad` records pointer
+  input as strokes: a pen that leaves the drawing area ends its stroke on the edge and starts a new
+  one where it comes back, `undo()` removes all strokes of the last pen-down (`PadStroke`, `Pen`)
+  and `resize()` scales the drawing into a new size; `clampPoint`. For typed signatures,
+  `SIGNATURE_FONTS` describes four handwriting fonts with Latin and Cyrillic letters (Great Vibes,
+  Marck Script, Bad Script, Caveat; the woff2 files they name are not part of this package) with
+  `LATIN_RANGE` and `CYRILLIC_RANGE`; `checkSignatureName` normalises a name and refuses it as
+  `empty`, `too-long` (over `NAME_MAX_LENGTH`, 50) or `unsupported`, with the characters those fonts
+  lack (`NameCheck`); `typedLayout` sizes the image from the measured ink box (`TextBox`). For a
+  photo of a signature, `extractInk(src, width, height, { sensitivity, color })` makes the paper
+  transparent, estimating its brightness block by block so that shadows do not become ink, and drops
+  specks (`InkResult` with `bounds`, `inkShare` and `specks`); `fitWithin`, `padBox`,
+  `PHOTO_MAX_SIDE`, `PHOTO_MIN_SIDE`, `EXPORT_SCALE`, `TRIM_PADDING`.
+- `math/burn-rate-calculator`: `calculateRunway` gives an `error` code (`RunwayError`: `invalid`,
+  `negative`, `growth-range` for a growth rate outside (−100 %, 1000 %], `no-flows`, `too-large`
+  above `MAX_AMOUNT` = 10^15) where it returned an empty result; growth above 1000 % a month is now
+  rejected. Break-even is found apart from the cash and followed for 50 years (`MAX_VERDICT_MONTHS`
+  = 600), so `breakEvenMonth` can lie past month 60 or after the month the cash runs out, where it
+  was `null`. The result adds `verdict` (`RunwayVerdict`: `profitable`, `alive`, `late`, `never`,
+  `costs-outgrow`), `costsOvertakeMonth` and `cashOutMonth` (also past the 60-month table).
+  `defaultAlive` is now true for `profitable` and `alive` only: a break-even after month 60 counts,
+  revenue that covers spend today but is overtaken by it later does not. New `targetRunway` (cash to
+  add, or the highest month-1 spend, for the cash to last 1–60 months), `burnFromBalances` (average
+  burn from two bank balances), `parseAmount` (amounts such as "$500k", "1,5 млн" or "500 тыс."; on
+  Russian input "500,000" is 500 000, flagged with `commaGrouping`), `addMonths`, `cashOutDate`,
+  `MAX_GROWTH_PCT`.
+- `math/compound-interest-calculator`: the error code `invalid` is split by field into
+  `principal-invalid`, `principal-negative`, `rate-invalid`, `term-invalid`, `contribution-invalid`,
+  `contribution-negative` and `nothing-to-grow` (`rate-too-low`, `term-too-short`, `term-too-long`
+  and `overflow` stay); `invalid` is left only for an unsupported compounding or contribution
+  frequency. Fields are checked in the order principal, rate, term, frequency, contribution, so the
+  code names the first one to fix; a zero or negative term is `term-too-short` and an infinite one
+  `term-too-long`. `errorField(error)` gives the field a code is about. The new option
+  `inflationPct` fills the new result field `realFinalAmount`, the final amount in today's money
+  (`null` without the option; `inflation-invalid` for −100 % or below or not a number). New
+  `yearsToDouble(annualRatePct, compoundsPerYear)` and `RU_KEY_RATE_MAX` (the highest Bank of Russia
+  key rate of the tax year, 16 % for 2026).
+- `math/date-calculator`: `calculateDate(start, offset, direction?, businessDaysOnly?, calendar?)`
+  takes a holiday calendar (`HolidayCalendar`: `"none"` by default, `"us"` or `"ru"`); in
+  business-day mode its holidays are skipped and a Saturday the Russian calendar makes a working day
+  counts. Working days are counted as spreadsheet WORKDAY counts them: a start on a weekend is no
+  longer moved to Monday first, so Saturday plus one working day is Monday (it was Tuesday) and the
+  start day is not in `weekendDaysSkipped`. Offsets are no longer truncated or clamped: a fraction
+  or a non-number is `error: "not-integer"` and a value above `MAX_OFFSET_PART` (120,000)
+  `too-large`, both with `errorField`; a bad start date is `invalid-start` and a result outside
+  years 1–9999 `out-of-range` (`DateCalculatorError`). Start dates in years 1–99 are accepted. The
+  result adds `error`, `errorField`, `holidaysSkipped`, `isDayOff`, `isHoliday`, `nextWorkingDate`
+  and `calendarGap` (the calendar has no holiday data for a year the calculation touched). New
+  `checkOffsetPart`, `MAX_OFFSET_PART`, and from `math/work-calendar` `countWorkingDays`,
+  `usFederalHolidays`, `RU_CALENDAR`, `RU_FIRST_YEAR`, `RU_LAST_YEAR`, `US_FIRST_YEAR` and the types
+  `RuCalendarYear`, `UsHoliday`, `WorkingDayCount`.
+- `math/days-between-dates-calculator`: `daysBetweenDates(start, end, includeEndDate, calendar?)`
+  takes a `HolidayCalendar` (`"none"` by default) and adds `workingDays`, `daysOff`, `holidays` and
+  `calendarGap` to the result; with the end date included, `workingDays` matches NETWORKDAYS.
+  `weekdays` and `weekendDays` still count Monday–Friday and Saturday–Sunday. Dates in years 1–99
+  are accepted (they were invalid). New type export `HolidayCalendar`.
+- `math/discount-calculator`: money is worked in exact decimals and each line is rounded half up
+  once, so price − first discount − coupon = sale price;
+  `calculateDiscount(price, percent, second?, options?)` and `calculatePercentOff` take
+  `options.decimals` (`2` by default, `0` for currencies without cents). Out-of-range input is no
+  longer clamped: a percentage below 0 or above 100, or a price of 0, below 0 or above `MAX_PRICE`
+  (10^12), gives `valid: false` with `error: { field, code }` (`DiscountError`, `DiscountField`,
+  `DiscountErrorCode`). `effectivePercent` comes from the two percentages, 100 − (100 − a)(100 − b)
+  / 100, and is kept to six decimals instead of two. `calculatePercentOff(was, now, options?)`
+  changes its result: `discountPercent` and `savings` are replaced by `percent` and `amount`, a new
+  price above the old one is valid and reported as `change: "increase"` (it was invalid), and
+  `restorePercent` gives the rise that undoes a discount. New `calculateOriginalPrice` (the price
+  before the discounts from the sale price; `full-discount` at 100 %), `checkPrice`, `checkPercent`,
+  `stackedPercent`, `restorePercent`, `MAX_PRICE`, and the types `PriceChange`,
+  `OriginalPriceResult`, `DiscountOptions`.
+- `math/pace-calculator`: `PaceInput` takes `negativeSplitPercent` (0 to
+  `MAX_NEGATIVE_SPLIT_PERCENT` = 20: how much faster the second half is run), and split times follow
+  the two half paces. The result adds `error` (`PaceError`: `distance`, `time`, `pace` or `split`,
+  the input that is missing or out of range), `paceSeconds` (in the input unit),
+  `firstHalfPaceSeconds` and `secondHalfPaceSeconds`. `splits` gains a row at halfway when that is
+  not a whole unit (13.1 in a marathon in miles), and each split has `halfway`. New `riegelTime` and
+  `raceTimes` (5 km, 10 km, 10 miles, half marathon and marathon at the same pace and by Riegel's
+  formula; `RACES`, `RIEGEL_EXPONENT` = 1.06), `convertDistance`, `convertPace`, `timeFromParts` and
+  `paceFromParts` (NaN for a negative field), `paceFromSpeed`, `clockParts`, `KM_PER_MILE`, and the
+  types `Race`, `RaceTime`.
+- `math/scientific-calculator`: `evaluateExpression` reads `root(x, n)` (also `nthroot`; the real
+  root of a negative number for an odd `n`), `ncr(n, r)` and `npr(n, r)`, angles in degrees, minutes
+  and seconds (`30°15′20″`, also written with `º`, `'` and `"`, converted to the angle mode), `lg`
+  (base 10) and the names `tg`, `ctg`, `cosec`, `arcsin`, `arccos`, `arctg`, `arctan`, `sh`, `ch`
+  and `th`. `CalculatorErrorCode` gains `combinations` and `angle-format`, and the `arguments`
+  message now names `root`, `nCr` and `nPr`. New `formatDms` (degrees as 36°52′11.63″).
+- `math/statistics-calculator`: `calculateStatistics` adds `sumOfSquares`, `standardError`,
+  `coefficientOfVariation` (a fraction), `skewness` (as Excel SKEW) and `kurtosis` (excess, as Excel
+  KURT), each `null` where it is not defined (too few values, no spread, or a mean of 0), and
+  `frequencies`, every distinct value with its count (`FrequencyRow`). The existing fields are
+  unchanged.
+- `math/time-duration-calculator`: `durationBetween(start, end, breakMinutes?, endDayOffset?)` takes
+  the day the end falls on (0, the default, keeps the overnight reading; 1 is the next day, so 08:00
+  to 08:00 is 24 hours; up to `MAX_END_DAY_OFFSET` = 36,600, and a negative or fractional offset is
+  invalid); the result adds `breakExceedsSpan`. `parseDuration` and `sumDurations` read days
+  (`1d 6h`, `2 суток`) and a comma or "and" / "и" between units (`1 day, 2 hours`, `1 ч и 30 мин`),
+  which they rejected. New `splitDays`, `joinNumbers` and the type `DayParts`.
+- `media/voice-recorder`: `computeWaveformPeaks` with fewer samples than buckets repeats the sample
+  an empty bucket falls on instead of giving it 0; the other existing exports are unchanged. New:
+  `setWebmDuration` writes the Duration into a MediaRecorder WebM so players show its length
+  (`readWebmTimeline` reads the block times); `muxM4a` wraps raw AAC-LC frames in an .m4a file with
+  the index at the front (`aacAudioSpecificConfig`, `AAC_FRAME_SAMPLES`); `trimFrames` turns a start
+  and end in seconds into a frame range of at least `MIN_TRIM_SECONDS`; `microphoneOptions` lists
+  the audio inputs of `enumerateDevices()`, numbered while the browser hides their labels;
+  `isEmptyTake` (shorter than `MIN_TAKE_MS`, 500 ms, or no bytes); sizes `bytesPerMinute`,
+  `wavBytesPerMinute`, `decodedBytesPerMinute` and `liveBitrateKbps`. New constants
+  `RECORD_BITRATE`, `M4A_BITRATES`, `EXPORT_SAMPLE_RATE` and types `TrimFrames`, `WebmTimeline`,
+  `WebmDurationFix`, `M4aInput`, `DeviceLike`, `MicrophoneOption`.
+- `pdf/add-page-numbers-to-pdf`: new options `parity` (`PageParity`: `"all" | "odd" | "even"`; only
+  the odd or the even pages of the selection get a number, which still counts every page),
+  `layout: "facing"` (`PageLayout`: even pages get the position mirrored, so the number stays on the
+  outer edge) and `color` (`#rgb` or `#rrggbb`, black by default). New errors `parity_empty` (no
+  page of the selection has that parity) and `color` (the value in `errorToken`). Output for the
+  same options is unchanged. New `parseHexColor`, `mirrorPosition`, `positionForPage`.
+- `pdf/pdf-page-rotator`: the rotated file keeps bookmarks, internal links, named destinations,
+  form fields, page labels and the title (it used to drop them). Files that only have an owner
+  password open, and the output has no restrictions; a file cut short is refused as `damaged`.
+  Errors are codes (`RotateError`) with `errorToken` for a bad range instead of English
+  sentences. `rotatePdf` takes per-page `turns` or `pages: "all" | "odd" | "even" |
+  "landscape" | "portrait" | "ranges"`; an angle that is not a whole quarter turn is
+  `bad_angle`, and a file in which no page changes is `nothing_turned`. `readPdfInfo` returns
+  `restricted`, `bookmarkCount`, `hasForm` and each page's shown size and rotation (`pages`).
+  New `openPdfForRotate` / `rotateOpened` (parse once), `pickPages`, `turnsFor`, `quarterTurn`,
+  `isLandscape`, `isPortrait` and `rotatedName`.
+- `seo/keyword-density-checker`: a typographic apostrophe (’ or ʼ) is read as ', so "don’t" and
+  "don't" are one word and a contraction written either way is a stop word. Counts and densities
+  change for text that uses them; the API is the same.
+- `system/gamepad-tester`: `PadStyle` adds `"standard"`, which names buttons by their place on a
+  standard pad from the new `GamepadButtonDefinition.position` ("Face ↓", "L bumper"…).
+  `describeGamepad` adds `maker` (the maker read from the id) and sets `style` by the new
+  `autoStyle(id, mapping)`: `"generic"` (bare indices) for any pad without the standard mapping,
+  whatever its maker, and `"standard"` for a standard pad of an unknown maker. PlayStation face
+  buttons are labelled ×, ○, □ and △ instead of Cross, Circle, Square and Triangle.
+  `summarizeProgress` takes a sixth argument, `names` (`InputNames`: `button`, `axis`, `position`),
+  to name inputs in another language, and names buttons past index 16 `B17`, `B18`… (was `Button
+  17`). Two-decimal values round halves up (0.375 gives 0.38). `summarizeDrift` takes its verdict
+  from the two-decimal offset it reports (`driftVerdict`, `DRIFT_CLEAN_BELOW`, `DRIFT_MINOR_BELOW`),
+  and `requiredDeadZonePercent` no longer gains a percent from floating-point error (0.07 gives 7,
+  not 8), is 0 for an offset reported as 0.00 and at most 100. New test of full stick travel in 36
+  directions: `createRimTrace`, `recordRim`, `rimSector`, `summarizeRim` (`RimReport`, `RimVerdict`:
+  `"round"`, `"short"`, `"square"`, `"partial"`, `"pending"`), `RIM_SECTORS`, `RIM_MIN`,
+  `RIM_SHORT_BELOW`, `RIM_SQUARE_ABOVE`. New `axisMoved` and `AXIS_MOVED_BY` (an axis counts as
+  tested once it moves 0.5 from its first reading).
+- `text/ai-text-cleaner`: `removeBoldMarkers` also strips the `#` of Markdown headings and drops
+  rule lines (`---`, `***`, `___`), with the blank line after a rule that has one before it too;
+  `countAiMarkers` counts them in `boldMarkers`. New `findAiMarkers(text)`: each marker as an
+  `AiMarkerHit` (`index`, `length`, `kind`), sorted and without overlaps, one hit per run of spaces
+  and only the marks of Markdown, not the words between them. New `INVISIBLE_NAMES` (short names
+  such as NBSP and ZWSP for every invisible character the cleaner removes or replaces),
+  `codePointLabel` ("U+00A0") and the type `AiMarkerKind`. Straight quotes become guillemets in
+  linear time, so a long text no longer stalls.
+- `text/find-and-replace-text`: regular expressions run with the `u` flag when the pattern allows
+  it, so `\p{L}`, characters beyond U+FFFF and case folding work in any alphabet; a pattern valid
+  only without it runs as before (`unicode: false` in the result). In regex mode the replacement
+  reads `\n`, `\t`, `\r` and `\\` as the characters they name and `\1` to `\9` as `$1` to `$9`
+  (`unescapeReplacement`). Whole word is checked inside the pattern, so a shorter alternative or a
+  later start still matches where the longest hit touches a word. `error` is the bare reason,
+  without the engine's "Invalid regular expression: /…/:" prefix, and `errorCode` gives it as a code
+  (`RegexErrorCode`, from `classifyRegexError`); a bad pattern is reported while the text is empty
+  too. The result gains `marks`, where the first `MAX_MARKS` (5,000) replacements sit in the output.
+  New `replaceList(text, list, options?)` applies a list of pairs (one a line, split by a tab, `=>`
+  or `→`) in one pass, longer search texts first and never searching inserted text again, so a list
+  can swap two words; it returns `pairs`, `issues` (`ListIssue`) and `pairCounts`. New
+  `parseReplaceList`, `MAX_MATCHES`, `MAX_PAIRS` and the types `ReplaceMark`, `ReplacePair`,
+  `ParsedList`, `ReplaceListResult` and `ListIssueCode`.
+- `text/readability-checker`: the result gains `hardWords`, the words of at least
+  `longWordSyllables` syllables (`HardWord`: `word`, `syllables`, `count` and in `at` where its
+  first 100 uses start), most used first, at most `HARD_WORDS_LISTED` (20), and `hardWordsDistinct`,
+  how many different ones the text has. A name keeps its capital; other words are in lower case.
+- `text/remove-line-breaks`: the default `mode` is now `"paragraphs"` (was `"all"`;
+  `DEFAULT_OPTIONS` is exported). Every Unicode line break counts (vertical tab, form feed, NEL,
+  U+2028 and U+2029 as well as LF and CR), and `inputLines` no longer counts an empty line after a
+  final line break. New options: `rejoinHyphens` (on by default) joins a word split by a hyphen at a
+  line end ("docu-" and "ment") and keeps the hyphen of compounds, ranges, names and Russian
+  particles ("Rolls-Royce", "2019-2020", "кто-нибудь") or of a word the text writes with a hyphen
+  elsewhere; a soft hyphen is always dropped. `keepLists` (on) starts a new line at each list item
+  in paragraph mode (`LIST_MARKER_EXAMPLES`); `collapseSpaces` (off) turns runs of spaces and tabs
+  into one space. The result gains `hyphensRejoined`, `hyphensKept`, `paragraphs` and `listItems`.
+  New `splitLines` and `countLines`.
+- `text/text-case-converter`: `"title"` follows the APA rule: articles, conjunctions and
+  prepositions of up to three letters (`TITLE_MINOR_WORDS`) stay in lower case except first, last
+  and after a colon, a dash or end punctuation; a word with a capital after its first letter (NASA,
+  iPhone) stays as typed, and a line typed in capitals is read as lower case first. The old title
+  case, every word capitalised, is the new `"capitalized"`. Sentence case starts a sentence at the
+  start of every line and after opening quotes, brackets and bullets, not after "e.g." or "i.e.",
+  and writes the pronoun "i" as "I". The code styles make one name per line instead of one for the
+  whole text, split words at any character that is not a letter or a digit and drop an apostrophe
+  inside a word (`identifierWords`). New styles `capitalized`, `alternating`, `inverse` and
+  `constant` (CONSTANT_CASE); `CASE_TYPES` and `IDENTIFIER_CASES` list them. `TextCaseResult` gains
+  `lines`, `names`, `emptyLines` (lines with no letter or digit, left empty) and `digitStart` (lines
+  whose name starts with a digit).
+- `text/text-line-sorter`: new modes `natural-asc` and `natural-desc` (file2 before file10) and
+  `shuffle` (option `random` for the source); `LINE_SORT_MODES` lists them all. The option
+  `separator` (`ItemSeparator`: `"line"`, `"comma"`, `"semicolon"`, `"space"`) sorts the items of a
+  list and joins them on one line with ", ", "; " or " ". Numeric modes compare the first number
+  exactly at any length, read with its thousands groups (1 000, 1,000, 1'000) and the decimal mark
+  of `decimalMark`, or one detected from the list (`"auto"`, the default, falling back to
+  `defaultDecimalMark`); a hyphen inside a word (item-10) is no longer a minus. The result gains
+  `withoutNumber` and `decimalMark`. A final line break no longer adds an empty line, and length
+  modes count code points instead of UTF-16 units. New `firstNumber`, `compareNumbers`,
+  `detectDecimalMark` and the types `ParsedNumber` and `DecimalMark`.
+- `text/text-repeater`: `unit: "characters"` makes `count` the exact length of the result (up to
+  `MAX_OUTPUT_CHARACTERS`), the last copy cut between characters as the reader sees them: an emoji,
+  a flag or an accented letter is never split, and `shortBy` and `nextWidth` tell how much is then
+  missing. `scope: "lines"` repeats every line of the input in place. Numbering takes `numberStart`
+  (0 to `MAX_NUMBER_START`), `numberPad` (zeros up to the width of the largest number) and
+  `numberStyle` (`NumberStyle`: "1. ", "1) ", "#1 " or "№1 "). The result gains `capped` (the count
+  was lowered to the maximum), `target` and `partial`. New `numberLabel` and the types `RepeatUnit`
+  and `RepeatScope`.
+- `text/text-to-ascii-art-generator`: five more FIGlet fonts, Lean, Script, Bubble, Digital and
+  Small Slant (ids `lean`, `script`, `bubble`, `digital` and `smslant` in `ASCII_ART_FONTS`). The
+  option `comment` (`AsciiArtComment`: `"slash"`, `"hash"`, `"block"`, `"dash"`, `"html"`) wraps the
+  banner in a `//`, `#`, slash-star, `--` or `<!--` comment; the result gains `commentClash`, the
+  closing mark (`*/`, `-->` or `--!>`) that the art itself contains and that would end the comment
+  early ("" when none).
+- `text/word-frequency-counter`: `totalWords` and `uniqueWords` count the whole text and no longer
+  change with `minLength` or `excludeStopWords`, and `percentage` is the share of all words, not
+  rounded (`roundShare` rounds it as shown: one decimal, two significant digits below 0.1 %). ё and
+  е, ’ and ' (written as '), and composed and decomposed letters make one word; `minLength` counts
+  letters only; Chinese, Japanese, Thai, Lao, Khmer and Burmese text is split into words with
+  `Intl.Segmenter`. New options `phraseLength` (2 or 3: phrases inside one sentence met at least
+  twice, out of `totalPhrases`; `excludeStopWords` drops those that start or end with a function
+  word) and `stems` (a `StemLookup`, such as `dictionaryStems(new Hunspell(aff, dic))`, to count the
+  forms of a word in one row). An entry may carry `forms`, the other spellings counted in it. The
+  result gains `topWord`, the most frequent word that is not a function word, and `nausea`, computed
+  from it. `toCsv(entries, header, lang?)` writes `;` and a decimal comma for `"ru"`, rounds with
+  `roundShare` and quotes the header. New `toTsv`, `matchesFilter`, `tokenize`, `normalizeText`,
+  `isStopWord`, `stopWordCounts`, `Hunspell`, `dictionaryStems` and the types `Token` and
+  `StemLookup`.
+- `utility/coin-flip`: `CoinFlipStats` adds `longest` and `longestSide` (the longest run in the
+  history; the first run to reach that length keeps the side), so `computeStats` returns them too.
+  New running tally that keeps no flip history: `emptyTally`, `addFlips`, `restoreTally` (a
+  malformed or inconsistent stored value gives an empty tally), `tallyStats` (`CoinTally`). New
+  best-of-N matches: `playBestOf` (odd N from 1 to `MAX_BEST_OF`, 99; `RangeError` otherwise),
+  `isValidBestOf`, `bestOfLengths` (the chance of each match length), `BestOfResult`. New
+  `runChance(flips, run)`, the exact chance of a run of `run` or more identical results in `flips`
+  fair flips, and `MAX_COINS_PER_FLIP` (10,000).
+- `utility/emoji-picker`: the catalogue holds every fully-qualified emoji of Emoji 18.0 (1,922, was
+  780; skin tones are applied on request) with the English and Russian names and keywords of CLDR
+  49.1 plus extra search words, so names differ from 0.4.0 (😀 is "широко улыбается" in Russian).
+  `EMOJI_GROUPS` and `EMOJI_LIST` follow Unicode's group order (travel before activities), and the
+  Russian label of `activity` is "Праздники и спорт". `Emoji` gains `version` and `toneVersion`,
+  `EmojiMatch` gains `version` and `EmojiSearchResult` gains `hidden`. `searchEmoji` takes
+  `maxVersion` (newer emoji are left out and counted in `hidden`; a newer skin tone is not applied).
+  It matches whole words, word stems and word beginnings, no longer the middle of a word; Russian е
+  and ё are one letter; a pasted emoji or a code point such as `U+1F600` finds the emoji; when a
+  word matches some emoji whole, emoji that only start with it drop out (a last word still being
+  typed keeps up to 24 of them after the others); among equal matches the most used emoji come
+  first. Results and their order differ from 0.4.0. `findEmoji` also ignores the emoji presentation
+  selector (U+FE0F), and `applySkinTone` puts the modifier wherever the catalogue records it (after
+  both people of 🧑‍🤝‍🧑). New `EMOJI_VERSION`, `CLDR_VERSION`, `EMOJI_VERSION_YEARS`,
+  `emojiVersionYear`, `longestEmoji`, `toHtmlEntity`, `versionSamples`.
+- `utility/random-number-generator`: options add `decimals` (0 to `MAX_DECIMALS`, 6: draws in steps
+  of 10^-decimals) and `exclude` (values and `[from, to]` ranges, at most `MAX_EXCLUDE_ITEMS`;
+  excluded values are skipped by index, so every allowed value stays equally likely). A count below
+  1 is now an error (`bad-count`) where it gave an empty result without one, and the count is
+  checked before the bounds. Bounds with no whole number between them (or none with the chosen
+  decimals) give `no-value-in-range`, where 1.2 to 1.8 gave `min-greater-than-max`. New error codes
+  `bad-decimals`, `bad-count`, `no-value-in-range`, `too-many-exclusions` and `all-excluded`;
+  `unsafe-range` gives `errorParams.limit`, smaller with decimals, and `not-enough-unique` counts
+  the values left after exclusions. The result adds `available` and `excluded`; `errorParams` is
+  typed `RandomNumberErrorParams`. New `parseNumberList` (reads "7, 13, 20-25; 40..45" into
+  `ExcludeItem`s and the pieces it cannot read, `ParsedNumberList`), `combinations` and
+  `repeatChance` (the chance that draws repeat a value).
+
 ## [0.4.0] - 2026-12-25
 
 The PDF to Word converter (`pdf/pdf-to-word`, `convertPdf`) reads much more of a PDF as Word

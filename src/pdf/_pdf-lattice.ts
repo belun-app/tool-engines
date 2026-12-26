@@ -1709,14 +1709,7 @@ function groupedRows(
   grid: NonNullable<LatticeInput["grid"]>,
   em: number,
   tol: number,
-  plain = false,
-): {
-  rows: RegionLine[][];
-  ys: number[];
-  cells: Array<Omit<Cell, "shade" | "head">>;
-  head: number;
-  evidence: Evidence[];
-} | null {
+): { read: GroupedRows; plain: () => GroupedRows } | null {
   const { xs } = grid;
   const n = grid.ys.length - 1;
   const bands: RegionLine[][] = Array.from({ length: n }, () => []);
@@ -1733,74 +1726,101 @@ function groupedRows(
     em,
   );
   const how = wrapMeasures(input.lines, xs, em, tol);
-  const rows: RegionLine[][] = [];
-  const ys = [grid.ys[0]];
-  // The first row of each band, and past the last.
-  const start: number[] = [];
-  for (let b = 0; b < n; b++) {
+  const evidence = [
+    test("rows ruled: bands over aligned rows", n / total, BAND_ROWS, "ratio", false),
+    ...spacingEvidence(spacing, em),
+  ];
+  const split = (b: number, plain: boolean) =>
+    splitBand(bands[b], {
+      xs,
+      spacing,
+      tagged: false,
+      hRules: input.hRules,
+      ...how,
+      plain,
+      drawn: true,
+    });
+  const build = (splits: ReadonlyMap<number, RegionLine[][]>): GroupedRows => {
+    const rows: RegionLine[][] = [];
+    const ys = [grid.ys[0]];
+    // The first row of each band, and past the last.
+    const start: number[] = [];
+    for (let b = 0; b < n; b++) {
+      start.push(rows.length);
+      // A band of no word goes into the row above (the first into the row below): the rows are
+      // read by space, and a row of none would be neither drawn nor filled.
+      if (!cut[b] && bands[b].length === 0) {
+        if (rows.length > 0) ys[ys.length - 1] = grid.ys[b + 1];
+        continue;
+      }
+      if (!cut[b]) {
+        rows.push(bands[b]);
+        ys.push(grid.ys[b + 1]);
+        continue;
+      }
+      const box = { x0: input.box.x0, x1: input.box.x1, y0: grid.ys[b], y1: grid.ys[b + 1] };
+      const edged = rowEdges(box, apart(splits.get(b) ?? []), [], tol);
+      rows.push(...edged.rows);
+      ys.push(...edged.ys.slice(1));
+    }
     start.push(rows.length);
-    // A band of no word goes into the row above (the first into the row below): the rows are
-    // read by space, and a row of none would be neither drawn nor filled.
-    if (!cut[b] && bands[b].length === 0) {
-      if (rows.length > 0) ys[ys.length - 1] = grid.ys[b + 1];
-      continue;
+    // The drawn cells of the bands not cut; every slot of a band cut is a cell.
+    const rects: Rect[] = [];
+    const cols = xs.length - 1;
+    const taken = new Set<number>();
+    for (const c of grid.cells) {
+      if (cut.slice(c.row, c.row + c.rowSpan).some(Boolean)) continue;
+      const r: Rect = {
+        r0: start[c.row],
+        r1: start[c.row + c.rowSpan] - 1,
+        c0: c.col,
+        c1: c.col + c.colSpan - 1,
+      };
+      if (r.r1 < r.r0) continue;
+      for (let i = r.r0; i <= r.r1; i++) for (let k = r.c0; k <= r.c1; k++) taken.add(i * cols + k);
+      rects.push(r);
     }
-    if (!cut[b]) {
-      rows.push(bands[b]);
-      ys.push(grid.ys[b + 1]);
-      continue;
-    }
-    const box = { x0: input.box.x0, x1: input.box.x1, y0: grid.ys[b], y1: grid.ys[b + 1] };
-    const edged = rowEdges(
-      box,
-      apart(
-        splitBand(bands[b], {
-          xs,
-          spacing,
-          tagged: false,
-          hRules: input.hRules,
-          ...how,
-          plain,
-          drawn: true,
-        }),
-      ),
-      [],
-      tol,
-    );
-    rows.push(...edged.rows);
-    ys.push(...edged.ys.slice(1));
-  }
-  start.push(rows.length);
-  // The drawn cells of the bands not cut; every slot of a band cut is a cell.
-  const rects: Rect[] = [];
-  const cols = xs.length - 1;
-  const taken = new Set<number>();
-  for (const c of grid.cells) {
-    if (cut.slice(c.row, c.row + c.rowSpan).some(Boolean)) continue;
-    const r: Rect = {
-      r0: start[c.row],
-      r1: start[c.row + c.rowSpan] - 1,
-      c0: c.col,
-      c1: c.col + c.colSpan - 1,
+    for (let i = 0; i < rows.length; i++)
+      for (let k = 0; k < cols; k++)
+        if (!taken.has(i * cols + k)) rects.push({ r0: i, r1: i, c0: k, c1: k });
+    const first = cut.indexOf(true);
+    return {
+      rows,
+      ys,
+      cells: rectCells(rects, xs, ys, input.lines),
+      head: first > 0 && start[first] < rows.length / 2 ? start[first] : 0,
+      evidence,
     };
-    if (r.r1 < r.r0) continue;
-    for (let i = r.r0; i <= r.r1; i++) for (let k = r.c0; k <= r.c1; k++) taken.add(i * cols + k);
-    rects.push(r);
-  }
-  for (let i = 0; i < rows.length; i++)
-    for (let k = 0; k < cols; k++)
-      if (!taken.has(i * cols + k)) rects.push({ r0: i, r1: i, c0: k, c1: k });
-  const first = cut.indexOf(true);
-  return {
-    rows,
-    ys,
-    cells: rectCells(rects, xs, ys, input.lines),
-    head: first > 0 && start[first] < rows.length / 2 ? start[first] : 0,
-    evidence: [
-      test("rows ruled: bands over aligned rows", n / total, BAND_ROWS, "ratio", false),
-      ...spacingEvidence(spacing, em),
-    ],
   };
+  const splits = new Map<number, RegionLine[][]>();
+  for (let b = 0; b < n; b++) if (cut[b]) splits.set(b, split(b, false));
+  const read = build(splits);
+  // Read line by line, a band is often split as it was: then the rows and cells are the same,
+  // and so is the reading.
+  const plain = () => {
+    const again = new Map<number, RegionLine[][]>();
+    for (const b of splits.keys()) again.set(b, split(b, true));
+    const same = [...splits].every(([b, groups]) => sameGroups(groups, again.get(b) ?? []));
+    return same ? read : build(again);
+  };
+  return { read, plain };
+}
+
+/** The rows of a drawn lattice as `groupedRows` reads them. */
+interface GroupedRows {
+  rows: RegionLine[][];
+  ys: number[];
+  cells: Array<Omit<Cell, "shade" | "head">>;
+  head: number;
+  evidence: Evidence[];
+}
+
+/** Two splits of a band into rows of the same lines in the same order. */
+function sameGroups(a: readonly RegionLine[][], b: readonly RegionLine[][]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((g, i) => g.length === b[i].length && g.every((l, k) => l === b[i][k]))
+  );
 }
 
 /** The rows with each joined to the row above while their words' centres interleave. */
@@ -2055,7 +2075,11 @@ function joinCutWalls(
   for (let again = true; again; ) {
     again = false;
     const byLeft = new Map<number, Rect[]>();
-    for (const b of out) byLeft.set(b.c0, [...(byLeft.get(b.c0) ?? []), b]);
+    for (const b of out) {
+      const list = byLeft.get(b.c0);
+      if (list) list.push(b);
+      else byLeft.set(b.c0, [b]);
+    }
     for (const a of out) {
       // b to the right of a, their rows overlapping, a word of those rows across the wall.
       const b = (byLeft.get(a.c1 + 1) ?? []).find(
@@ -2326,12 +2350,14 @@ function proseCuts(
   const key = (c: Pick<Cell, "col" | "colSpan">) => `${c.col}/${c.colSpan}`;
   const edges = new Map<string, number>();
   const starts = new Map<string, number>();
-  for (const c of cells)
+  for (const c of cells) {
+    const k = key(c);
     for (const l of c.lines)
       for (const w of inkWords(l)) {
-        edges.set(key(c), Math.max(edges.get(key(c)) ?? w.x1, w.x1));
-        starts.set(key(c), Math.min(starts.get(key(c)) ?? w.x0, w.x0));
+        edges.set(k, Math.max(edges.get(k) ?? w.x1, w.x1));
+        starts.set(k, Math.min(starts.get(k) ?? w.x0, w.x0));
       }
+  }
   const gap = wordGap(
     cells.flatMap((c) => c.lines),
     em,
@@ -2656,8 +2682,9 @@ function readLattice(
   const asDrawn =
     latticeRuled && grid !== undefined && walls.cut.length === 0 && xs.length === grid.xs.length;
   // A drawn lattice whose rules group its rows: the grouping bands cut into rows by space.
-  const banded =
+  const bandings =
     asDrawn && grid !== undefined && drawn === undefined ? groupedRows(input, grid, em, tol) : null;
+  const banded = bandings?.read ?? null;
   if (banded) found = { ...found, source: "space", evidence: banded.evidence };
   // Rows no edge can part (their words' centres interleave: a skewed scan) are one row.
   const grouped = found.source === "rules" || banded ? found.rows : apart(found.rows);
@@ -2708,7 +2735,7 @@ function readLattice(
   // take such lines in make the text of a figure or a listing look as regular as a table.
   const lineByLine = (): { cells: typeof raw; rows: number } => {
     if (found?.source !== "space") return { cells: raw, rows };
-    const p = banded && grid ? groupedRows(input, grid, em, tol, true) : null;
+    const p = banded && grid ? (bandings?.plain() ?? null) : null;
     if (p) return { cells: p.cells, rows: p.ys.length - 1 };
     if (banded || !found.plain) return { cells: raw, rows };
     const e = rowEdges(box, apart(found.plain), found.rules, tol);
@@ -2725,10 +2752,10 @@ function readLattice(
   // number of rows.
   const vetted = input.found.value === "lattice" || input.found.value === "tags";
   const plainFilled = plain.cells.filter((c) => c.lines.length > 0);
-  const perRow = Array.from(
-    { length: plain.rows },
-    (_, r) => plainFilled.filter((c) => c.row === r).length,
-  );
+  // The filled cells that start in each row, in their order.
+  const filledIn = Array.from({ length: plain.rows }, (): typeof plainFilled => []);
+  for (const c of plainFilled) filledIn[c.row]?.push(c);
+  const perRow = filledIn.map((own) => own.length);
   const counts = new Map<number, number>();
   for (const n of perRow) counts.set(n, (counts.get(n) ?? 0) + 1);
   // The usual row: the number of filled cells most rows have (the larger on a tie).
@@ -2753,10 +2780,9 @@ function readLattice(
   // in the first column with its values beside it where they exist, and its filled cells hold
   // together in rows and columns (`connectivity`).
   if (byShape && regular < REGULAR && input.found.value === "frame") {
-    const fit = Array.from({ length: plain.rows }, (_, r) => {
-      const own = plainFilled.filter((c) => c.row === r);
-      return own.some((c) => c.col === 0) && fitsColumns(own, xs, em);
-    }).filter(Boolean).length;
+    const fit = filledIn.filter(
+      (own) => own.some((c) => c.col === 0) && fitsColumns(own, xs, em),
+    ).length;
     const joined = connectivity(plainFilled);
     foundWhy.push(
       test(
@@ -2890,6 +2916,47 @@ interface Candidate {
   /** The words of a tagged table. */
   words?: Word[];
 }
+
+/**
+ * The shade of the first cell of a drawn lattice (in its order) that holds the centre of a box or
+ * whose centre the box holds, "" when none does. Both tests need the two boxes to share a height
+ * (the centre lies in both), so only the cells in the bands of height the box spans are tried, in
+ * their order: what `grid.cells.find` gives. A lattice without shades gives "" at once.
+ */
+function shadeOfGrid(grid: Grid): (b: Box) => string {
+  const cells = grid.cells;
+  if (cells.every((c) => c.shade === "")) return () => "";
+  const finite = (b: Box) =>
+    [b.y0, b.y1].every((y) => Number.isFinite(y) && Math.abs(y) < BAND_COORD_MAX);
+  const first = (b: Box) =>
+    cells.find((cell) => centreInside(b, cell) || centreInside(cell, b))?.shade ?? "";
+  if (cells.length < SHADE_BANDS_FROM || !cells.every(finite)) return first;
+  const top = Math.min(...cells.map((c) => Math.min(c.y0, c.y1)));
+  const bottom = Math.max(...cells.map((c) => Math.max(c.y0, c.y1)));
+  // About one band a row of the lattice.
+  const count = Math.max(1, grid.ys.length - 1);
+  const height = (bottom - top) / count || 1;
+  const band = (y: number) => Math.min(count - 1, Math.max(0, Math.floor((y - top) / height)));
+  const bands: number[][] = Array.from({ length: count }, () => []);
+  cells.forEach((c, k) => {
+    const last = band(Math.max(c.y0, c.y1));
+    for (let i = band(Math.min(c.y0, c.y1)); i <= last; i++) bands[i].push(k);
+  });
+  return (b: Box) => {
+    if (!finite(b)) return first(b);
+    const last = band(Math.max(b.y0, b.y1));
+    let best = cells.length;
+    for (let i = band(Math.min(b.y0, b.y1)); i <= last; i++)
+      for (const k of bands[i])
+        if (k < best && (centreInside(b, cells[k]) || centreInside(cells[k], b))) best = k;
+    return best < cells.length ? cells[best].shade : "";
+  };
+}
+
+/** Coordinates past this are left to a plain search (their centres could overflow). */
+const BAND_COORD_MAX = 1e300;
+/** Lattices of fewer cells are searched cell by cell. */
+const SHADE_BANDS_FROM = 16;
 
 /** The two boxes are one zone: the centre of the smaller lies inside the larger. */
 function sameZone(a: Box, b: Box): boolean {
@@ -3292,13 +3359,7 @@ export function pageZones(
         ),
         tagged: c.found.includes("tags"),
         recognized: page.recognized === true,
-        ...(grid
-          ? {
-              shadeOf: (b: Box) =>
-                grid.cells.find((cell) => centreInside(b, cell) || centreInside(cell, b))?.shade ??
-                "",
-            }
-          : {}),
+        ...(grid ? { shadeOf: shadeOfGrid(grid) } : {}),
         tag: tags ? c.tag || tableTag(lines) : 0,
         // The lattice as drawn, unless another finder widened its box.
         ...(grid &&

@@ -99,13 +99,38 @@ function reader(doc: PdfDocument) {
   return { resolve, dict, catalog, pageAt };
 }
 
-/** Text of a PDF string: UTF-16 or UTF-8 with a mark, or a Latin code page. */
+/**
+ * The characters of PDFDocEncoding (ISO 32000-2, annex D) that are not Latin-1: bytes 0x18–0x1F
+ * and 0x80–0xA0. A byte it leaves undefined (0x9F, 0xAD, the controls) keeps its Latin-1 value, so
+ * no two bytes read as one character and the keys of named destinations stay apart.
+ */
+const PDF_DOC: Readonly<Record<number, number>> = {
+  ...Object.fromEntries(
+    [0x2d8, 0x2c7, 0x2c6, 0x2d9, 0x2dd, 0x2db, 0x2da, 0x2dc].map((c, i) => [0x18 + i, c]),
+  ),
+  ...Object.fromEntries(
+    [
+      0x2022, 0x2020, 0x2021, 0x2026, 0x2014, 0x2013, 0x192, 0x2044, 0x2039, 0x203a, 0x2212, 0x2030,
+      0x201e, 0x201c, 0x201d, 0x2018, 0x2019, 0x201a, 0x2122, 0xfb01, 0xfb02, 0x141, 0x152, 0x160,
+      0x178, 0x17d, 0x131, 0x142, 0x153, 0x161, 0x17e,
+    ].map((c, i) => [0x80 + i, c]),
+  ),
+  160: 0x20ac,
+};
+
+/**
+ * Text of a PDF string: UTF-16 or UTF-8 after its mark, else PDFDocEncoding, read by its table
+ * here and not by a code page of the runtime's, whose single-byte decoders differ between
+ * JavaScript engines (one gives 0x80–0x9F as Latin-1 controls, another as Windows-1252).
+ */
 function textOf(bytes: Uint8Array): string {
-  let label = "windows-1252";
-  if (bytes[0] === 0xfe && bytes[1] === 0xff) label = "utf-16be";
-  else if (bytes[0] === 0xff && bytes[1] === 0xfe) label = "utf-16le";
-  else if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) label = "utf-8";
-  return new TextDecoder(label).decode(bytes);
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder("utf-16be").decode(bytes);
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder("utf-16le").decode(bytes);
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf)
+    return new TextDecoder("utf-8").decode(bytes);
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(PDF_DOC[b] ?? b);
+  return s;
 }
 
 /** Tags of every page by page index, or null when the PDF is not tagged. */

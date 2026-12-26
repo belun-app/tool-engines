@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   MAX_YEARS,
+  RU_KEY_RATE_MAX,
   calculateCompoundInterest,
   depositTax,
+  errorField,
+  yearsToDouble,
 } from "./compound-interest-calculator.js";
 
 const cents = (n: number) => Math.round(n * 100) / 100;
@@ -93,6 +96,69 @@ describe("calculateCompoundInterest", () => {
   });
 });
 
+describe("a reason for every rejected input", () => {
+  const code = (...args: Parameters<typeof calculateCompoundInterest>) =>
+    calculateCompoundInterest(...args).error;
+
+  it("names the field and the problem", () => {
+    expect(code(Number.NaN, 5, 10, 12)).toBe("principal-invalid");
+    expect(code(-1000, 5, 10, 12)).toBe("principal-negative");
+    expect(code(1000, Number.NaN, 10, 12)).toBe("rate-invalid");
+    expect(code(1000, 5, Number.NaN, 12)).toBe("term-invalid");
+    expect(code(1000, 5, 0, 12)).toBe("term-too-short");
+    expect(code(1000, 5, -3, 12)).toBe("term-too-short");
+    expect(code(1000, 5, 10, 12, Number.NaN)).toBe("contribution-invalid");
+    expect(code(1000, 5, 10, 12, -50)).toBe("contribution-negative");
+    expect(code(0, 5, 10, 12, 0)).toBe("nothing-to-grow");
+    expect(code(1000, 5, 10, 12, 0, { inflationPct: Number.NaN })).toBe("inflation-invalid");
+    expect(code(1000, 5, 10, 12, 0, { inflationPct: -100 })).toBe("inflation-invalid");
+  });
+
+  it("reports the first wrong field in the order of the form", () => {
+    expect(code(-1, Number.NaN, 0, 12, -5)).toBe("principal-negative");
+    expect(code(1000, Number.NaN, 0, 12, -5)).toBe("rate-invalid");
+    expect(code(1000, 5, 0, 12, -5)).toBe("term-too-short");
+  });
+
+  it("maps each code to its input field", () => {
+    expect(errorField("principal-negative")).toBe("principal");
+    expect(errorField("nothing-to-grow")).toBe("principal");
+    expect(errorField("rate-too-low")).toBe("rate");
+    expect(errorField("term-too-long")).toBe("years");
+    expect(errorField("contribution-invalid")).toBe("contribution");
+    expect(errorField("inflation-invalid")).toBe("inflation");
+    expect(errorField("overflow")).toBeNull();
+    expect(errorField(null)).toBeNull();
+  });
+});
+
+describe("inflation and doubling time", () => {
+  it("gives the final amount in today's money", () => {
+    const r = calculateCompoundInterest(10000, 7, 10, 12, 0, { inflationPct: 3 });
+    expect(r.finalAmount).toBe(20096.61);
+    expect(r.realFinalAmount).toBe(cents(20096.61 / 1.03 ** 10));
+    expect(calculateCompoundInterest(10000, 7, 10, 12).realFinalAmount).toBeNull();
+    // Over a fractional term the discount uses the same whole months as the growth.
+    const half = calculateCompoundInterest(1000, 0, 2.5, 12, 0, { inflationPct: 10 });
+    expect(half.realFinalAmount).toBe(cents(1000 / 1.1 ** 2.5));
+  });
+
+  it("a deposit that matches inflation keeps its value", () => {
+    const r = calculateCompoundInterest(100000, 8, 5, 1, 0, { inflationPct: 8 });
+    expect(r.realFinalAmount).toBe(100000);
+  });
+
+  it("counts the years to double", () => {
+    // 1.07^t = 2 → t = ln 2 / ln 1.07 = 10.24
+    expect(yearsToDouble(7, 1)).toBeCloseTo(10.2448, 3);
+    const monthly = yearsToDouble(12, 12) ?? 0;
+    expect(calculateCompoundInterest(1, 12, monthly, 12).months).toBe(70);
+    expect((1 + 0.12 / 12) ** (12 * monthly)).toBeCloseTo(2, 10);
+    expect(yearsToDouble(0, 12)).toBeNull();
+    expect(yearsToDouble(-3, 12)).toBeNull();
+  });
+});
+
 describe("negative rates, limits, contribution timing and tax", () => {
   it("calculates a negative rate above −100 %", () => {
     const r = calculateCompoundInterest(10000, -3, 5, 12);
@@ -156,6 +222,14 @@ describe("depositTax (Russian NDFL on deposit interest)", () => {
     const interest = r.schedule[0].interest;
     expect(tax.totalTax).toBeCloseTo((interest - 160000) * 0.13, 1);
     expect(tax.netInterest).toBeCloseTo(interest - tax.totalTax, 1);
+  });
+
+  it("the current year's key rate gives the 160 000 ₽ allowance of 2026", () => {
+    expect(RU_KEY_RATE_MAX.year).toBeGreaterThanOrEqual(2026);
+    const r = calculateCompoundInterest(100000, 16, 1, 12);
+    expect(depositTax(r.schedule, RU_KEY_RATE_MAX.ratePct).allowance).toBe(
+      RU_KEY_RATE_MAX.ratePct * 10000,
+    );
   });
 
   it("is zero below the allowance", () => {

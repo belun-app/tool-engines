@@ -2,9 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   type AiTextCleanerOptions,
   DEFAULT_OPTIONS,
+  INVISIBLE_NAMES,
   cleanAiText,
   cleanAiTextWithStats,
+  codePointLabel,
   countAiMarkers,
+  findAiMarkers,
   totalMarkers,
 } from "./ai-text-cleaner.js";
 
@@ -269,5 +272,149 @@ describe("cleanAiTextWithStats", () => {
     expect(r.charactersBefore).toBe(input.length);
     expect(r.charactersAfter).toBe(r.text.length);
     expect(r.words).toBe(4);
+  });
+});
+
+describe("Markdown headings and rule lines", () => {
+  it("strips the # of a heading and keeps its words and indentation", () => {
+    expect(clean("### Summary\n## Two words\n   # Indented", { removeBoldMarkers: true })).toBe(
+      "Summary\nTwo words\n   Indented",
+    );
+  });
+
+  it("leaves a hashtag, a #1 and a # with nothing after it", () => {
+    const text = "#hashtag\nItem #1\n#\n####### seven";
+    expect(clean(text, { removeBoldMarkers: true })).toBe(text);
+    expect(countAiMarkers(text).boldMarkers).toBe(0);
+  });
+
+  it("drops a rule line together with one of the blank lines around it", () => {
+    expect(clean("one\n\n---\n\ntwo", { removeBoldMarkers: true })).toBe("one\n\ntwo");
+    expect(clean("one\n***\ntwo\n_ _ _", { removeBoldMarkers: true })).toBe("one\ntwo");
+  });
+
+  it("does not read *** as italic or a table separator as a rule", () => {
+    expect(clean("a\n***\nb", { removeBoldMarkers: true })).toBe("a\nb");
+    const table = "| a | b |\n|---|---|\n| 1 | 2 |";
+    expect(clean(table, { removeBoldMarkers: true })).toBe(table);
+  });
+
+  it("counts a heading and a rule as Markdown markers", () => {
+    expect(countAiMarkers("## Title\n\n---\n\n**bold**").boldMarkers).toBe(3);
+    expect(countAiMarkers("a\n***\nb").boldMarkers).toBe(1);
+  });
+});
+
+describe("guillemets on long text", () => {
+  it("handles a 1 MB paste in linear time", () => {
+    const para = 'He said "it\'s fine" and "5" is "a "quote" inside".\n';
+    const big = para.repeat(Math.ceil(1_000_000 / para.length));
+    const start = performance.now();
+    const out = cleanAiText(big, { ...OFF, quoteMode: "guillemets" });
+    // Quadratic string building took over 8 s here; linear takes well under 0.5 s.
+    expect(performance.now() - start).toBeLessThan(3000);
+    expect(out.slice(0, para.length)).toBe("He said «it's fine» and «5» is «a „quote“ inside».\n");
+  });
+
+  it("resets nesting at a line break and reads the quote after a replaced one", () => {
+    expect(clean('"open\n"next"', { quoteMode: "guillemets" })).toBe("«open\n«next»");
+    expect(clean('"a "b""', { quoteMode: "guillemets" })).toBe("«a „b“»");
+    expect(clean('"', { quoteMode: "guillemets" })).toBe("«");
+  });
+});
+
+describe("findAiMarkers", () => {
+  const show = (text: string) =>
+    findAiMarkers(text).map((h) => [h.kind, text.slice(h.index, h.index + h.length)]);
+
+  it("returns nothing for empty or clean text", () => {
+    expect(findAiMarkers("")).toEqual([]);
+    expect(findAiMarkers("Plain text, nothing to fix.")).toEqual([]);
+  });
+
+  it("finds each marker where it is, in order", () => {
+    expect(show("It’s — “ok”…  done\u00a0now\u200b 🚀")).toEqual([
+      ["smartQuotes", "’"],
+      ["emDashes", "—"],
+      ["smartQuotes", "“"],
+      ["smartQuotes", "”"],
+      ["ellipses", "…"],
+      ["doubleSpaces", "  "],
+      ["unicodeSpaces", "\u00a0"],
+      ["zeroWidth", "\u200b"],
+      ["emoji", "🚀"],
+    ]);
+  });
+
+  it("marks only the Markdown markers, not the words between them", () => {
+    expect(show("## Hi **bold** and _it_\n\n---")).toEqual([
+      ["boldMarkers", "##"],
+      ["boldMarkers", "**"],
+      ["boldMarkers", "**"],
+      ["boldMarkers", "_"],
+      ["boldMarkers", "_"],
+      ["boldMarkers", "---"],
+    ]);
+  });
+
+  it("marks the bullet, not the indentation before it", () => {
+    const hits = findAiMarkers("  • item");
+    expect(hits).toEqual([{ index: 2, length: 1, kind: "bullets" }]);
+  });
+
+  it("skips a ZWNJ that spells a Persian word, like the counter", () => {
+    const text = "می\u200cخواهم a\u200cb";
+    expect(show(text)).toEqual([["zeroWidth", "\u200c"]]);
+    expect(findAiMarkers(text)[0].index).toBe(text.lastIndexOf("\u200c"));
+  });
+
+  it("keeps a whole emoji sequence as one hit and never overlaps", () => {
+    const text = "\u{1F469}\u200d\u{1F4BB} 1\ufe0f\u20e3 \u{1F1FA}\u{1F1F8} ©";
+    expect(show(text).map((h) => h[1])).toEqual([
+      "\u{1F469}\u200d\u{1F4BB}",
+      "1\ufe0f\u20e3",
+      "\u{1F1FA}\u{1F1F8}",
+    ]);
+    const hits = findAiMarkers("***x*** — “a”  b");
+    for (let i = 1; i < hits.length; i += 1) {
+      expect(hits[i].index).toBeGreaterThanOrEqual(hits[i - 1].index + hits[i - 1].length);
+    }
+  });
+
+  it("agrees with the counter for one-character markers", () => {
+    const text = "a — b – c “d” ’ … \u00a0 \u202f \u200b \u00ad \u2060 \ufeff\n• x\n· y";
+    const counts = countAiMarkers(text);
+    const hits = findAiMarkers(text);
+    for (const kind of [
+      "emDashes",
+      "enDashes",
+      "smartQuotes",
+      "zeroWidth",
+      "unicodeSpaces",
+      "ellipses",
+      "bullets",
+    ] as const) {
+      expect(hits.filter((h) => h.kind === kind).length).toBe(counts[kind]);
+    }
+  });
+});
+
+describe("INVISIBLE_NAMES", () => {
+  it("names every character the cleaner removes or swaps unseen", () => {
+    const missing: string[] = [];
+    for (let cp = 0x80; cp <= 0xffff; cp += 1) {
+      if (cp >= 0xd800 && cp <= 0xdfff) continue;
+      const char = String.fromCharCode(cp);
+      const c = countAiMarkers(`a${char}b`);
+      if (c.zeroWidth + c.unicodeSpaces > 0 && !INVISIBLE_NAMES[char]) {
+        missing.push(codePointLabel(char));
+      }
+    }
+    expect(missing).toEqual([]);
+  });
+
+  it("writes code points with four hex digits at least", () => {
+    expect(codePointLabel("\u00a0")).toBe("U+00A0");
+    expect(codePointLabel("\u{1F680}")).toBe("U+1F680");
   });
 });

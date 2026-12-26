@@ -107,63 +107,26 @@ class JpxRefusal extends JpxError {}
  * The arithmetic decoder (Annex C)
  * ------------------------------------------------------------------ */
 
-interface QeEntry {
-  qe: number;
-  nmps: number;
-  nlps: number;
-  switchFlag: number;
-}
-
-// Table C-2
-const QeTable: readonly QeEntry[] = [
-  { qe: 0x5601, nmps: 1, nlps: 1, switchFlag: 1 },
-  { qe: 0x3401, nmps: 2, nlps: 6, switchFlag: 0 },
-  { qe: 0x1801, nmps: 3, nlps: 9, switchFlag: 0 },
-  { qe: 0x0ac1, nmps: 4, nlps: 12, switchFlag: 0 },
-  { qe: 0x0521, nmps: 5, nlps: 29, switchFlag: 0 },
-  { qe: 0x0221, nmps: 38, nlps: 33, switchFlag: 0 },
-  { qe: 0x5601, nmps: 7, nlps: 6, switchFlag: 1 },
-  { qe: 0x5401, nmps: 8, nlps: 14, switchFlag: 0 },
-  { qe: 0x4801, nmps: 9, nlps: 14, switchFlag: 0 },
-  { qe: 0x3801, nmps: 10, nlps: 14, switchFlag: 0 },
-  { qe: 0x3001, nmps: 11, nlps: 17, switchFlag: 0 },
-  { qe: 0x2401, nmps: 12, nlps: 18, switchFlag: 0 },
-  { qe: 0x1c01, nmps: 13, nlps: 20, switchFlag: 0 },
-  { qe: 0x1601, nmps: 29, nlps: 21, switchFlag: 0 },
-  { qe: 0x5601, nmps: 15, nlps: 14, switchFlag: 1 },
-  { qe: 0x5401, nmps: 16, nlps: 14, switchFlag: 0 },
-  { qe: 0x5101, nmps: 17, nlps: 15, switchFlag: 0 },
-  { qe: 0x4801, nmps: 18, nlps: 16, switchFlag: 0 },
-  { qe: 0x3801, nmps: 19, nlps: 17, switchFlag: 0 },
-  { qe: 0x3401, nmps: 20, nlps: 18, switchFlag: 0 },
-  { qe: 0x3001, nmps: 21, nlps: 19, switchFlag: 0 },
-  { qe: 0x2801, nmps: 22, nlps: 19, switchFlag: 0 },
-  { qe: 0x2401, nmps: 23, nlps: 20, switchFlag: 0 },
-  { qe: 0x2201, nmps: 24, nlps: 21, switchFlag: 0 },
-  { qe: 0x1c01, nmps: 25, nlps: 22, switchFlag: 0 },
-  { qe: 0x1801, nmps: 26, nlps: 23, switchFlag: 0 },
-  { qe: 0x1601, nmps: 27, nlps: 24, switchFlag: 0 },
-  { qe: 0x1401, nmps: 28, nlps: 25, switchFlag: 0 },
-  { qe: 0x1201, nmps: 29, nlps: 26, switchFlag: 0 },
-  { qe: 0x1101, nmps: 30, nlps: 27, switchFlag: 0 },
-  { qe: 0x0ac1, nmps: 31, nlps: 28, switchFlag: 0 },
-  { qe: 0x09c1, nmps: 32, nlps: 29, switchFlag: 0 },
-  { qe: 0x08a1, nmps: 33, nlps: 30, switchFlag: 0 },
-  { qe: 0x0521, nmps: 34, nlps: 31, switchFlag: 0 },
-  { qe: 0x0441, nmps: 35, nlps: 32, switchFlag: 0 },
-  { qe: 0x02a1, nmps: 36, nlps: 33, switchFlag: 0 },
-  { qe: 0x0221, nmps: 37, nlps: 34, switchFlag: 0 },
-  { qe: 0x0141, nmps: 38, nlps: 35, switchFlag: 0 },
-  { qe: 0x0111, nmps: 39, nlps: 36, switchFlag: 0 },
-  { qe: 0x0085, nmps: 40, nlps: 37, switchFlag: 0 },
-  { qe: 0x0049, nmps: 41, nlps: 38, switchFlag: 0 },
-  { qe: 0x0025, nmps: 42, nlps: 39, switchFlag: 0 },
-  { qe: 0x0015, nmps: 43, nlps: 40, switchFlag: 0 },
-  { qe: 0x0009, nmps: 44, nlps: 41, switchFlag: 0 },
-  { qe: 0x0005, nmps: 45, nlps: 42, switchFlag: 0 },
-  { qe: 0x0001, nmps: 45, nlps: 43, switchFlag: 0 },
-  { qe: 0x5601, nmps: 46, nlps: 46, switchFlag: 0 },
-];
+// Table C-2, one typed array a column: Qe, the next index after an MPS and after an LPS, and
+// whether an LPS switches the MPS sense.
+const QE = new Uint16Array([
+  0x5601, 0x3401, 0x1801, 0x0ac1, 0x0521, 0x0221, 0x5601, 0x5401, 0x4801, 0x3801, 0x3001, 0x2401,
+  0x1c01, 0x1601, 0x5601, 0x5401, 0x5101, 0x4801, 0x3801, 0x3401, 0x3001, 0x2801, 0x2401, 0x2201,
+  0x1c01, 0x1801, 0x1601, 0x1401, 0x1201, 0x1101, 0x0ac1, 0x09c1, 0x08a1, 0x0521, 0x0441, 0x02a1,
+  0x0221, 0x0141, 0x0111, 0x0085, 0x0049, 0x0025, 0x0015, 0x0009, 0x0005, 0x0001, 0x5601,
+]);
+const NMPS = new Uint8Array([
+  1, 2, 3, 4, 5, 38, 7, 8, 9, 10, 11, 12, 13, 29, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+  27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 45, 46,
+]);
+const NLPS = new Uint8Array([
+  1, 6, 9, 12, 29, 33, 6, 14, 14, 14, 17, 18, 20, 21, 14, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22,
+  23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 46,
+]);
+const SWITCH = new Uint8Array([
+  1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]);
 
 /**
  * The QM coder's decoding as JPEG 2000 Part I, Annex C.3 defines it. A byte past the data reads
@@ -228,8 +191,7 @@ class ArithmeticDecoder {
     // highest 7 bits carry cx.index, lowest bit carries cx.mps
     let cxIndex = contexts[pos] >> 1;
     let cxMps = contexts[pos] & 1;
-    const qeTableIcx = QeTable[cxIndex];
-    const qeIcx = qeTableIcx.qe;
+    const qeIcx = QE[cxIndex];
     let d: number;
     let a = this.a - qeIcx;
 
@@ -238,12 +200,12 @@ class ArithmeticDecoder {
       if (a < qeIcx) {
         a = qeIcx;
         d = cxMps;
-        cxIndex = qeTableIcx.nmps;
+        cxIndex = NMPS[cxIndex];
       } else {
         a = qeIcx;
         d = 1 ^ cxMps;
-        if (qeTableIcx.switchFlag === 1) cxMps = d;
-        cxIndex = qeTableIcx.nlps;
+        if (SWITCH[cxIndex] === 1) cxMps = d;
+        cxIndex = NLPS[cxIndex];
       }
     } else {
       this.chigh -= qeIcx;
@@ -254,26 +216,34 @@ class ArithmeticDecoder {
       // exchangeMps
       if (a < qeIcx) {
         d = 1 ^ cxMps;
-        if (qeTableIcx.switchFlag === 1) cxMps = d;
-        cxIndex = qeTableIcx.nlps;
+        if (SWITCH[cxIndex] === 1) cxMps = d;
+        cxIndex = NLPS[cxIndex];
       } else {
         d = cxMps;
-        cxIndex = qeTableIcx.nmps;
+        cxIndex = NMPS[cxIndex];
       }
     }
-    // C.3.3 renormD;
-    do {
-      if (this.ct === 0) this.byteIn();
-
-      a <<= 1;
-      this.chigh = ((this.chigh << 1) & 0xffff) | ((this.clow >> 15) & 1);
-      this.clow = (this.clow << 1) & 0xffff;
-      this.ct--;
-    } while ((a & 0x8000) === 0);
-    this.a = a;
-
+    this.renormalize(a);
     contexts[pos] = (cxIndex << 1) | cxMps;
     return d;
+  }
+
+  // C.3.3 renormD: a shifts left until its bit 15 is set, C with it, a byte read in whenever the
+  // bits of the last one are used up. The shifts between two bytes are made at once: C's low half
+  // is under 0x10000 (BYTEIN carries the rest into the high half), so its top s bits go into the
+  // high half as s single shifts would move them. Apart from `readBit`, which stays small enough
+  // to be inlined in the passes.
+  private renormalize(from: number): void {
+    let shift = Math.clz32(from) - 16;
+    this.a = from << shift;
+    do {
+      if (this.ct === 0) this.byteIn();
+      const s = shift < this.ct ? shift : this.ct;
+      this.chigh = ((this.chigh << s) & 0xffff) | (this.clow >> (16 - s));
+      this.clow = (this.clow << s) & 0xffff;
+      this.ct -= s;
+      shift -= s;
+    } while (shift > 0);
   }
 }
 
@@ -1794,6 +1764,32 @@ function parseTilePackets(
  * Coefficients and the wavelet
  * ------------------------------------------------------------------ */
 
+let joined = new Uint8Array(0);
+
+/**
+ * The coded bytes of a code-block, its segments one after the other, `totalLength` bytes (zeros
+ * after a segment cut short by the end of the codestream). One whole segment is read where it is;
+ * several are joined in an array kept for the next block, which only the block being decoded
+ * reads.
+ */
+function blockData(data: PacketItem[], totalLength: number): Uint8Array {
+  if (data.length === 1) {
+    const only = data[0].data.subarray(data[0].start, data[0].end);
+    if (only.length === totalLength) return only;
+  }
+  if (joined.length < totalLength)
+    joined = new Uint8Array(Math.max(totalLength, 2 * joined.length));
+  const out = joined.subarray(0, totalLength);
+  let position = 0;
+  for (const dataItem of data) {
+    const chunk = dataItem.data.subarray(dataItem.start, dataItem.end);
+    out.set(chunk, position);
+    position += chunk.length;
+  }
+  out.fill(0, position);
+  return out;
+}
+
 function copyCoefficients(
   coefficients: Float32Array,
   levelWidth: number,
@@ -1823,7 +1819,6 @@ function copyCoefficients(
       blockHeight,
       codeblock.subbandType,
       codeblock.zeroBitPlanes,
-      mb,
     );
     let currentCodingpassType = 2; // first bit plane starts from cleanup
 
@@ -1837,13 +1832,7 @@ function copyCoefficients(
     // A block holds at most mb - zeroBitPlanes bit-planes: one cleanup pass for the first and
     // three passes for each of the others. Passes beyond them decode nothing.
     codingpasses = Math.min(codingpasses, Math.max(0, 3 * (mb - codeblock.zeroBitPlanes) - 2));
-    const encodedData = new Uint8Array(totalLength);
-    let position = 0;
-    for (const dataItem of data) {
-      const chunk = dataItem.data.subarray(dataItem.start, dataItem.end);
-      encodedData.set(chunk, position);
-      position += chunk.length;
-    }
+    const encodedData = blockData(data, totalLength);
     // decoding the item
     const decoder = new ArithmeticDecoder(encodedData, 0, totalLength);
     bitModel.setDecoder(decoder);
@@ -1872,7 +1861,7 @@ function copyCoefficients(
     const magnitude = bitModel.coefficentsMagnitude;
     const bitsDecoded = bitModel.bitsDecoded;
     const magnitudeCorrection = reversible ? 0 : 0.5;
-    position = 0;
+    let position = 0;
     // Do the interleaving of Section F.3.3 here, so we do not need
     // to copy later. LL level is not interleaved, just copied.
     const interleave = subband.type !== "LL";
@@ -2281,9 +2270,7 @@ interface Scratch {
   size: number;
   neighbors: Uint8Array;
   sign: Uint8Array;
-  magnitude8: Uint8Array;
-  magnitude16: Uint16Array;
-  magnitude32: Uint32Array;
+  magnitude: Uint32Array;
   flags: Uint8Array;
   bits: Uint8Array;
 }
@@ -2297,9 +2284,7 @@ function scratchFor(count: number): Scratch {
     size,
     neighbors: new Uint8Array(size),
     sign: new Uint8Array(size),
-    magnitude8: new Uint8Array(size),
-    magnitude16: new Uint16Array(size),
-    magnitude32: new Uint32Array(size),
+    magnitude: new Uint32Array(size),
     flags: new Uint8Array(size),
     bits: new Uint8Array(size),
   };
@@ -2310,25 +2295,30 @@ function zeroed<T extends Uint8Array | Uint16Array | Uint32Array>(array: T, coun
   return array.subarray(0, count).fill(0) as T;
 }
 
+/**
+ * The state bits of a coefficient (`BitModel.processingFlags`): decoded in this bit-plane's
+ * significance or refinement pass; its first refinement bit still to come; significant, its
+ * magnitude not zero (kept with the magnitude, so the passes test one byte).
+ */
+const PROCESSED = 1;
+const FIRST_MAGNITUDE_BIT = 2;
+const SIGNIFICANT = 4;
+/** The bits pdf.js kept in these flags, without the significance it read from the magnitude. */
+const DECODED = PROCESSED | FIRST_MAGNITUDE_BIT;
+
 class BitModel {
   private readonly width: number;
   private readonly height: number;
   private readonly contextLabelTable: Uint8Array;
   private readonly neighborsSignificance: Uint8Array;
   readonly coefficentsSign: Uint8Array;
-  readonly coefficentsMagnitude: Uint8Array | Uint16Array | Uint32Array;
+  readonly coefficentsMagnitude: Uint32Array;
   private readonly processingFlags: Uint8Array;
   readonly bitsDecoded: Uint8Array;
   private decoder: ArithmeticDecoder | null = null;
   private contexts = new Int8Array(19);
 
-  constructor(
-    width: number,
-    height: number,
-    subband: SubbandType,
-    zeroBitPlanes: number,
-    mb: number,
-  ) {
+  constructor(width: number, height: number, subband: SubbandType, zeroBitPlanes: number) {
     this.width = width;
     this.height = height;
 
@@ -2345,9 +2335,10 @@ class BitModel {
     // add border state cells for significanceState
     this.neighborsSignificance = zeroed(scratch.neighbors, coefficientCount);
     this.coefficentsSign = zeroed(scratch.sign, coefficientCount);
-    if (mb > 14) this.coefficentsMagnitude = zeroed(scratch.magnitude32, coefficientCount);
-    else if (mb > 6) this.coefficentsMagnitude = zeroed(scratch.magnitude16, coefficientCount);
-    else this.coefficentsMagnitude = zeroed(scratch.magnitude8, coefficientCount);
+    // One array type for every block keeps the passes below monomorphic. A block decodes at most
+    // mb bit-planes (see copyCoefficients), so a magnitude never needs more bits than pdf.js's
+    // narrower arrays held for a small mb, and the values are the same.
+    this.coefficentsMagnitude = zeroed(scratch.magnitude, coefficientCount);
     this.processingFlags = zeroed(scratch.flags, coefficientCount);
     this.bitsDecoded = scratch.bits.subarray(0, coefficientCount).fill(zeroBitPlanes);
 
@@ -2412,9 +2403,6 @@ class BitModel {
     const contexts = this.contexts;
     const labels = this.contextLabelTable;
     const bitsDecoded = this.bitsDecoded;
-    const processedInverseMask = ~1;
-    const processedMask = 1;
-    const firstMagnitudeBitMask = 2;
 
     for (let i0 = 0; i0 < height; i0 += 4) {
       for (let j = 0; j < width; j++) {
@@ -2423,30 +2411,31 @@ class BitModel {
           const i = i0 + i1;
           if (i >= height) break;
           // clear processed flag first
-          processingFlags[index] &= processedInverseMask;
+          const flags = processingFlags[index] & ~PROCESSED;
+          const significance = neighborsSignificance[index];
+          if ((flags & SIGNIFICANT) !== 0 || significance === 0) {
+            processingFlags[index] = flags;
+            continue;
+          }
 
-          if (coefficentsMagnitude[index] || !neighborsSignificance[index]) continue;
-
-          const contextLabel = labels[neighborsSignificance[index]];
-          const decision = decoder.readBit(contexts, contextLabel);
+          const decision = decoder.readBit(contexts, labels[significance]);
           if (decision) {
-            const sign = this.decodeSignBit(i, j, index);
+            const sign = this.decodeSignBit(decoder, i, j, index);
             coefficentsSign[index] = sign;
             coefficentsMagnitude[index] = 1;
             this.setNeighborsSignificance(i, j, index);
-            processingFlags[index] |= firstMagnitudeBitMask;
-          }
+            processingFlags[index] = flags | FIRST_MAGNITUDE_BIT | SIGNIFICANT | PROCESSED;
+          } else processingFlags[index] = flags | PROCESSED;
           bitsDecoded[index]++;
-          processingFlags[index] |= processedMask;
         }
       }
     }
   }
 
-  decodeSignBit(row: number, column: number, index: number): number {
+  decodeSignBit(decoder: ArithmeticDecoder, row: number, column: number, index: number): number {
     const width = this.width;
     const height = this.height;
-    const coefficentsMagnitude = this.coefficentsMagnitude;
+    const flags = this.processingFlags;
     const coefficentsSign = this.coefficentsSign;
     let contribution: number;
     let sign0: number;
@@ -2455,8 +2444,8 @@ class BitModel {
     let decoded: number;
 
     // calculate horizontal contribution
-    significance1 = column > 0 && coefficentsMagnitude[index - 1] !== 0;
-    if (column + 1 < width && coefficentsMagnitude[index + 1] !== 0) {
+    significance1 = column > 0 && (flags[index - 1] & SIGNIFICANT) !== 0;
+    if (column + 1 < width && (flags[index + 1] & SIGNIFICANT) !== 0) {
       sign1 = coefficentsSign[index + 1];
       if (significance1) {
         sign0 = coefficentsSign[index - 1];
@@ -2473,8 +2462,8 @@ class BitModel {
     const horizontalContribution = 3 * contribution;
 
     // calculate vertical contribution and combine with the horizontal
-    significance1 = row > 0 && coefficentsMagnitude[index - width] !== 0;
-    if (row + 1 < height && coefficentsMagnitude[index + width] !== 0) {
+    significance1 = row > 0 && (flags[index - width] & SIGNIFICANT) !== 0;
+    if (row + 1 < height && (flags[index + width] & SIGNIFICANT) !== 0) {
       sign1 = coefficentsSign[index + width];
       if (significance1) {
         sign0 = coefficentsSign[index - width];
@@ -2490,9 +2479,9 @@ class BitModel {
     }
 
     if (contribution >= 0) {
-      decoded = this.arith.readBit(this.contexts, 9 + contribution);
+      decoded = decoder.readBit(this.contexts, 9 + contribution);
     } else {
-      decoded = this.arith.readBit(this.contexts, 9 - contribution) ^ 1;
+      decoded = decoder.readBit(this.contexts, 9 - contribution) ^ 1;
     }
     return decoded;
   }
@@ -2506,8 +2495,6 @@ class BitModel {
     const contexts = this.contexts;
     const bitsDecoded = this.bitsDecoded;
     const processingFlags = this.processingFlags;
-    const processedMask = 1;
-    const firstMagnitudeBitMask = 2;
     const length = width * height;
     const width4 = width * 4;
 
@@ -2516,22 +2503,26 @@ class BitModel {
       for (let j = 0; j < width; j++) {
         for (let index = index0 + j; index < indexNext; index += width) {
           // significant but not those that have just become
-          if (!coefficentsMagnitude[index] || (processingFlags[index] & processedMask) !== 0) {
-            continue;
-          }
+          const flags = processingFlags[index];
+          if ((flags & (SIGNIFICANT | PROCESSED)) !== SIGNIFICANT) continue;
 
           let contextLabel = 16;
-          if ((processingFlags[index] & firstMagnitudeBitMask) !== 0) {
-            processingFlags[index] ^= firstMagnitudeBitMask;
+          let next = flags | PROCESSED;
+          if ((flags & FIRST_MAGNITUDE_BIT) !== 0) {
+            next ^= FIRST_MAGNITUDE_BIT;
             // first refinement
             const significance = neighborsSignificance[index] & 127;
             contextLabel = significance === 0 ? 15 : 14;
           }
 
           const bit = decoder.readBit(contexts, contextLabel);
-          coefficentsMagnitude[index] = (coefficentsMagnitude[index] << 1) | bit;
+          const magnitude = (coefficentsMagnitude[index] << 1) | bit;
+          coefficentsMagnitude[index] = magnitude;
+          // A magnitude shifted past 32 bits wraps to none in the array, and is no longer
+          // significant.
+          if (magnitude === 0) next &= ~SIGNIFICANT;
+          processingFlags[index] = next;
           bitsDecoded[index]++;
-          processingFlags[index] |= processedMask;
         }
       }
     }
@@ -2548,8 +2539,6 @@ class BitModel {
     const labels = this.contextLabelTable;
     const bitsDecoded = this.bitsDecoded;
     const processingFlags = this.processingFlags;
-    const processedMask = 1;
-    const firstMagnitudeBitMask = 2;
     const oneRowDown = width;
     const twoRowsDown = width * 2;
     const threeRowsDown = width * 3;
@@ -2564,14 +2553,14 @@ class BitModel {
         // when neighborsSignificance[index] === 0
         const allEmpty =
           checkAllEmpty &&
-          processingFlags[index0] === 0 &&
-          processingFlags[index0 + oneRowDown] === 0 &&
-          processingFlags[index0 + twoRowsDown] === 0 &&
-          processingFlags[index0 + threeRowsDown] === 0 &&
           neighborsSignificance[index0] === 0 &&
           neighborsSignificance[index0 + oneRowDown] === 0 &&
           neighborsSignificance[index0 + twoRowsDown] === 0 &&
-          neighborsSignificance[index0 + threeRowsDown] === 0;
+          neighborsSignificance[index0 + threeRowsDown] === 0 &&
+          (processingFlags[index0] & DECODED) === 0 &&
+          (processingFlags[index0 + oneRowDown] & DECODED) === 0 &&
+          (processingFlags[index0 + twoRowsDown] & DECODED) === 0 &&
+          (processingFlags[index0 + threeRowsDown] & DECODED) === 0;
         let i1 = 0;
         let index = index0;
         let i = i0;
@@ -2593,11 +2582,11 @@ class BitModel {
             index += i1 * width;
           }
 
-          sign = this.decodeSignBit(i, j, index);
+          sign = this.decodeSignBit(decoder, i, j, index);
           coefficentsSign[index] = sign;
           coefficentsMagnitude[index] = 1;
           this.setNeighborsSignificance(i, j, index);
-          processingFlags[index] |= firstMagnitudeBitMask;
+          processingFlags[index] |= FIRST_MAGNITUDE_BIT | SIGNIFICANT;
 
           index = index0;
           for (let i2 = i0; i2 <= i; i2++, index += width) bitsDecoded[index]++;
@@ -2605,18 +2594,17 @@ class BitModel {
           i1++;
         }
         for (i = i0 + i1; i < iNext; i++, index += width) {
-          if (coefficentsMagnitude[index] || (processingFlags[index] & processedMask) !== 0) {
-            continue;
-          }
+          const flags = processingFlags[index];
+          if ((flags & (SIGNIFICANT | PROCESSED)) !== 0) continue;
 
           const contextLabel = labels[neighborsSignificance[index]];
           const decision = decoder.readBit(contexts, contextLabel);
           if (decision === 1) {
-            sign = this.decodeSignBit(i, j, index);
+            sign = this.decodeSignBit(decoder, i, j, index);
             coefficentsSign[index] = sign;
             coefficentsMagnitude[index] = 1;
             this.setNeighborsSignificance(i, j, index);
-            processingFlags[index] |= firstMagnitudeBitMask;
+            processingFlags[index] = flags | FIRST_MAGNITUDE_BIT | SIGNIFICANT;
           }
           bitsDecoded[index]++;
         }

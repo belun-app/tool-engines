@@ -449,7 +449,8 @@ export class ImageMemo {
       this.known.set(stream, found);
       return;
     }
-    const size = found.data.byteLength;
+    // A view is counted by the buffer it holds: the bytes past its end are kept with it.
+    const size = found.data.buffer.byteLength;
     if (found.jpx) {
       if (this.jpxBytes + size > ImageMemo.JPX_BUDGET_BYTES) return;
       this.known.set(stream, found);

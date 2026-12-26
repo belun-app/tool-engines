@@ -6,8 +6,11 @@ import { parseFont } from "./_sfnt.js";
 import {
   addPageNumbers,
   clampedValues,
+  mirrorPosition,
   needsUnicodeFont,
   pageNumberLabel,
+  parseHexColor,
+  positionForPage,
   readPdfInfo,
 } from "./add-page-numbers-to-pdf.js";
 
@@ -354,6 +357,69 @@ describe("addPageNumbers", () => {
     expect(Buffer.from(r.bytes).toString("latin1")).not.toContain("/Encrypt");
     const { stamps: s } = await stamps(r.bytes);
     expect(s[0]).toContain(`<${hex("1")}> Tj`);
+  });
+});
+
+describe("book layout, odd or even pages, colour", () => {
+  const tdOf = (stamp: string | null) => /\n([\d.-]+ [\d.-]+) Td/.exec(stamp ?? "")?.[1];
+
+  it("mirrors left and right on even pages in the facing layout", async () => {
+    const r = await addPageNumbers(
+      nPages(4),
+      { position: "bottom-right", layout: "facing" },
+      inflate,
+    );
+    const s = (await stamps(r.bytes)).stamps;
+    // Odd pages keep bottom-right (612 - 36 - 6.116); even pages move to the left margin.
+    expect(s.map(tdOf)).toEqual(["569.88 36", "36 36", "569.88 36", "36 36"]);
+  });
+
+  it("keeps every page on the chosen side in the single layout", async () => {
+    const r = await addPageNumbers(nPages(2), { position: "top-left" }, inflate);
+    expect((await stamps(r.bytes)).stamps.map(tdOf)).toEqual(["36 745", "36 745"]);
+  });
+
+  it("leaves centred positions alone when mirroring", () => {
+    expect(mirrorPosition("top-center")).toBe("top-center");
+    expect(mirrorPosition("bottom-left")).toBe("bottom-right");
+    expect(positionForPage("top-right", "facing", 2)).toBe("top-left");
+    expect(positionForPage("top-right", "facing", 3)).toBe("top-right");
+    expect(positionForPage("top-right", "single", 2)).toBe("top-right");
+  });
+
+  it("numbers only odd or only even pages, counting every page", async () => {
+    const odd = await addPageNumbers(nPages(5), { parity: "odd" }, inflate);
+    expect([odd.numberedCount, odd.firstLabel, odd.lastLabel]).toEqual([3, "1", "5"]);
+    expect((await stamps(odd.bytes)).stamps.map((x) => x !== null)).toEqual([
+      true,
+      false,
+      true,
+      false,
+      true,
+    ]);
+    const even = await addPageNumbers(nPages(5), { parity: "even", ranges: "2-" }, inflate);
+    expect([even.numberedCount, even.firstLabel, even.lastLabel]).toEqual([2, "1", "3"]);
+  });
+
+  it("says so when the selection has no page of that parity", async () => {
+    const r = await addPageNumbers(nPages(1), { parity: "even" }, inflate);
+    expect([r.ok, r.error, r.pageCount]).toEqual([false, "parity_empty", 1]);
+  });
+
+  it("draws the number in the chosen colour", async () => {
+    const red = await addPageNumbers(nPages(1), { color: "#c00000" }, inflate);
+    expect((await stamps(red.bytes)).stamps[0]).toContain("\n0.753 0 0 rg\n");
+    const short = await addPageNumbers(nPages(1), { color: "36f" }, inflate);
+    expect((await stamps(short.bytes)).stamps[0]).toContain("\n0.2 0.4 1 rg\n");
+    const black = await addPageNumbers(nPages(1), { color: "#000" }, inflate);
+    expect((await stamps(black.bytes)).stamps[0]).toContain("\n0 g\n");
+  });
+
+  it("refuses a colour that is not a hex value instead of guessing", async () => {
+    const r = await addPageNumbers(nPages(1), { color: "red" }, inflate);
+    expect([r.ok, r.error, r.errorToken]).toEqual([false, "color", "red"]);
+    expect(parseHexColor("#12345")).toBeNull();
+    expect(parseHexColor("#FFFFFF")).toEqual([1, 1, 1]);
   });
 });
 

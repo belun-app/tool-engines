@@ -134,6 +134,7 @@ import {
   type RegionLines,
   type RegionMeasure,
   SECOND_STEP_MAX_EM,
+  SEGMENT_GAP_EM,
   type Seg,
   TOL_X_EM,
   TOL_X_RECOGNIZED_EM,
@@ -352,6 +353,19 @@ export interface Paragraph {
   squeeze?: number;
   /** Baseline distance in points, exact (Word's `exact` rule): kept lines at the PDF's pitch. */
   exact?: number;
+  /** Set in a monospaced font (code, typescript): its lines are lines as printed. */
+  mono?: boolean;
+  /**
+   * The sizes its first and last runs of text are printed at, points, when they are written
+   * smaller (at the PDF's pitch, `pitchSize`): a paragraph cut by a page goes on by them.
+   */
+  printed?: { first: number; last: number };
+  /**
+   * The white after its last line to where a full line of its measure ends (`room`), and what its
+   * first word and a space take, with the measure's tolerance (`need`), points: a paragraph cut by
+   * a page or column break goes on when the line before had no room for the word that opens it.
+   */
+  fit?: { room: number; need: number };
   source?: Source;
   /** An entry of a contents list (`contentsParagraph`): its level, 1 to 4, 0 for a head of the list. */
   toc?: TocInfo;
@@ -380,6 +394,11 @@ export interface TableCell {
   ruleBelow?: boolean;
   /** Its left and right margin, points, when either is under the table's CELL_MARGIN. */
   margin?: { left: number; right: number };
+  /**
+   * How wide its widest line is set in Word's fonts, points (a table with drawn lines): a grid
+   * scaled down leaves the cell no more margin than this line leaves it.
+   */
+  need?: number;
 }
 
 /** Which lines of a table are drawn: each side and each inside axis. */
@@ -575,6 +594,12 @@ export interface DocumentBlocks {
   ledger: GlyphLedger;
   /** Pictures of the pages that are in no block, with the reason. */
   omitted: OmittedPicture[];
+  /**
+   * Present when some of the document's Chinese, Japanese or Korean characters are drawn in a font
+   * that is no CJK font Word knows (`TextStyle.eastAsia` absent): the CJK family most of its CJK
+   * characters are drawn in, which Word is given for those; null when no CJK font is named.
+   */
+  eastAsia?: { family: string | null };
 }
 
 /**
@@ -784,10 +809,32 @@ export const sameStyle = (a: TextStyle, b: TextStyle) =>
     a.vert === b.vert &&
     a.link === b.link);
 
+/**
+ * Word sets every CJK character of a run in the run's one East Asian face, so CJK text of two CJK
+ * families is two runs even where the Latin family is one; text with no CJK character, or a style
+ * with no CJK family, goes with either.
+ */
+const oneEastAsia = (run: { text: string; style: TextStyle }, text: string, style: TextStyle) =>
+  run.style.eastAsia === undefined ||
+  style.eastAsia === undefined ||
+  run.style.eastAsia === style.eastAsia ||
+  !EAST_ASIAN.test(text) ||
+  !EAST_ASIAN.test(run.text);
+
 function pushText(runs: Run[], text: string, style: TextStyle): void {
   const last = runs[runs.length - 1];
-  if (last?.t === "text" && sameStyle(last.style, style)) last.text += text;
-  else runs.push({ t: "text", text, style });
+  if (last?.t === "text" && sameStyle(last.style, style) && oneEastAsia(last, text, style)) {
+    // Text of a CJK font joined to a run that began in another font of the same look, or with no
+    // CJK character yet: the run takes the CJK font's family for its CJK characters
+    // (`TextStyle.eastAsia`).
+    if (
+      style.eastAsia !== undefined &&
+      last.style.eastAsia !== style.eastAsia &&
+      (last.style.eastAsia === undefined || !EAST_ASIAN.test(last.text))
+    )
+      last.style = style;
+    last.text += text;
+  } else runs.push({ t: "text", text, style });
 }
 
 /** Runs of styled text: what a formula is written as without OMML. */
@@ -1223,7 +1270,7 @@ export const CANT_SPLIT = 3;
 export const CELL_MARGIN = 3.5;
 /**
  * A cell's margin on a side stays this many points inside the white the PDF leaves there, with
- * half of what its widest line runs past the PDF's in Word's font (`wordOverrun`): Word's widths
+ * half of what its widest line runs past the PDF's in Word's font (`lineOverrun`): Word's widths
  * of a number that fills its cell run up to 0.14 pt (0.5%) past the PDF's in the same font
  * (nist-tn2342), and a word wider than its cell's room is broken inside it.
  */
@@ -1238,29 +1285,41 @@ const WORD_CORE: Record<string, readonly string[]> = {
 
 /**
  * How much wider than in the PDF a line of words is set in the fonts Word is given, points, none
- * when it is narrower: the Latin-1 characters of Word's Arial, Times New Roman and Courier New
- * are measured with the widths of their core twins, one space between words; any other glyph
- * (another font, a script, a formula) is as wide as the PDF sets it. Arial written for a font
- * with narrower digits widens a column of numbers by a tenth.
+ * when it is narrower, and the PDF's ends of the line: the Latin-1 characters of Word's Arial,
+ * Times New Roman and Courier New are measured with the widths of their core twins, one space
+ * between words; any other glyph (another font, a script, a formula) is as wide as the PDF sets
+ * it. Arial written for a font with narrower digits widens a column of numbers by a tenth. Dot
+ * leaders are no words of the line here (they are dropped from the cell); null for a line of
+ * nothing else. One pass over the glyphs, nothing allocated but the answer.
  */
-function wordOverrun(words: readonly Word[]): number {
+function lineOverrun(words: readonly Word[]): { over: number; x0: number; x1: number } | null {
   let width = 0;
-  for (const [k, w] of words.entries()) {
-    if (w.atom) {
-      width += w.x1 - w.x0;
-      continue;
+  let x0 = Number.POSITIVE_INFINITY;
+  let x1 = Number.NEGATIVE_INFINITY;
+  let kept = 0;
+  for (let k = 0; k < words.length; k++) {
+    const w = words[k];
+    if (LEADER_RE.test(w.text)) continue;
+    x0 = Math.min(x0, w.x0);
+    x1 = Math.max(x1, w.x1);
+    if (w.atom) width += w.x1 - w.x0;
+    else {
+      const glyphs = w.glyphs;
+      for (let j = 0; j < glyphs.length; j++) {
+        const g = glyphs[j];
+        const s = g.style;
+        const core = s.vert
+          ? undefined
+          : WORD_CORE[s.font]?.[(s.bold ? 1 : 0) + (s.italic ? 2 : 0)];
+        const code = g.c.length === 1 ? g.c.charCodeAt(0) : 0;
+        const latin = (code >= 32 && code <= 126) || (code >= 0xa0 && code <= 0xff);
+        if (j === 0 && kept > 0) width += core ? standardTextWidth(" ", core, s.size) : g.sw;
+        width += core && latin ? standardTextWidth(g.c, core, s.size) : g.w;
+      }
     }
-    for (const [j, g] of w.glyphs.entries()) {
-      const s = g.style;
-      const core = s.vert ? undefined : WORD_CORE[s.font]?.[(s.bold ? 1 : 0) + (s.italic ? 2 : 0)];
-      const code = g.c.length === 1 ? g.c.charCodeAt(0) : 0;
-      const latin = (code >= 32 && code <= 126) || (code >= 0xa0 && code <= 0xff);
-      if (j === 0 && k > 0) width += core ? standardTextWidth(" ", core, s.size) : g.sw;
-      width += core && latin ? standardTextWidth(g.c, core, s.size) : g.w;
-    }
+    kept++;
   }
-  const pdf = Math.max(...words.map((w) => w.x1)) - Math.min(...words.map((w) => w.x0));
-  return Math.max(0, width - pdf);
+  return kept === 0 ? null : { over: Math.max(0, width - (x1 - x0)), x0, x1 };
 }
 
 /**
@@ -1270,33 +1329,44 @@ function wordOverrun(words: readonly Word[]): number {
  * its cell), down to none; and together no more than the cell leaves beside its widest line in
  * Word with that slack (text that runs past a wall in the PDF). Text that fits its cell in the
  * PDF fits it in Word, whose margins are inside the column's width; the other cells of the table
- * keep their own margins. Null when both sides keep CELL_MARGIN.
+ * keep their own margins. `margin` is null when both sides keep CELL_MARGIN; `need` is how wide
+ * the widest line is set in Word's fonts. Null for a cell without text.
  */
-function cellMargin(cell: Cell, xs: readonly number[]): TableCell["margin"] | null {
-  const lines = cell.lines
-    .map((l) => l.words.filter((w) => !LEADER_RE.test(w.text)))
-    .filter((ws) => ws.length > 0);
-  const words = lines.flat();
-  if (words.length === 0) return null;
-  const over = lines.map(wordOverrun);
-  const slack = CELL_SLACK_PT + Math.max(...over) / 2;
+function cellMargin(
+  cell: Cell,
+  xs: readonly number[],
+): { margin: TableCell["margin"] | null; need: number } | null {
+  let most = Number.NEGATIVE_INFINITY;
+  let ink0 = Number.POSITIVE_INFINITY;
+  let ink1 = Number.NEGATIVE_INFINITY;
+  let needed = Number.NEGATIVE_INFINITY;
+  let lines = 0;
+  for (const l of cell.lines) {
+    const line = lineOverrun(l.words);
+    if (!line) continue;
+    lines++;
+    most = Math.max(most, line.over);
+    ink0 = Math.min(ink0, line.x0);
+    ink1 = Math.max(ink1, line.x1);
+    needed = Math.max(needed, line.x1 - line.x0 + line.over);
+  }
+  if (lines === 0) return null;
+  const slack = CELL_SLACK_PT + most / 2;
   const white = (d: number) => Math.min(CELL_MARGIN, Math.max(0, d - slack));
   const x0 = xs[cell.col];
   const x1 = xs[cell.col + cell.colSpan];
-  let left = white(Math.min(...words.map((w) => w.x0)) - x0);
-  let right = white(x1 - Math.max(...words.map((w) => w.x1)));
-  const needed = Math.max(
-    ...lines.map(
-      (ws, k) => Math.max(...ws.map((w) => w.x1)) - Math.min(...ws.map((w) => w.x0)) + over[k],
-    ),
-  );
+  let left = white(ink0 - x0);
+  let right = white(x1 - ink1);
   const room = Math.max(0, x1 - x0 - needed - 2 * CELL_SLACK_PT);
   if (left + right > room) {
     const share = room / (left + right);
     left *= share;
     right *= share;
   }
-  return left < CELL_MARGIN || right < CELL_MARGIN ? { left, right } : null;
+  return {
+    margin: left < CELL_MARGIN || right < CELL_MARGIN ? { left, right } : null,
+    need: needed,
+  };
 }
 
 /**
@@ -1428,13 +1498,16 @@ function tableBlock(zone: TableZone, L: number, ctx: FlowContext): Table {
     const leaders = cell.lines.flatMap((l) => l.words.filter((w) => LEADER_RE.test(w.text)));
     for (const part of idsOfWords(ctx.page.index, leaders))
       ctx.ledger.dropped.push({ ...part, reason: "leader" });
-    const segs = cell.lines
-      .flatMap((l) => l.pieces)
-      .flatMap((s) => {
+    const segs: Seg[] = [];
+    for (const l of cell.lines)
+      for (const s of l.pieces) {
+        if (!s.words.some((w) => LEADER_RE.test(w.text))) {
+          segs.push(s);
+          continue;
+        }
         const words = s.words.filter((w) => !LEADER_RE.test(w.text));
-        if (words.length === s.words.length) return [s];
-        return words.length ? segments({ y: s.y, size: s.size, words }, words) : [];
-      });
+        if (words.length) segs.push(...segments({ y: s.y, size: s.size, words }, words));
+      }
     const pictures = ctx.page.pictures.flatMap((p, k) =>
       centreInside(p, frame) && !p.behind ? [pictureZone(p, k)] : [],
     );
@@ -1450,7 +1523,8 @@ function tableBlock(zone: TableZone, L: number, ctx: FlowContext): Table {
           )
         : [];
     const align = cell.colSpan === 1 && !cell.head ? zone.aligns[cell.col] : "left";
-    const margin = drawn.border ? cellMargin(cell, xs) : null;
+    const fitted = drawn.border ? cellMargin(cell, xs) : null;
+    const margin = fitted?.margin ?? null;
     const left = drawn.border ? (margin?.left ?? CELL_MARGIN) : 0;
     for (const b of blocks) {
       if (b.t !== "p") continue;
@@ -1474,11 +1548,14 @@ function tableBlock(zone: TableZone, L: number, ctx: FlowContext): Table {
       shade: cell.shade,
       vAlign: inkAlign(segs, frame),
       ...(margin ? { margin } : {}),
+      ...(fitted ? { need: fitted.need } : {}),
     };
   };
   const heights = ys.slice(1).map((y, r) => y - ys[r]);
-  const lineCount = (r: number) =>
-    Math.max(0, ...zone.cells.filter((c) => c.row === r).map((c) => c.lines.length));
+  // The cells that start in each row, in the zone's order.
+  const byRow = heights.map((): Cell[] => []);
+  for (const c of zone.cells) byRow[c.row]?.push(c);
+  const lineCount = (r: number) => Math.max(0, ...byRow[r].map((c) => c.lines.length));
   const rows: Table["rows"] = heights.map((h, r) => ({
     height: zone.rows.value === "rules" ? h : 0,
     cells: [],
@@ -1509,8 +1586,7 @@ function tableBlock(zone: TableZone, L: number, ctx: FlowContext): Table {
   if (drawn.head && header > 0) for (const cell of rows[header - 1].cells) cell.ruleBelow = true;
   // The words of each row top down, for the tags.
   const words = heights.map((_, r) =>
-    zone.cells
-      .filter((c) => c.row === r)
+    byRow[r]
       .flatMap((c) => c.lines)
       .sort((a, b) => a.row.y - b.row.y || a.x0 - b.x0)
       .flatMap((l) => l.words),
@@ -1666,6 +1742,8 @@ interface Draft {
   label?: boolean;
   /** Lines that go on with the one before only for the word broken between them (`brokenWord`). */
   broken?: Set<RegionLine>;
+  /** `Paragraph.fit`, outside table cells. */
+  fit?: { room: number; need: number };
 }
 
 /** Recognises "• item", "1. item", "a) item" at the start of a row. */
@@ -2808,7 +2886,7 @@ export function buildFlow(
       const leading =
         d.rows.length > 1
           ? (d.rows[d.rows.length - 1].row.y - d.rows[0].row.y) / (d.rows.length - 1)
-          : 1.17 * size;
+          : oneLineHeight(d, 1.17) * size;
       const p = finishParagraph(d, L, R, leading, ctx);
       const room = !p.exact && p.spacing > 1 ? leading - leading / p.spacing : 0;
       const prev = blocks[blocks.length - 1];
@@ -3061,19 +3139,24 @@ const MARKER_ROOM_EM = 0.2;
  * act behind its opening quote) standing alone before its text.
  */
 const LABEL_RE = /^[‘’'"“”„«]?(?:\(?\*{1,3}\d{0,2}\)?|\d{1,3}[.)])$/u;
+/** The label of an entry of a bibliography: "[8]", "[BS94]", "[ABC+20]". */
+const ENTRY_LABEL_RE = /^\[[^[\]\s]{1,12}\]$/u;
+/** A note's mark, a number no list takes (LABEL_RE) or the label of an entry (ENTRY_LABEL_RE). */
+const labelWord = (text: string) => LABEL_RE.test(text) || ENTRY_LABEL_RE.test(text);
 /** The white between a label and its text, at most, em: a tab, not a gutter. */
 const LABEL_GAP_EM = 3;
 
 /**
- * A line of two pieces, a label (LABEL_RE) and its text, a tab apart: the first line of a note
- * of a quoted act or a numbered paragraph whose lines go on under its text or at the label.
+ * A line of two pieces, a label (`labelWord`) and its text, a tab apart: the first line of a note
+ * of a quoted act, a numbered paragraph or an entry of a bibliography whose lines go on under its
+ * text or at the label.
  */
 function labelledLine(line: RegionLine): boolean {
   if (line.pieces.length !== 2) return false;
   const [mark, text] = line.pieces;
   return (
     mark.words.length === 1 &&
-    LABEL_RE.test(mark.words[0].text) &&
+    labelWord(mark.words[0].text) &&
     text.x0 - mark.x1 <= LABEL_GAP_EM * line.row.size
   );
 }
@@ -3097,6 +3180,49 @@ function runInLine(line: RegionLine): boolean {
     RUN_IN_END.test(head.words[head.words.length - 1].text) &&
     text.x0 - head.x1 <= LABEL_GAP_EM * line.row.size
   );
+}
+
+/** The mark that ends a proof: a square, hollow or filled, as a word of its own. */
+const PROOF_END_RE = /^[□∎■◻◼▫▪]$/u;
+
+/**
+ * A line of two pieces whose second is an end-of-proof mark alone (PROOF_END_RE) set flush right,
+ * ending within `tol` of `edge`, where the line's full lines end: the last line of a proof, its
+ * mark further off its text than the white of a piece (arxiv-2611.23934 p11, "admits the junction
+ * by Theorem 1." … "□"). It goes on its paragraph as a line of its text alone, and ends it: the
+ * line after it is no line of one piece.
+ */
+function proofEndLine(line: RegionLine, edge: number, tol: number): boolean {
+  if (line.pieces.length !== 2) return false;
+  const mark = line.pieces[1];
+  return mark.words.length === 1 && PROOF_END_RE.test(mark.words[0].text) && mark.x1 >= edge - tol;
+}
+
+/**
+ * A line cut into pieces only by a stack of scripts: a subscript and a superscript set one over the
+ * other, the wider of them read first, so that the white from the narrower one's end to the next
+ * word is a piece's while the white from the stack's far end is a word space (arxiv-math-2612.09000
+ * p16, "that in this case ‖f‖U(W)3" / "≤ ε, giving us the desired quadratic variety.", "(W)" under
+ * "3" and 20 pt from "3" to "≤", 3.8 pt from "(W)"; arxiv-math-2612.07117 p11, "decays like r" /
+ * "δ −1−α , and…", the superscript read after the subscript right of it). At each cut the white
+ * between the pieces' boxes is narrower than the white from the last word read to the next, which
+ * a stack alone makes, and at most SEGMENT_GAP_EM. Its paragraph's lines go on through it as
+ * through a line of one piece, and its pieces are one text.
+ */
+function stackedLine(line: RegionLine): boolean {
+  if (line.pieces.length < 2 || line.words.some((w) => hasRtl(w.text))) return false;
+  const gap = SEGMENT_GAP_EM * Math.max(6, line.row.size);
+  let reach = Number.NEGATIVE_INFINITY;
+  for (const [k, piece] of line.pieces.entries()) {
+    if (k > 0) {
+      const before = line.pieces[k - 1].words;
+      const read = piece.words[0].x0 - before[before.length - 1].x1;
+      const box = piece.x0 - reach;
+      if (box >= read || box > gap) return false;
+    }
+    for (const w of piece.words) reach = Math.max(reach, w.x1);
+  }
+  return true;
 }
 
 /** The label of a quoted item: opening quotes, then "(2)", "(C)", "(iv)", as a word of its own. */
@@ -3467,12 +3593,24 @@ function joinTests(
       !at(line.x1, prev.x1) &&
       line.x0 - prev.x0 <= (prev.x1 - prev.x0) / 2 &&
       wordGoesOn(tail, first.text);
+    // Under the text of an entry whose first line opens with a label in brackets: the second line
+    // of an entry of a bibliography, whose labels are set flush right or with their text after a
+    // space, so that neither the region's starts nor a third line show the margin (arxiv-2611.19326
+    // p12, "[8] X. Chen, J. Zi, On the full … Discrete" / "Appl. Math. 391 (2026) 32-44.", the
+    // labels at 100.3 and 106.2, the text at 125.2).
+    const head = prev.pieces[0].words;
+    const entry =
+      head.length > 1 &&
+      ENTRY_LABEL_RE.test(head[0].text) &&
+      !ENTRY_LABEL_RE.test(first.text) &&
+      at(line.x0, head[1].x0);
     aligned =
       (margin &&
         (line.x0 < prev.x0 ||
           (after !== undefined && after.pieces.length === 1 && at(after.x0, line.x0)))) ||
       (goesOn && wordGoesOn(tail, first.text)) ||
-      hangs;
+      hangs ||
+      entry;
   }
   const evidence: Evidence[] = [
     step,
@@ -3739,6 +3877,11 @@ function paragraphsOf(
     const edge = edges?.[k] ?? Number.POSITIVE_INFINITY;
     return edge < end - m.tolX ? edge : end;
   };
+  // Row k is the last line of a proof, its mark at the edge full lines of its size reach.
+  const endsProof = (k: number) => {
+    const m = measureFor(measure.sizes, rows[k].row.size);
+    return proofEndLine(rows[k], reach(k, m), m.tolX);
+  };
 
   let cur: Draft | null = null;
   for (let i = 0; i < rows.length; i++) {
@@ -3815,7 +3958,7 @@ function paragraphsOf(
       const boldBreak =
         (bold[i - 1] > 0.95 && boldShare(line.pieces[0].words.slice(0, 1)) < 0.5) ||
         (bold[i] > 0.95 && bold[i - 1] < 0.05);
-      const labelled = LABEL_RE.test(line.pieces[0].words[0].text);
+      const labelled = labelWord(line.pieces[0].words[0].text);
       const m = measureFor(measure.sizes, size);
       const t = joinTests(rows, i, cur, m, reach(i - 1, m), L, R, ctx);
       const at = (x: number) => Math.abs(line.x0 - x) <= m.tolX;
@@ -3851,8 +3994,8 @@ function paragraphsOf(
       cur &&
       prev &&
       !list &&
-      (line.pieces.length === 1 || runInLine(line)) &&
-      (prev.pieces.length === 1 || runInLine(prev))
+      (line.pieces.length === 1 || runInLine(line) || stackedLine(line) || endsProof(i)) &&
+      (prev.pieces.length === 1 || runInLine(prev) || stackedLine(prev))
     ) {
       // A line in small capitals ("(7) PASSENGER AIR TRANSPORTATION.—The") is of the size of its
       // capitals, most of its letters smaller, when the sentence goes on into or out of it; after
@@ -3954,6 +4097,19 @@ function paragraphsOf(
     drafts.push(cur);
   }
   romanLetters(drafts);
+  // The room a paragraph's last line leaves and what its first word needs (`Paragraph.fit`).
+  if (!ctx.inCell) {
+    const at = new Map(rows.map((r, k) => [r, k]));
+    for (const d of drafts) {
+      const k = at.get(d.rows[d.rows.length - 1]);
+      const word = d.rows[0].pieces[0]?.words[0];
+      if (k === undefined || !word) continue;
+      const last = measureFor(measure.sizes, rows[k].row.size);
+      const m = measureFor(measure.sizes, d.rows[0].row.size);
+      const gap = (ctx.metrics.wordGap * m.em) / (ctx.metrics.bodySize || m.em);
+      d.fit = { room: reach(k, last) - rows[k].x1, need: firstUnit(word) + gap + m.tolX };
+    }
+  }
   return drafts;
 }
 
@@ -3972,6 +4128,76 @@ const LINE_HEIGHTS: Record<string, number> = {
 };
 
 const lineHeight = (font: string) => LINE_HEIGHTS[font] ?? 1.18;
+
+/**
+ * Single line spacing of the Chinese, Japanese and Korean families Word is given (`cjkFamily`), as
+ * a multiple of the font size: the font's ascender, descender and line gap (hhea), measured on the
+ * fonts of Windows and of its supplemental CJK fonts.
+ */
+const CJK_LINE_HEIGHTS: Record<string, number> = {
+  MingLiU: 1.199,
+  PMingLiU: 1.199,
+  MingLiU_HKSCS: 1.199,
+  "DFKai-SB": 1.199,
+  "Microsoft JhengHei": 1.33,
+  SimSun: 1.141,
+  NSimSun: 1.141,
+  SimHei: 1.141,
+  KaiTi: 1.141,
+  FangSong: 1.141,
+  "Microsoft YaHei": 1.32,
+  DengXian: 1.042,
+  "MS Mincho": 1,
+  "MS PMincho": 1,
+  "MS Gothic": 1,
+  "MS PGothic": 1,
+  "MS UI Gothic": 1,
+  "Yu Mincho": 1.602,
+  "Yu Gothic": 1.602,
+  Meiryo: 1.5,
+  "BIZ UDMincho": 1,
+  "BIZ UDPMincho": 1,
+  "BIZ UDGothic": 1,
+  "BIZ UDPGothic": 1,
+  "Malgun Gothic": 1.33,
+  Batang: 1.148,
+  BatangChe: 1.148,
+  Gungsuh: 1.148,
+  GungsuhChe: 1.148,
+  Gulim: 1.148,
+  GulimChe: 1.148,
+  Dotum: 1.148,
+  DotumChe: 1.148,
+};
+
+/** The CJK line height of a style (`CJK_LINE_HEIGHTS`) by its font or its CJK family; else undefined. */
+const cjkLineHeight = (style: TextStyle): number | undefined => {
+  const own = CJK_LINE_HEIGHTS[style.font];
+  const east = style.eastAsia === undefined ? undefined : CJK_LINE_HEIGHTS[style.eastAsia];
+  return own === undefined ? east : east === undefined ? own : Math.max(own, east);
+};
+
+/**
+ * Single line spacing of a style in Word: its font's (`lineHeight`), or its CJK family's where that
+ * is taller. A CJK face of a shorter line (MS Mincho's is 1 em) does not shorten Word's line: the
+ * paragraph mark and the Latin letters of the line keep the taller one (measured in Word).
+ */
+const styleLineHeight = (style: TextStyle): number =>
+  Math.max(cjkLineHeight(style) ?? 0, lineHeight(style.font));
+
+/**
+ * The line of a paragraph of one line in Word, as a multiple of its size: `fallback`, the model's
+ * line for any font, or the tallest CJK line of its words' fonts (`cjkLineHeight`) above it.
+ */
+function oneLineHeight(d: Draft, fallback: number): number {
+  let tallest = fallback;
+  for (const row of d.rows)
+    for (const w of wordsIn(row)) {
+      const h = w.glyphs.length ? cjkLineHeight(w.glyphs[0].style) : undefined;
+      if (h !== undefined && h > tallest) tallest = h;
+    }
+  return tallest;
+}
 
 /**
  * A web address broken at the end of a line goes on in the next one without a space, and a
@@ -4056,6 +4282,77 @@ function codeOverhang(width: number, base: number, R: number): number {
   return need;
 }
 
+/**
+ * The advance of every character of the fixed-pitch faces Word is given, em (their `hmtx`:
+ * 1229, 1126 and 1234 units of 2048, bold as regular).
+ */
+const FIXED_ADVANCE_EM: ReadonlyMap<string, number> = new Map([
+  ["Courier New", 1229 / 2048],
+  ["Consolas", 1126 / 2048],
+  ["Lucida Console", 1234 / 2048],
+]);
+/** Word writes sizes in half points. */
+const SIZE_STEP_PT = 0.5;
+/** The characters' advances are a pitch when this share of them is within PITCH_TOL of their median. */
+const PITCH_AGREE_SHARE = 0.8;
+/** How far an advance may lie from the median and still be the pitch, as a share of it. */
+const PITCH_TOL = 0.1;
+/**
+ * Fewer characters than this tell no pitch: a label, a symbol or two of a formula, whose boxes
+ * a recogniser sizes one by one.
+ */
+const PITCH_MIN_CHARS = 10;
+
+/**
+ * The size, points, at which Word sets a monospaced paragraph at the PDF's own pitch, when that
+ * is smaller than the size of its text (`size`) by more than a step of Word's sizes; else null.
+ * A typed page under a recognised text layer gives its words the height of their boxes for a
+ * size, not the typewriter's: 11.5 pt where the pitch of 6.1 pt is 10 pt Courier New, and every
+ * full line wraps in Word. The pitch is the median pen advance of the fixed-pitch characters,
+ * spaces aside: at least PITCH_MIN_CHARS of them, PITCH_AGREE_SHARE of them within PITCH_TOL of
+ * it (letters of a proportional face flagged fixed are not), all in faces of one known advance
+ * (FIXED_ADVANCE_EM). The size is rounded down to Word's step, so a line comes out no wider than
+ * the PDF's but by the share `codeOverhang` gives room for. `em`: the face's advance.
+ */
+function pitchSize(words: readonly Word[], size: number): { size: number; em: number } | null {
+  let em = 0;
+  const advances: number[] = [];
+  for (const w of words)
+    for (const g of w.glyphs) {
+      if (!fixedPitch(g) || g.c.trim() === "") continue;
+      const own = FIXED_ADVANCE_EM.get(g.style.font);
+      if (own === undefined || (em > 0 && own !== em)) return null;
+      em = own;
+      if (g.adv > 0) advances.push(g.adv);
+    }
+  if (advances.length < PITCH_MIN_CHARS) return null;
+  const pitch = median(advances);
+  const agree = advances.filter((a) => Math.abs(a - pitch) <= PITCH_TOL * pitch).length;
+  if (agree < PITCH_AGREE_SHARE * advances.length) return null;
+  const exact = pitch / em;
+  if (size - exact <= SIZE_STEP_PT) return null;
+  const step = Math.floor((exact * (1 + CODE_SLACK_SHARE)) / SIZE_STEP_PT) * SIZE_STEP_PT;
+  return step > 0 ? { size: step, em } : null;
+}
+
+/**
+ * Writes no text of `p` larger than `size` points, and keeps the sizes its first and last runs of
+ * text are printed at (`Paragraph.printed`).
+ */
+function sizeAtMost(p: Paragraph, size: number): void {
+  const texts = p.runs.filter((r) => r.t === "text");
+  if (texts.length === 0) return;
+  p.printed = { first: texts[0].style.size, last: texts[texts.length - 1].style.size };
+  const out: Run[] = [];
+  for (const r of p.runs) {
+    const over = (r.t === "text" || r.t === "note") && r.style.size > size;
+    if (r.t === "text") pushText(out, r.text, over ? { ...r.style, size } : r.style);
+    else if (r.t === "note" && over) out.push({ ...r, style: { ...r.style, size } });
+    else out.push(r);
+  }
+  p.runs = out;
+}
+
 function finishParagraph(
   d: Draft,
   L: number,
@@ -4083,6 +4380,7 @@ function finishParagraph(
   }
   p.loose = ctx.loose.has(all[0]);
   if (!ctx.inCell) p.source = sourceOf(d, all, style, ctx.page.index);
+  if (d.fit) p.fit = d.fit;
   const list = p.heading ? null : d.list;
   p.list = list;
 
@@ -4112,7 +4410,13 @@ function finishParagraph(
       widest = Math.max(widest, chars);
     }
     p.indent = Math.max(0, base - L);
-    const over = ctx.inCell ? 0 : codeOverhang(widest * charW, base, R);
+    p.mono = true;
+    // At the PDF's pitch (a heading keeps its size) a line is as wide in Word as the face's
+    // advance makes it.
+    const typed = p.heading ? null : pitchSize(all, size);
+    if (typed) sizeAtMost(p, typed.size);
+    const width = widest * (typed ? typed.size * typed.em : charW);
+    const over = ctx.inCell ? 0 : codeOverhang(width, base, R);
     if (over > 0) p.right = -over;
     return p;
   }
@@ -4159,8 +4463,8 @@ function finishParagraph(
     }
     pushWords(p.runs, words);
     // Wide gaps inside a single line become tab stops; a run-in head in a paragraph of more lines
-    // is one text with what follows it.
-    const runIn = d.rows.length > 1 && !(i === 0 && list) && runInLine(row);
+    // is one text with what follows it, and so are the pieces of a line cut by a stack of scripts.
+    const runIn = d.rows.length > 1 && !(i === 0 && list) && (runInLine(row) || stackedLine(row));
     for (let k = 1; k < row.pieces.length; k++) {
       const seg = row.pieces[k];
       if (i === 0 && list && k === 1 && d.firstWords?.length === 0) {
@@ -4177,8 +4481,22 @@ function finishParagraph(
       // A right-to-left paragraph measures its stops from the right, where its lines start.
       const end = p.rtl ? seg.x0 - L : R - seg.x1;
       const right = !d.label && k === row.pieces.length - 1 && end < Math.max(6, 0.03 * (R - L));
+      // An end-of-proof mark after its line's text stands flush right where it is printed.
+      const mark =
+        !right &&
+        !p.rtl &&
+        k === 1 &&
+        row.pieces.length === 2 &&
+        seg.words.length === 1 &&
+        PROOF_END_RE.test(seg.words[0].text);
       const pos = p.rtl ? R - seg.x1 : seg.x0 - L;
-      p.tabs.push(right ? { pos: R - L, align: "right" } : { pos, align: "left" });
+      p.tabs.push(
+        right
+          ? { pos: R - L, align: "right" }
+          : mark
+            ? { pos: seg.x1 - L, align: "right" }
+            : { pos, align: "left" },
+      );
       p.runs.push({ t: "tab" });
       pushWords(p.runs, seg.words);
     }
@@ -4237,12 +4555,20 @@ function finishParagraph(
   // Kept lines stand at the PDF's pitch whatever font Word sets them in.
   if (pitch) p.exact = pitch;
   else if (d.rows.length > 1) {
-    const ratio = leading / (lineHeight(style.font) * size);
+    const ratio = leading / (styleLineHeight(style) * size);
     if (ratio > 1.03 || ratio < 0.985) p.spacing = Math.max(0.85, Math.min(3, ratio));
   }
   if (kept && p.numbered) {
     const wide = widestFit(d, L, R, p);
     if (wide > 1) p.squeeze = Math.floor(100 / wide);
+  }
+  // A line of its own on a page whose text was recognised (its sizes are the recogniser's) at the
+  // pitch of the typed lines around it; not a heading, nor a line kept with the PDF's line numbers
+  // (fitted to its room by `squeeze`). A line of code set among text keeps its size.
+  if (d.mono) {
+    p.mono = true;
+    const typed = p.heading || kept || !isRecognised(ctx.page) ? null : pitchSize(all, size);
+    if (typed) sizeAtMost(p, typed.size);
   }
   return p;
 }
@@ -4770,8 +5096,11 @@ function preparePage(
       const mathWords = new Set([...maths.values()].flat().flatMap(mathZoneWords));
       const byRow = new Map<Row, Seg[]>();
       for (const list of lines.lines.values())
-        for (const { source, pieces } of list)
-          byRow.set(source, [...(byRow.get(source) ?? []), ...pieces]);
+        for (const { source, pieces } of list) {
+          const known = byRow.get(source);
+          if (known) known.push(...pieces);
+          else byRow.set(source, [...pieces]);
+        }
       const all: Seg[] = [];
       for (const row of page.rows) all.push(...(byRow.get(row) ?? []).sort((a, b) => a.x0 - b.x0));
       const segs = attachMarks(all);
@@ -6503,6 +6832,41 @@ function measureStyles(pages: PageContent[]): { body: TextStyle; headings: TextS
 }
 
 /**
+ * Characters Word sets in a run's East Asian face (`w:eastAsia`): Han, Kana, Hangul and Bopomofo,
+ * CJK punctuation (U+3000–303F) and the full- and half-width forms (U+FF00–FFEF).
+ */
+export const EAST_ASIAN =
+  /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Hangul}\p{scx=Bopomofo}\u3000-\u303f\uff00-\uffef]/u;
+
+/**
+ * Whether some CJK characters of the pages are drawn in no CJK font Word knows, and the CJK family
+ * most of them are drawn in (`DocumentBlocks.eastAsia`); null when every CJK character has its
+ * family, or the pages hold none.
+ */
+function orphanEastAsian(pages: PageContent[]): { family: string | null } | null {
+  const families = new Map<string, number>();
+  let orphans = 0;
+  for (const page of pages)
+    for (const row of page.rows)
+      for (const w of row.words)
+        for (const g of w.glyphs) {
+          if (g.c.charCodeAt(0) < 0x1100 || !EAST_ASIAN.test(g.c)) continue;
+          const family = g.style.eastAsia;
+          if (family === undefined) orphans++;
+          else families.set(family, (families.get(family) ?? 0) + 1);
+        }
+  if (orphans === 0) return null;
+  let family: string | null = null;
+  let most = 0;
+  for (const [f, n] of families)
+    if (n > most) {
+      most = n;
+      family = f;
+    }
+  return { family };
+}
+
+/**
  * The end of a sentence: a stop, then any closing quotes and brackets ("…as follows:’’.", "(see
  * below.)"). A bracket or a quote alone ends none: "section 41712(c)(1)(C)" goes on at the next
  * page's "of title 49".
@@ -6644,25 +7008,268 @@ function itemGoesOn(ends: Block[], opens: Block[], body: TextStyle): Paragraph |
   return null;
 }
 
-/** Moves the start of `next` into the paragraph `prev` ends with, when it is one sentence. */
-export function joinAcross(prev: Block[], next: Block[], options: JoinOptions): void {
-  const { vocab, dehyphenate } = options;
+/**
+ * A paragraph whose one tab is a right tab that sets its end-of-proof mark flush right after its
+ * last line (`proofEndLine`): its start goes on the paragraph before as any other's, with its tab.
+ */
+function proofMarkTab(p: Paragraph): boolean {
+  const n = p.runs.length;
+  const mark = p.runs[n - 1];
+  return (
+    p.tabs.length === 1 &&
+    p.tabs[0].align === "right" &&
+    n >= 3 &&
+    p.runs[n - 2].t === "tab" &&
+    mark.t === "text" &&
+    PROOF_END_RE.test(mark.text.trim()) &&
+    p.runs.filter((r) => r.t === "tab").length === 1
+  );
+}
+
+/**
+ * The lead of a caption that no zone bound, read beside a picture or a table: a capitalised word
+ * of 2 to 12 letters with its number, then a stop, a colon or a dash, or the caption's first word
+ * ("Fig. 5 The three vanishing points…", "Table 1 What junctions reveal…", "TABLE I.").
+ */
+const CAPTION_LEAD_RE =
+  /^\p{Lu}\p{L}{1,11}\.?\s*(?:(?:\p{Lu}[-–.]?)?\d+(?:[-–.]\d+)*|[IVXLC]+)(?:\s*[.:–—-](?=\s|$)|\s+\p{Lu}|$)/u;
+
+/** The paragraph's text up to its first tab or break. */
+function leadText(p: Paragraph): string {
+  let text = "";
+  for (const r of p.runs) {
+    if (r.t !== "text") break;
+    text += r.text;
+  }
+  return text;
+}
+
+type FloatPart = "body" | "note" | "above" | "below" | "either";
+
+/**
+ * What a block is to a float, a figure or a table that the PDF sets apart from the text around
+ * it with its caption: the picture (in the flow) or the table itself, a note of a table, the
+ * caption a zone bound above it (kept with what follows) or below it, a paragraph that opens as a
+ * caption and that no zone bound (either side), or nothing of a float.
+ */
+function floatPart(b: Block): FloatPart | null {
+  // A picture anchored to the page stands out of the flow, beside text: no float of the flow.
+  if (b.t === "image") return b.float ? null : "body";
+  if (b.t === "table") return "body";
+  if (b.t !== "p" || b.loose || b.heading || b.title || b.list || b.toc) return null;
+  if (b.caption) return b.keepNext ? "above" : "below";
+  if (b.keepLines) return "note";
+  return CAPTION_LEAD_RE.test(leadText(b)) ? "either" : null;
+}
+
+const isLoose = (b: Block) => b.t === "p" && b.loose;
+
+/**
+ * Where the floats that start at `list[from]` end, before `to`. A float is pictures or tables, the
+ * notes of a table after them, and one caption: a paragraph above them or one below. A caption
+ * no zone bound counts where it is the only one there; beside a bound caption it is text. Loose
+ * lines between them are passed. The index after the last whole float, `from` when none starts
+ * there.
+ */
+function floatsFrom(list: readonly Block[], from: number, to = list.length): number {
+  const part = (k: number) => (k < to ? floatPart(list[k]) : null);
+  const skip = (k: number) => {
+    let i = k;
+    while (i < to && isLoose(list[i])) i++;
+    return i;
+  };
+  let end = from;
+  let k = skip(from);
+  for (;;) {
+    const lead = part(k);
+    const above = lead === "above" || lead === "either";
+    let g = above ? skip(k + 1) : k;
+    const body = g;
+    let table = false;
+    while (part(g) === "body") {
+      table ||= list[g].t === "table";
+      g = skip(g + 1);
+    }
+    if (g === body) return end;
+    while (table && part(g) === "note") g = skip(g + 1);
+    const tail = part(g);
+    const below = tail === "below" || tail === "either";
+    if (above && below && lead === "either") return end;
+    if (!above && !below) return end;
+    // One caption: one no zone bound under a caption above is the text after the float.
+    const under = below && !(above && tail === "either");
+    if (under && captionRunsOn(list[g], list, skip(g + 1), to)) return end;
+    end = under ? g + 1 : g;
+    k = skip(end);
+  }
+}
+
+/** The size of the first or the last text of a paragraph, as printed. */
+function edgeSize(p: Paragraph, side: "first" | "last"): number | undefined {
+  const texts = p.runs.filter((r) => r.t === "text");
+  const run = side === "first" ? texts[0] : texts[texts.length - 1];
+  return p.printed?.[side] ?? run?.style.size;
+}
+
+/**
+ * Whether a caption under a float stops mid-sentence and goes on in the paragraph after it, one
+ * of its size (arxiv-physics-2612.08500 p13: "…and frequency (ω," / "bottom) for Case 1…"); at the
+ * end of the list, whether it stops mid-sentence. A caption set smaller than the text after it
+ * ends there, stop or none ("Fig. 5 The three vanishing points … condition (18)").
+ */
+function captionRunsOn(caption: Block, list: readonly Block[], k: number, to: number): boolean {
+  if (caption.t !== "p" || SENTENCE_END.test(runsText(caption.runs).trimEnd())) return false;
+  let next = k < to ? list[k] : undefined;
+  while (next?.t === "columns") next = next.cols[0]?.find((b) => !isLoose(b));
+  if (next === undefined) return true;
+  if (next.t !== "p") return false;
+  const a = edgeSize(caption, "last");
+  const b = edgeSize(next, "first");
+  return a === undefined || b === undefined || Math.abs(a - b) <= 0.6;
+}
+
+/** Where a join meets the text of a list: the block, its list, and whether floats were passed. */
+interface TextEdge {
+  list: Block[];
+  at: number;
+  passed: boolean;
+}
+
+/**
+ * The block a join takes at the start (`side` "start") or the end of `list[from..to)`, past loose
+ * lines; with `floats`, past whole floats too (`floatsFrom`) and into the first or last column of a
+ * band of columns found there. Null when nothing else is there.
+ */
+function textEdge(
+  list: Block[],
+  side: "start" | "end",
+  floats: boolean,
+  from = 0,
+  to = list.length,
+): TextEdge | null {
+  let k: number;
+  let passed = false;
+  if (side === "start") {
+    k = from;
+    while (k < to && isLoose(list[k])) k++;
+    const e = floats ? floatsFrom(list, k, to) : k;
+    if (e > k) {
+      passed = true;
+      k = e;
+      while (k < to && isLoose(list[k])) k++;
+    }
+    if (k >= to) return null;
+  } else {
+    k = to - 1;
+    while (k >= from && isLoose(list[k])) k--;
+    if (k < from) return null;
+    if (floats) {
+      // The earliest start of whole floats that run on to the end; the text stands before them.
+      let s = k;
+      while (s > from && (floatPart(list[s - 1]) !== null || isLoose(list[s - 1]))) s--;
+      while (s <= k) {
+        const e = floatsFrom(list, s, k + 1);
+        if (e === k + 1) break;
+        s = Math.max(s, e) + 1;
+      }
+      if (s <= k) {
+        passed = true;
+        k = s - 1;
+        while (k >= from && isLoose(list[k])) k--;
+        if (k < from) return null;
+      }
+    }
+  }
+  const b = list[k];
+  if (floats && b.t === "columns" && b.cols.length > 0) {
+    const inner = textEdge(side === "start" ? b.cols[0] : b.cols[b.cols.length - 1], side, true);
+    return inner && { ...inner, passed: inner.passed || passed };
+  }
+  return { list, at: k, passed };
+}
+
+/** Every block of `list` is part of a whole float or a loose line, and a float is there. */
+function onlyFloats(list: readonly Block[]): boolean {
+  let k = 0;
+  while (k < list.length && isLoose(list[k])) k++;
+  let e = floatsFrom(list, k);
+  if (e === k) return false;
+  while (e < list.length && isLoose(list[e])) e++;
+  return e === list.length;
+}
+
+/**
+ * Joins the two halves of a paragraph that floats stand between inside one list of blocks (a
+ * figure set in the middle of a column, a table between two bands of columns), when they are one
+ * sentence as `joinAcross` reads them. The paragraph keeps the place of its first half and the
+ * floats follow it. The columns of a band are lists of their own.
+ */
+export function joinAroundFloats(list: Block[], options: JoinOptions): void {
+  for (const b of list) if (b.t === "columns") for (const c of b.cols) joinAroundFloats(c, options);
+  for (let k = 1; k < list.length; k++) {
+    if (floatPart(list[k - 1]) !== null || isLoose(list[k - 1])) continue;
+    const e = floatsFrom(list, k);
+    if (e === k) continue;
+    const from = textEdge(list, "end", true, 0, k);
+    const into = textEdge(list, "start", true, k);
+    const joined =
+      from !== null &&
+      into !== null &&
+      joinEdges({ ...from, passed: true }, { ...into, passed: true }, list, [], options);
+    // After a join, more of the same sentence may stand past the floats that followed the part
+    // just taken; text that followed it directly was parted from it by the page itself.
+    const more = joined && into !== null && floatsFrom(into.list, into.at) > into.at;
+    k = more ? k - 1 : e - 1;
+  }
+}
+
+/**
+ * Moves the start of `next` into the paragraph `prev` ends with, when it is one sentence; whether
+ * it did.
+ */
+export function joinAcross(
+  prev: Block[],
+  next: Block[],
+  options: JoinOptions & { floats?: boolean },
+): boolean {
   // Loose lines (unmarked notes at the foot of the page, asides) do not cut the paragraph they
-  // stand after or before.
-  const apart = (x: Block) => x.t === "p" && x.loose;
-  const a = [...prev].reverse().find((x) => !apart(x));
-  const at = next.findIndex((x) => !apart(x));
-  const b = next[at];
-  if (a?.t !== "p" || b?.t !== "p" || a === b) return;
-  if (a.heading || b.heading || a.title || b.title || b.list || a.toc || b.toc) return;
-  if (a.tabs.length || b.tabs.length || a.rtl !== b.rtl) return;
+  // stand after or before; with `floats`, a figure or a table with its caption does not either.
+  const floats = options.floats === true;
+  const from = textEdge(prev, "end", floats);
+  const into = textEdge(next, "start", floats);
+  return from !== null && into !== null && joinEdges(from, into, prev, next, options);
+}
+
+/**
+ * `joinAcross` of the paragraphs at two edges, `prev` and `next` the lists the edges were looked
+ * for in; whether they were joined.
+ */
+function joinEdges(
+  from: TextEdge,
+  into: TextEdge,
+  prev: Block[],
+  next: Block[],
+  options: JoinOptions,
+): boolean {
+  const { vocab, dehyphenate } = options;
+  const a = from.list[from.at];
+  const at = into.at;
+  const b = into.list[at];
+  if (a?.t !== "p" || b?.t !== "p" || a === b) return false;
+  // Past a float, a caption that is no part of one is no text to go on.
+  if ((from.passed || into.passed) && (a.caption || b.caption)) return false;
+  // Past a float, a last line goes on only when it had no room for the next part's first word.
+  if ((from.passed || into.passed) && !(a.fit && b.fit && a.fit.room < b.fit.need)) return false;
+  if (a.heading || b.heading || a.title || b.title || b.list || a.toc || b.toc) return false;
+  if (a.tabs.length || (b.tabs.length && !proofMarkTab(b)) || a.rtl !== b.rtl) return false;
   const texts = a.runs.filter((r) => r.t === "text" || r.t === "note");
   const end = texts[texts.length - 1];
   const said = [...texts].reverse().find((r) => r.t === "text");
   const start = b.runs[0];
-  if (end === undefined || said?.t !== "text" || start?.t !== "text") return;
-  if (end.t === "note" && end !== a.runs[a.runs.length - 1]) return;
-  if (Math.abs(said.style.size - start.style.size) > 0.6) return;
+  if (end === undefined || said?.t !== "text" || start?.t !== "text") return false;
+  if (end.t === "note" && end !== a.runs[a.runs.length - 1]) return false;
+  if (Math.abs((a.printed?.last ?? said.style.size) - (b.printed?.first ?? start.style.size)) > 0.6)
+    return false;
   const tail = end.t === "text" ? (end.text.split(/\s+/).pop() ?? "") : "";
   const head = start.text.split(/\s+/)[0] ?? "";
   const sure = options.sure || sameElement(prev, a, next, b);
@@ -6673,22 +7280,35 @@ export function joinAcross(prev: Block[], next: Block[], options: JoinOptions): 
   const kept = a.runs.some((r) => r.t === "br");
   const ended =
     SENTENCE_END.test(said.text.trimEnd()) || (kept && CLOSER_END.test(said.text.trimEnd()));
-  if (!sure && (ended || !goesOn)) return;
-  if (urlBreak(tail, head)) {
+  if (!sure && (ended || !goesOn)) return false;
+  // Lines of code go on in a line of their own, as printed (`finishParagraph`).
+  if (a.mono && b.mono) a.runs.push({ t: "br" });
+  else if (urlBreak(tail, head)) {
     // Joined as printed.
   } else if (tail.endsWith("­") || (link === "join" && dehyphenate)) trimHyphen(a.runs);
   else if (link === "none" && !unspacedJoin(tail, head, runsText(a.runs), runsText(b.runs)))
     pushText(a.runs, " ", { ...said.style, vert: "", link: "" });
+  if (a.printed || b.printed) {
+    const last = [...b.runs].reverse().find((r) => r.t === "text");
+    a.printed = {
+      first: a.printed?.first ?? a.runs.find((r) => r.t === "text")?.style.size ?? 0,
+      last: b.printed?.last ?? (last?.t === "text" ? last.style.size : 0),
+    };
+  }
   for (const r of b.runs) {
     if (r.t === "text") pushText(a.runs, r.text, r.style);
     else a.runs.push(r);
   }
+  a.tabs.push(...b.tabs);
   if (a.align === "left" && b.align === "both") a.align = "both";
   // Code whose lines fill the measure on the next page reaches into the margin as they need.
   if (b.right < Math.min(0, a.right)) a.right = b.right;
   if (a.source && b.source) a.source = { ...a.source, page: b.source.page };
+  // Its last line is the last line of `b` now.
+  if (a.fit && b.fit) a.fit = { room: b.fit.room, need: a.fit.need };
   appendIds(a.glyphIds, b.glyphIds);
-  next.splice(at, 1);
+  into.list.splice(at, 1);
+  return true;
 }
 
 function isHyphenated(pages: PageContent[]): boolean {
@@ -7516,6 +8136,7 @@ export function layoutDocument(read: PageContent[], given: LayoutOptions): Docum
   }));
 
   const { body, headings } = measureStyles(pages);
+  const eastAsia = orphanEastAsian(pages);
   const metrics = measureDocument(
     pages.map((p) => ({ rows: p.rows.filter((r) => !rowHangs(r, p.inks)) })),
   );
@@ -7968,24 +8589,44 @@ export function layoutDocument(read: PageContent[], given: LayoutOptions): Docum
   restoreNotes(out, notes, looseNotes);
   if (options.joinPages) {
     const join = { vocab, dehyphenate: options.dehyphenate };
+    // Past figures and tables with their captions too, which the PDF sets where they fit.
+    const past = { ...join, floats: true };
     // Kept lines are joined over no column and no page: Word's count is the PDF's page by page.
     const keptOn = (index: number) => keep && keptPages.has(index);
+    for (const page of out) if (!keptOn(page.index)) joinAroundFloats(page.blocks, join);
     for (const [i, page] of out.entries()) {
       for (const b of page.blocks) {
         if (b.t !== "columns" || keptOn(page.index)) continue;
-        for (let c = 1; c < b.cols.length; c++) joinAcross(b.cols[c - 1], b.cols[c], join);
+        for (let c = 1; c < b.cols.length; c++) joinAcross(b.cols[c - 1], b.cols[c], past);
       }
-      const next = out[i + 1];
-      if (!next || next.index !== page.lastIndex + 1) continue;
-      if (keptOn(page.index) || keptOn(next.index)) continue;
+      // The page the text goes on on: the next, or the one after a page of floats alone (figures
+      // and tables with their captions).
+      const on = (k: number) => {
+        const p = out[k];
+        const after = out[k + 1];
+        if (!p || p.index !== out[k - 1].lastIndex + 1 || keptOn(p.index)) return -1;
+        if (!onlyFloats(p.blocks) || after?.index !== p.lastIndex + 1 || keptOn(after.index))
+          return k;
+        return k + 1;
+      };
+      const opensOf = (p: PageBlocks) => {
+        const first = p.blocks[0];
+        return first?.t === "columns" ? first.cols[0] : p.blocks;
+      };
+      let k = keptOn(page.index) ? -1 : on(i + 1);
+      if (k < 0) continue;
       const last = page.blocks[page.blocks.length - 1];
-      const first = next.blocks[0];
       const ends = last?.t === "columns" ? last.cols[last.cols.length - 1] : page.blocks;
-      const opens = first?.t === "columns" ? first.cols[0] : next.blocks;
-      const head = opens.length;
-      if (page.full) joinAcross(ends, opens, join);
-      const item = opens.length === head ? itemGoesOn(ends, opens, body) : null;
+      const opens = opensOf(out[k]);
+      let joined = page.full && joinAcross(ends, opens, past);
+      const item = joined ? null : itemGoesOn(ends, opens, body);
       if (item) joinAcross([item], opens, join);
+      // The text of that page went into this one's paragraph and floats alone are left there:
+      // the paragraph goes on where that page's text did.
+      while (joined && out[k].full && onlyFloats(out[k].blocks)) {
+        k = on(k + 1);
+        joined = k >= 0 && joinAcross(ends, opensOf(out[k]), past);
+      }
     }
   }
 
@@ -8499,6 +9140,7 @@ export function layoutDocument(read: PageContent[], given: LayoutOptions): Docum
     metrics,
     ledger,
     omitted: found.omitted,
+    ...(eastAsia ? { eastAsia } : {}),
   };
 }
 

@@ -775,6 +775,17 @@ describe("images", () => {
     expect(memo.get(broken)).toBeNull();
   });
 
+  it("counts decoded bytes by the buffer they are a view of", () => {
+    const memo = new ImageMemo();
+    // A few bytes at the head of a large buffer keep the whole buffer alive.
+    const view = { raw: new Uint8Array(4) };
+    memo.set(view, { data: new Uint8Array(ImageMemo.ITEM_BYTES * 2).subarray(0, 16), jpeg: false });
+    expect(memo.get(view)).toBeUndefined();
+    const exact = { raw: new Uint8Array(4) };
+    memo.set(exact, { data: new Uint8Array(16), jpeg: false });
+    expect(memo.get(exact)?.data.byteLength).toBe(16);
+  });
+
   it("keeps a stream's own bytes at no cost to the budget", () => {
     const memo = new ImageMemo();
     const piece = 64 * 1024;

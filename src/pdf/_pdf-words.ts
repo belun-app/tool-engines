@@ -1043,8 +1043,10 @@ const HEAD_PART = /^[^/–—]*/u;
  *   letters never written as one, the head known apart from the break, of HEAD_WORD_LETTERS
  *   letters or after a tail in upper case, and no bare
  *   ending (BARE_ENDING) ("sequence-aligned", "security-" "critical", "Gulf-" "wide"; not
- *   "them-" "selves" where "selves" is written only there); or the head starts in upper case
- *   ("Anglo-" "Saxon");
+ *   "them-" "selves" where "selves" is written only there); a head of those letters or after a
+ *   tail in upper case that the document never writes apart is no word when the document writes
+ *   a solid word that runs on from the tail into it (`runsOnSolid`: not "Math-" "ematici"
+ *   beside "mathematical"); or the head starts in upper case ("Anglo-" "Saxon");
  * - `keep` too: the broken word is an address (`addressShape`), whose hyphens are its own;
  * - `none`: no hyphen after a letter, or no letters on one side ("pages 10-"); or a suspended
  *   hyphen: the head is a conjunction (SUSPENDED_BY) after a tail the document writes as a word or
@@ -1078,7 +1080,9 @@ export function hyphenLink(
   const part = COMPOUND_FIRST_RE.exec(b)?.[1] ?? b;
   const word =
     known ||
-    (!BARE_ENDING.test(part) && (part.length >= HEAD_WORD_LETTERS || UPPER_START.test(tail)));
+    (!BARE_ENDING.test(part) &&
+      (part.length >= HEAD_WORD_LETTERS || UPPER_START.test(tail)) &&
+      !runsOnSolid(a, b, vocab));
   if (a.length >= COMPOUND_MIN_LETTERS && b.length >= COMPOUND_MIN_LETTERS && has(a) && word)
     return "keep";
   return LOWER_START.test(head) ? "join" : "keep";
@@ -1122,6 +1126,32 @@ function prefixKept(part: string, vocab: Vocabulary): boolean {
     starts.set(part, solid);
   }
   return hyphened > solid;
+}
+
+/** Of each vocabulary, whether it writes a solid word that starts with a string, by the string. */
+const solidRuns = new WeakMap<Vocabulary, Map<string, boolean>>();
+
+/**
+ * Whether the document writes a solid word that starts with the tail of a break (`a`) and goes on
+ * with the first PREFIX_MORE_LETTERS letters of its head (`b`): "mathematical" for "Math-"
+ * "ematici". A head the document never writes apart is then a piece of such a word, broken
+ * inside it, not a word of its own.
+ */
+function runsOnSolid(a: string, b: string, vocab: Vocabulary): boolean {
+  const start = a + b.slice(0, PREFIX_MORE_LETTERS);
+  const runs = solidRuns.get(vocab) ?? new Map<string, boolean>();
+  solidRuns.set(vocab, runs);
+  let found = runs.get(start);
+  if (found === undefined) {
+    found = false;
+    for (const w of vocab.keys())
+      if (w.startsWith(start) && /^\p{L}+$/u.test(w)) {
+        found = true;
+        break;
+      }
+    runs.set(start, found);
+  }
+  return found;
 }
 
 /** Letters a stem keeps once an ending is taken off ("hop" of "hops"); fewer are no stem. */

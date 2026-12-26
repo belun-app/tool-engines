@@ -964,10 +964,16 @@ export const MEMO_KEPT = 4096;
  * Values found once a key, for keys read again soon after they are made (the nodes of a tree as
  * it is built and written): a map emptied when it holds MEMO_KEPT keys. A value is a function of
  * its key alone, found again the same when it was let go. A WeakMap over the keys of a whole
- * document cost more to write than the values it saved.
+ * document cost more to write than the values it saved. Every memo is emptied when a conversion
+ * ends (`forgetFormulas`): its keys are that conversion's nodes, never asked for again.
  */
 export class Memo<K, V> {
+  /** Every memo made, for `forgetFormulas`. */
+  static readonly all = new Set<Memo<unknown, unknown>>();
   private readonly kept = new Map<K, V>();
+  constructor() {
+    Memo.all.add(this as Memo<unknown, unknown>);
+  }
   get(key: K): V | undefined {
     return this.kept.get(key);
   }
@@ -975,6 +981,20 @@ export class Memo<K, V> {
     if (this.kept.size >= MEMO_KEPT) this.kept.clear();
     this.kept.set(key, value);
   }
+  get size(): number {
+    return this.kept.size;
+  }
+  clear(): void {
+    this.kept.clear();
+  }
+}
+
+/**
+ * Lets go of the values every `Memo` holds: the nodes of a document's formulas, and through them
+ * its glyphs, are not kept after its conversion. A value is found again the same when asked for.
+ */
+export function forgetFormulas(): void {
+  for (const memo of Memo.all) memo.clear();
 }
 
 /**

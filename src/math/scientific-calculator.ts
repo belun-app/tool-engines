@@ -1,6 +1,7 @@
 /**
  * Evaluates calculator expressions with its own parser (no eval): arithmetic, percent,
- * powers, factorials, constants, trigonometry in degrees or radians, logarithms and roots.
+ * powers, factorials, combinations, constants, trigonometry in degrees or radians, angles in
+ * degrees, minutes and seconds, logarithms and roots.
  */
 
 export type AngleMode = "deg" | "rad";
@@ -13,6 +14,8 @@ export type CalculatorErrorCode =
   | "domain"
   | "undefined"
   | "factorial"
+  | "combinations"
+  | "angle-format"
   | "overflow"
   | "number-format"
   | "ambiguous-comma"
@@ -49,12 +52,14 @@ const ERROR_MESSAGES: Record<CalculatorErrorCode, string> = {
   domain: "Result is not a real number",
   undefined: "Undefined at this value",
   factorial: "Factorial needs a whole number 0 or above",
+  combinations: "nCr and nPr need whole numbers 0 or above",
+  "angle-format": "Write an angle as 30°15′20″: minutes and seconds below 60",
   overflow: "Result is too large to display",
   "number-format":
     "Check the number: group digits in threes (1,000 or 1 000), decimals after a point",
   "ambiguous-comma":
     "Ambiguous comma: write log(100, 10) with a space, or the number without commas",
-  arguments: "Wrong number of arguments: only log(x, base) takes two",
+  arguments: "Wrong number of arguments: log takes one or two, root, nCr and nPr take two",
 };
 
 class CalcError extends Error {
@@ -81,12 +86,35 @@ const CONSTANTS: Record<string, number> = {
   phi: (1 + Math.sqrt(5)) / 2,
 };
 
+/** Names used in Russian and European textbooks: tg 30°, arctg 1, sh x. */
+const ALIASES: Record<string, string> = {
+  tg: "tan",
+  ctg: "cot",
+  cosec: "csc",
+  arcsin: "asin",
+  arccos: "acos",
+  arctg: "atan",
+  arctan: "atan",
+  sh: "sinh",
+  ch: "cosh",
+  th: "tanh",
+};
+
 const ANGLE_INPUT_FUNCTIONS = new Set(["sin", "cos", "tan", "sec", "csc", "cot"]);
 const ANGLE_OUTPUT_FUNCTIONS = new Set(["asin", "acos", "atan"]);
 /** Logarithms: 0 is undefined (-∞), a negative number is not real. */
-const LOG_FUNCTIONS = new Set(["ln", "log", "log2"]);
-/** Functions that accept a second argument: log(x, base). */
-const TWO_ARGUMENT_FUNCTIONS = new Set(["log"]);
+const LOG_FUNCTIONS = new Set(["ln", "log", "lg", "log2"]);
+/** Functions that accept a second argument: log(x, base), root(x, n), ncr(n, r), npr(n, r). */
+const TWO_ARGUMENT_FUNCTIONS = new Set(["log", "root", "nthroot", "ncr", "npr"]);
+/** Functions that need both arguments. */
+const BINARY_FUNCTIONS: Record<string, (a: number, b: number) => number> = {
+  root: nthRoot,
+  nthroot: nthRoot,
+  ncr: combinations,
+  npr: permutations,
+};
+/** Angle marks: degrees, minutes, seconds, in the order they are written. */
+const ANGLE_MARKS = ["°", "′", "″"];
 
 /** Round half away from zero, as Excel ROUND and school maths do: round(-2.5) = -3. */
 function roundHalfAway(x: number): number {
@@ -108,6 +136,8 @@ const FUNCTIONS: Record<string, (x: number) => number> = {
   tanh: Math.tanh,
   ln: Math.log,
   log: Math.log10,
+  // lg is always base 10, so it takes no second argument
+  lg: Math.log10,
   log2: Math.log2,
   exp: Math.exp,
   sqrt: Math.sqrt,
@@ -232,7 +262,8 @@ function tokenize(input: string, decimalComma: boolean): Token[] {
     if (/[a-zA-Z]/.test(char)) {
       const match = /^[a-zA-Z][a-zA-Z0-9]*/.exec(input.slice(i));
       if (!match) throw new CalcError("syntax");
-      const name = match[0].toLowerCase();
+      const lower = match[0].toLowerCase();
+      const name = ALIASES[lower] ?? lower;
       tokens.push(name === "mod" ? { type: "op", value: "mod" } : { type: "name", value: name });
       i += match[0].length;
       continue;
@@ -270,6 +301,22 @@ function tokenize(input: string, decimalComma: boolean): Token[] {
       continue;
     }
 
+    if (char === "°" || char === "º") {
+      tokens.push({ type: "op", value: "°" });
+      i++;
+      continue;
+    }
+    if (char === "′" || char === "'") {
+      tokens.push({ type: "op", value: "′" });
+      i++;
+      continue;
+    }
+    if (char === "″" || char === '"') {
+      tokens.push({ type: "op", value: "″" });
+      i++;
+      continue;
+    }
+
     if ("+-*/^!".includes(char)) {
       tokens.push({ type: "op", value: char });
       i++;
@@ -294,6 +341,59 @@ function factorial(n: number): number {
 function floorMod(a: number, b: number): number {
   const r = a % b;
   return r !== 0 && r < 0 !== b < 0 ? r + b : r;
+}
+
+/** Real n-th root: root(-8, 3) = -2; an even root of a negative number is not real. */
+function nthRoot(x: number, n: number): number {
+  if (n === 0) throw new CalcError("undefined");
+  if (x >= 0) {
+    const r = x ** (1 / n);
+    // root(1000, 3) is 10, not 9.999999999999998
+    const rounded = Math.round(r);
+    return rounded ** n === x ? rounded : r;
+  }
+  // Only an odd whole n has a real root of a negative number
+  if (!Number.isInteger(n) || n % 2 === 0) throw new CalcError("domain");
+  return -nthRoot(-x, n);
+}
+
+/** Check n and r of nCr / nPr: whole numbers, not negative. */
+function checkCombinatorics(n: number, r: number): void {
+  if (!Number.isInteger(n) || !Number.isInteger(r) || n < 0 || r < 0) {
+    throw new CalcError("combinations");
+  }
+}
+
+/**
+ * Ordered selections: npr(5, 2) = 5·4 = 20. Choosing more items than there are gives 0.
+ * The product overflows within a few hundred factors, so the loop stays short.
+ */
+function permutations(n: number, r: number): number {
+  checkCombinatorics(n, r);
+  if (r > n) return 0;
+  let result = 1;
+  for (let k = 0; k < r; k++) {
+    result *= n - k;
+    if (!Number.isFinite(result)) throw new CalcError("overflow");
+  }
+  return result;
+}
+
+/**
+ * Unordered selections: ncr(5, 2) = 10. Multiplies and divides in turn, so after each step
+ * the value is itself a binomial coefficient, C(n - k + i, i), and the loop never builds n!.
+ */
+function combinations(n: number, r: number): number {
+  checkCombinatorics(n, r);
+  if (r > n) return 0;
+  const k = Math.min(r, n - r);
+  let result = 1;
+  for (let i = 1; i <= k; i++) {
+    result = (result * (n - k + i)) / i;
+    if (!Number.isFinite(result)) throw new CalcError("overflow");
+  }
+  // a product taken before its division can pass 2^53 and pick up a rounding error
+  return result < 2 ** 53 ? Math.round(result) : result;
 }
 
 /**
@@ -446,13 +546,51 @@ class Parser {
   private parsePostfix(): number {
     let value = this.parsePrimary();
     let percent = false;
-    while (this.isOp("!") || this.isOp("pct")) {
-      percent = this.isOp("pct");
-      this.pos++;
-      value = percent ? value / 100 : factorial(value);
+    for (;;) {
+      if (this.isOp("!") || this.isOp("pct")) {
+        percent = this.isOp("pct");
+        this.pos++;
+        value = percent ? value / 100 : factorial(value);
+        continue;
+      }
+      const mark = this.angleMark();
+      if (mark < 0) break;
+      value = this.parseAngle(value, mark);
+      percent = false;
     }
     this.endedWithPercent = percent;
     return value;
+  }
+
+  /** Index of the angle mark at the current token (0 °, 1 ′, 2 ″), or -1. */
+  private angleMark(at = this.pos): number {
+    const token = this.tokens[at];
+    return token?.type === "op" ? ANGLE_MARKS.indexOf(token.value) : -1;
+  }
+
+  /**
+   * An angle written with marks: 30°, 30°15′, 30°15′20″, 15′, 45″. The following parts are
+   * read only when they carry a smaller mark, and each must be below 60. The value comes back
+   * in the current angle unit, so sin(30°) is 0.5 in radian mode too.
+   */
+  private parseAngle(first: number, firstMark: number): number {
+    this.pos++;
+    let degrees = first / 60 ** firstMark;
+    let mark = firstMark;
+    let part = first;
+    for (;;) {
+      const next = this.peek();
+      if (next?.type !== "num") break;
+      const nextMark = this.angleMark(this.pos + 1);
+      // 30°15 (no minute mark) or 30′15° would silently multiply: say how to write it
+      if (nextMark <= mark) throw new CalcError("angle-format");
+      if (!Number.isInteger(part) || next.value >= 60) throw new CalcError("angle-format");
+      degrees += next.value / 60 ** nextMark;
+      part = next.value;
+      mark = nextMark;
+      this.pos += 2;
+    }
+    return this.angleMode === "deg" ? degrees : (degrees * Math.PI) / 180;
   }
 
   /**
@@ -475,6 +613,11 @@ class Parser {
   }
 
   private callFunction(name: string, args: number[]): number {
+    const binary = BINARY_FUNCTIONS[name];
+    if (binary) {
+      if (args.length !== 2) throw new CalcError("arguments");
+      return binary(args[0], args[1]);
+    }
     if (args.length > (TWO_ARGUMENT_FUNCTIONS.has(name) ? 2 : 1)) {
       throw new CalcError("arguments");
     }
@@ -535,7 +678,7 @@ class Parser {
 
       if (name === "ans") return this.ans;
       if (name in CONSTANTS) return CONSTANTS[name];
-      if (!FUNCTIONS[name]) throw new CalcError("unknown-function");
+      if (!FUNCTIONS[name] && !BINARY_FUNCTIONS[name]) throw new CalcError("unknown-function");
 
       return this.callFunction(name, this.parseArguments());
     }
@@ -575,6 +718,25 @@ function formatPlain(value: number): string {
   return String(Number.parseFloat(value.toPrecision(DISPLAY_DIGITS)));
 }
 
+/**
+ * Render degrees as degrees, minutes and seconds: 36.8698976458 → 36°52′11.63″. Seconds keep
+ * two decimals; 59.999″ carries into the next minute. Angles of 10^12° and more stay decimal.
+ */
+export function formatDms(value: number, decimalComma = false): string {
+  if (!Number.isFinite(value)) return "";
+  const magnitude = Math.abs(value);
+  if (magnitude >= 1e12) return `${formatNumber(value, decimalComma)}°`;
+  // Work in hundredths of a second, so rounding carries through minutes and degrees
+  const total = Math.round(magnitude * 360000);
+  const degrees = Math.floor(total / 360000);
+  const minutes = Math.floor((total % 360000) / 6000);
+  const hundredths = total % 6000;
+  const seconds = String(Number.parseFloat((hundredths / 100).toFixed(2)));
+  const sign = value < 0 && total > 0 ? "-" : "";
+  const text = `${sign}${degrees}°${minutes}′${seconds}″`;
+  return decimalComma ? text.replace(".", ",") : text;
+}
+
 /** Append the closing brackets an expression is missing: "sin(30" → "sin(30)". */
 export function closeBrackets(expression: string): string {
   let depth = 0;
@@ -591,6 +753,7 @@ export function closeBrackets(expression: string): string {
  * Supports + - * / ^ ! % and mod with correct precedence, parentheses (closed
  * automatically at the end), implicit multiplication (2pi), digit grouping (1 000,
  * 1,000), trigonometric, hyperbolic, logarithmic and rounding functions, log(x, base),
+ * root(x, n), ncr(n, r), npr(n, r), angles in degrees, minutes and seconds (30°15′20″),
  * `ans` and the constants pi, e, tau and phi. Angles are read and returned in degrees
  * or radians depending on the angle mode.
  */

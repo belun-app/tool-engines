@@ -109,6 +109,13 @@ describe("analyzeKeywordDensity", () => {
     expect(r.oneWord[0]).toMatchObject({ keyword: "e-mail", count: 2 });
   });
 
+  it("reads a typographic apostrophe as the straight one, so contractions are stop words", () => {
+    const r = analyzeKeywordDensity("I don’t know, it’s fine. I don't know.");
+    expect(r.oneWord.map((e) => e.keyword)).toEqual(["know", "fine"]);
+    const all = analyzeKeywordDensity("don’t don't", { ignoreStopWords: false });
+    expect(all.oneWord).toEqual([{ keyword: "don't", count: 2, density: 100, words: 1 }]);
+  });
+
   it("breaks count ties alphabetically in the given locale", () => {
     const text = "zebra ärger apple";
     const sv = analyzeKeywordDensity(text, { locale: "sv" }).oneWord.map((e) => e.keyword);

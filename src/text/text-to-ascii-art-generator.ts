@@ -1,8 +1,9 @@
 /**
  * Text → ASCII art banners.
  *
- * Two kinds of font live here. Standard, Slant, Big and Small are the original FIGlet fonts
- * (BSD 3-Clause, see THIRD_PARTY_NOTICES.md and `_figlet-fonts.ts`), laid out with FIGlet's
+ * Two kinds of font live here. Standard, Slant, Big, Small, Lean, Script, Bubble, Digital and
+ * Small Slant are the original FIGlet fonts (BSD 3-Clause, see THIRD_PARTY_NOTICES.md and
+ * `_figlet-fonts.ts`), laid out with FIGlet's
  * own horizontal rules — fitting and controlled smushing — ported from figlet.c, so a word
  * comes out as the `figlet` command prints it. Pixel is a 5x7 dot grid, the glyph grid an LED
  * matrix uses, with upper and lower case Latin and Cyrillic; its fill character, size and
@@ -13,6 +14,12 @@ import { FIGLET_FONTS, type FigletFontData } from "./_figlet-fonts.js";
 
 export type AsciiArtAlign = "left" | "center" | "right";
 export type AsciiArtBorder = "none" | "single" | "double" | "ascii" | "stars";
+/**
+ * Wraps the banner in a source-code comment: `//` lines (C, Java, JS, Go, Rust), `#` lines
+ * (Python, shell, Ruby, YAML), a slash-star block comment (C, CSS, Java), `--` lines (SQL,
+ * Lua, Haskell) or an HTML `<!-- … -->` comment.
+ */
+export type AsciiArtComment = "none" | "slash" | "hash" | "block" | "dash" | "html";
 /** Pixel font only: a drop shadow down and right, or a lean to the right. */
 export type AsciiArtEffect = "none" | "shadow" | "lean";
 /** Pixel font only: large doubles every dot horizontally, small does not. */
@@ -47,6 +54,7 @@ export interface AsciiArtOptions {
   fill?: string;
   effect?: AsciiArtEffect;
   size?: AsciiArtSize;
+  comment?: AsciiArtComment;
 }
 
 export interface AsciiArtResult {
@@ -62,6 +70,11 @@ export interface AsciiArtResult {
   unsupported: string[];
   /** True when the input was longer than MAX_INPUT_LENGTH and was cut. */
   truncated: boolean;
+  /**
+   * The closing mark of the chosen comment (star-slash, `-->` or `--!>`) that the art itself
+   * contains, so the comment would end early and the rest be read as code; "" when none.
+   */
+  commentClash: string;
 }
 
 /** Long enough for a headline, short enough that the output stays a banner. */
@@ -542,7 +555,17 @@ function renderPixel(style: PixelStyle, chars: string[], unsupported: Set<string
 /* ------------------------------------------------------------------------------------------ */
 
 const PIXEL = "pixel";
-const FIGLET_IDS = ["standard", "slant", "big", "small"] as const;
+const FIGLET_IDS = [
+  "standard",
+  "slant",
+  "big",
+  "small",
+  "lean",
+  "script",
+  "bubble",
+  "digital",
+  "smslant",
+] as const;
 
 export const DEFAULT_FONT = "standard";
 
@@ -692,6 +715,28 @@ function alignBand(rows: string[], width: number, align: AsciiArtAlign): string[
   return rows.map((row) => (row.trim() ? left + row : row));
 }
 
+/** Line prefix, and the opening and closing lines, of each comment style. */
+const COMMENTS: Record<Exclude<AsciiArtComment, "none">, [string, string, string]> = {
+  slash: ["// ", "", ""],
+  hash: ["# ", "", ""],
+  block: [" * ", "/*", " */"],
+  dash: ["-- ", "", ""],
+  html: ["", "<!--", "-->"],
+};
+
+/** Marks that end a comment early when they occur inside it. */
+const COMMENT_ENDS: Partial<Record<AsciiArtComment, string[]>> = {
+  block: ["*/"],
+  html: ["-->", "--!>"],
+};
+
+function applyComment(lines: string[], style: AsciiArtComment): string[] {
+  if (style === "none" || !Object.hasOwn(COMMENTS, style)) return lines;
+  const [prefix, open, close] = COMMENTS[style];
+  const body = lines.map((line) => (prefix + line).trimEnd());
+  return [...(open ? [open] : []), ...body, ...(close ? [close] : [])];
+}
+
 function applyBorder(lines: string[], width: number, style: AsciiArtBorder): string[] {
   if (style === "none") return lines;
   const [tl, tr, bl, br, bar, post] = BORDERS[style];
@@ -716,6 +761,7 @@ export function generateAsciiArt(text: string, options: AsciiArtOptions = {}): A
     fontName: info.name,
     unsupported: [],
     truncated,
+    commentClash: "",
   });
   if (typeof text !== "string") return empty(false);
   const chars = [...text];
@@ -742,7 +788,11 @@ export function generateAsciiArt(text: string, options: AsciiArtOptions = {}): A
     .map((band) => alignBand(band, width, align))
     .flatMap((band, index) => (index > 0 ? [...gap, ...band] : band));
   const lines = applyBorder(flat, width, border);
-  const finished = border === "none" ? lines.map((line) => line.trimEnd()) : lines;
+  const art = border === "none" ? lines.map((line) => line.trimEnd()) : lines;
+  const comment = options.comment ?? "none";
+  const artText = art.join("\n");
+  const commentClash = (COMMENT_ENDS[comment] ?? []).find((end) => artText.includes(end)) ?? "";
+  const finished = applyComment(art, comment);
   return {
     text: finished.join("\n"),
     lines: finished,
@@ -752,5 +802,6 @@ export function generateAsciiArt(text: string, options: AsciiArtOptions = {}): A
     fontName: info.name,
     unsupported: [...unsupported],
     truncated,
+    commentClash,
   };
 }

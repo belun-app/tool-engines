@@ -1,7 +1,13 @@
 /**
  * Descriptive statistics of a list of numbers: count, sum, mean, median, mode, range,
- * variance and standard deviation, quartiles, interquartile range and outliers.
+ * variance and standard deviation, quartiles, interquartile range, outliers, standard
+ * error of the mean, coefficient of variation, skewness, kurtosis and a frequency table.
  */
+
+export interface FrequencyRow {
+  value: number;
+  count: number;
+}
 
 export interface StatisticsResult {
   valid: boolean;
@@ -20,12 +26,24 @@ export interface StatisticsResult {
   populationStdDev: number;
   sampleStdDev: number;
   meanAbsoluteDeviation: number;
+  /** Σ(x − mean)², the numerator of both variances */
+  sumOfSquares: number;
+  /** Sample standard deviation ÷ √n; null below two values */
+  standardError: number | null;
+  /** Sample standard deviation ÷ |mean|, as a fraction; null below two values or at mean 0 */
+  coefficientOfVariation: number | null;
+  /** Adjusted Fisher–Pearson skewness (Excel SKEW); null below three values or no spread */
+  skewness: number | null;
+  /** Excess kurtosis (Excel KURT); null below four values or no spread */
+  kurtosis: number | null;
   q1: number;
   q3: number;
   iqr: number;
   /** Values outside the 1.5 × IQR fences */
   outliers: number[];
   sorted: number[];
+  /** Every distinct value with how often it occurs, ascending by value */
+  frequencies: FrequencyRow[];
 }
 
 const EMPTY: StatisticsResult = {
@@ -44,11 +62,17 @@ const EMPTY: StatisticsResult = {
   populationStdDev: 0,
   sampleStdDev: 0,
   meanAbsoluteDeviation: 0,
+  sumOfSquares: 0,
+  standardError: null,
+  coefficientOfVariation: null,
+  skewness: null,
+  kurtosis: null,
   q1: 0,
   q3: 0,
   iqr: 0,
   outliers: [],
   sorted: [],
+  frequencies: [],
 };
 
 export type ParseLang = "en" | "ru";
@@ -226,27 +250,27 @@ export function percentile(sorted: number[], p: number): number {
   return sorted[lower] + (sorted[upper] - sorted[lower]) * (position - lower);
 }
 
-function findMode(sorted: number[]): { mode: number[]; frequency: number } {
-  const counts = new Map<number, number>();
+/** Distinct values of an ascending list with their counts. */
+function countRuns(sorted: number[]): FrequencyRow[] {
+  const rows: FrequencyRow[] = [];
   for (const value of sorted) {
-    counts.set(value, (counts.get(value) ?? 0) + 1);
+    const last = rows[rows.length - 1];
+    if (last && last.value === value) last.count++;
+    else rows.push({ value, count: 1 });
   }
+  return rows;
+}
 
+function findMode(rows: FrequencyRow[]): { mode: number[]; frequency: number } {
   let frequency = 0;
-  for (const count of counts.values()) {
-    if (count > frequency) frequency = count;
+  for (const row of rows) {
+    if (row.count > frequency) frequency = row.count;
   }
 
   // Every value appears once — by convention the set has no mode.
   if (frequency < 2) return { mode: [], frequency: 1 };
 
-  const mode: number[] = [];
-  for (const [value, count] of counts) {
-    if (count === frequency) mode.push(value);
-  }
-  mode.sort((a, b) => a - b);
-
-  return { mode, frequency };
+  return { mode: rows.filter((r) => r.count === frequency).map((r) => r.value), frequency };
 }
 
 export function calculateStatistics(values: number[]): StatisticsResult {
@@ -270,6 +294,28 @@ export function calculateStatistics(values: number[]): StatisticsResult {
 
   const populationVariance = squaredDeviations / count;
   const sampleVariance = count > 1 ? squaredDeviations / (count - 1) : 0;
+  const sampleStdDev = Math.sqrt(sampleVariance);
+
+  // Skewness and kurtosis use deviations scaled by the sample standard deviation, as
+  // Excel's SKEW and KURT do. Data equal to within rounding has no shape to measure.
+  const scale = Math.max(Math.abs(sorted[0]), Math.abs(sorted[count - 1]));
+  const hasSpread = sampleStdDev > scale * 1e-12;
+  let cubed = 0;
+  let fourth = 0;
+  if (hasSpread) {
+    for (const value of sorted) {
+      const z = (value - mean) / sampleStdDev;
+      cubed += z * z * z;
+      fourth += z * z * z * z;
+    }
+  }
+  const n = count;
+  const skewness = hasSpread && n >= 3 ? (n / ((n - 1) * (n - 2))) * cubed : null;
+  const kurtosis =
+    hasSpread && n >= 4
+      ? ((n * (n + 1)) / ((n - 1) * (n - 2) * (n - 3))) * fourth -
+        (3 * (n - 1) * (n - 1)) / ((n - 2) * (n - 3))
+      : null;
 
   const median = percentile(sorted, 0.5);
   const q1 = percentile(sorted, 0.25);
@@ -280,7 +326,8 @@ export function calculateStatistics(values: number[]): StatisticsResult {
   const upperFence = q3 + 1.5 * iqr;
   const outliers = sorted.filter((value) => value < lowerFence || value > upperFence);
 
-  const { mode, frequency } = findMode(sorted);
+  const frequencies = countRuns(sorted);
+  const { mode, frequency } = findMode(frequencies);
 
   return {
     valid: true,
@@ -296,13 +343,19 @@ export function calculateStatistics(values: number[]): StatisticsResult {
     populationVariance,
     sampleVariance,
     populationStdDev: Math.sqrt(populationVariance),
-    sampleStdDev: Math.sqrt(sampleVariance),
+    sampleStdDev,
     meanAbsoluteDeviation: absoluteDeviations / count,
+    sumOfSquares: squaredDeviations,
+    standardError: count > 1 ? sampleStdDev / Math.sqrt(count) : null,
+    coefficientOfVariation: count > 1 && mean !== 0 ? sampleStdDev / Math.abs(mean) : null,
+    skewness,
+    kurtosis,
     q1,
     q3,
     iqr,
     outliers,
     sorted,
+    frequencies,
   };
 }
 

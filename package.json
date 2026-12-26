@@ -1,6 +1,6 @@
 {
   "name": "@belun-app/tool-engines",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Dependency-free TypeScript engines for in-browser tools: PDF merge, split and rotate, ZIP, EXIF removal, calculators, converters, text and developer utilities.",
   "keywords": [
     "typescript",
@@ -340,6 +340,10 @@
     "./math/triangle-steps": {
       "types": "./dist/math/_triangle-steps.d.ts",
       "default": "./dist/math/_triangle-steps.js"
+    },
+    "./math/work-calendar": {
+      "types": "./dist/math/_work-calendar.d.ts",
+      "default": "./dist/math/_work-calendar.js"
     },
     "./math/age-calculator": {
       "types": "./dist/math/age-calculator.d.ts",
@@ -1108,6 +1112,10 @@
     "./utility/barcode-tables": {
       "types": "./dist/utility/_barcode-tables.d.ts",
       "default": "./dist/utility/_barcode-tables.js"
+    },
+    "./utility/emoji-data": {
+      "types": "./dist/utility/_emoji-data.d.ts",
+      "default": "./dist/utility/_emoji-data.js"
     },
     "./utility/password-dict": {
       "types": "./dist/utility/_password-dict.d.ts",

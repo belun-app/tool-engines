@@ -309,6 +309,220 @@ const FONT_ALIASES: readonly (readonly [RegExp, string])[] = [
   [/^segoeui/, "Segoe UI"],
 ];
 
+/**
+ * The families Word knows the Chinese, Japanese and Korean fonts by, by the PostScript name
+ * (`cjkKey`: lower case, letters and digits, the subset tag off), where the spelling does not give
+ * it ("MingLiU" is no "Ming Li U", "MS-Gothic" no "MS"). Sources, as facts: Microsoft's lists of
+ * the fonts of Windows and of its Chinese, Japanese and Korean supplemental fonts; Adobe's names of
+ * the Kozuka faces and of Acrobat's Asian fonts; the families of Noto CJK and Source Han (Google's
+ * and Adobe's READMEs); Apple's system fonts. A weight that is no family of its own goes, as for
+ * Latin faces, with the run's bold. The fonts one family name of the PostScript spelling holds
+ * (`ownFamily`: the weights of a face) get one family here too, and the fonts it keeps apart (an
+ * ExtraBold face) get two: the families a document's runs and styles are told apart by stay the
+ * same, only their names change.
+ */
+const CJK_FAMILIES: readonly (readonly [RegExp, string])[] = [
+  // Traditional Chinese.
+  [/^pmingliuextb/, "PMingLiU-ExtB"],
+  [/^pmingliu/, "PMingLiU"],
+  [/^mingliuhkscsextb/, "MingLiU_HKSCS-ExtB"],
+  [/^mingliuhkscs/, "MingLiU_HKSCS"],
+  [/^mingliuextb/, "MingLiU-ExtB"],
+  [/^mingliu/, "MingLiU"],
+  [/^dfkai(?:shu)?sb/, "DFKai-SB"],
+  [/^microsoftjhengheiui/, "Microsoft JhengHei UI"],
+  [/^microsoftjhenghei/, "Microsoft JhengHei"],
+  // Simplified Chinese.
+  [/^nsimsun/, "NSimSun"],
+  [/^simsunextb/, "SimSun-ExtB"],
+  [/^simsun/, "SimSun"],
+  [/^simhei/, "SimHei"],
+  [/^kaiti(?!sc|tc)/, "KaiTi"],
+  [/^fangsong(?!sc|tc)/, "FangSong"],
+  [/^microsoftyaheiui/, "Microsoft YaHei UI"],
+  [/^microsoftyahei/, "Microsoft YaHei"],
+  [/^dengxian/, "DengXian"],
+  [/^stsong(?!std)/, "STSong"],
+  [/^stzhongsong/, "STZhongsong"],
+  [/^stkaiti/, "STKaiti"],
+  [/^stfangsong/, "STFangsong"],
+  [/^stxihei/, "STXihei"],
+  [/^stheiti(?!sc|tc)/, "STHeiti"],
+  // Japanese.
+  [/^mspmincho/, "MS PMincho"],
+  [/^msmincho/, "MS Mincho"],
+  [/^mspgothic/, "MS PGothic"],
+  [/^msuigothic/, "MS UI Gothic"],
+  [/^msgothic/, "MS Gothic"],
+  [/^meiryoui/, "Meiryo UI"],
+  [/^meiryo/, "Meiryo"],
+  [/^yugothic/, "Yu Gothic"],
+  [/^yumincho/, "Yu Mincho"],
+  [/^bizudpgothic/, "BIZ UDPGothic"],
+  [/^bizudgothic/, "BIZ UDGothic"],
+  [/^bizudpmincho/, "BIZ UDPMincho"],
+  [/^bizudmincho/, "BIZ UDMincho"],
+  [/^hirakakuprow/, "Hiragino Kaku Gothic Pro"],
+  [/^hirakakupronw/, "Hiragino Kaku Gothic ProN"],
+  [/^hiraminprow/, "Hiragino Mincho Pro"],
+  [/^hiraminpronw/, "Hiragino Mincho ProN"],
+  [/^hiraginosansw/, "Hiragino Sans"],
+  // Korean.
+  [/^batangche/, "BatangChe"],
+  [/^batang/, "Batang"],
+  [/^gulimche/, "GulimChe"],
+  [/^gulim/, "Gulim"],
+  [/^dotumche/, "DotumChe"],
+  [/^dotum/, "Dotum"],
+  [/^gungsuhche/, "GungsuhChe"],
+  [/^gungsuh/, "Gungsuh"],
+  [/^malgungothic/, "Malgun Gothic"],
+  [/^applesdgothicneo/, "Apple SD Gothic Neo"],
+  // Acrobat's Asian fonts: one weight each, named in the family.
+  [/^adobemingstd/, "Adobe Ming Std L"],
+  [/^adobesongstd/, "Adobe Song Std L"],
+  [/^adobeheitistd/, "Adobe Heiti Std R"],
+  [/^adobefangsongstd/, "Adobe Fangsong Std R"],
+  [/^adobekaitistd/, "Adobe Kaiti Std R"],
+  [/^adobemyungjostd/, "Adobe Myungjo Std M"],
+  [/^adobegothicstd/, "Adobe Gothic Std B"],
+  // Apple's Chinese system fonts.
+  [/^pingfangsc/, "PingFang SC"],
+  [/^pingfangtc/, "PingFang TC"],
+  [/^pingfanghk/, "PingFang HK"],
+];
+
+/** Noto's and Source Han's CJK families: the face, then a region ("Noto Sans CJK JP"). */
+const NOTO_CJK = /^noto(sans|serif)(mono)?(cjk)?(jp|kr|sc|tc|hk)/;
+const SOURCE_HAN = /^sourcehan(sans|serif)(hw)?(sc|tc|hc|jp|kr|cn|tw|hk|j|k)?/;
+/**
+ * The Kozuka faces. Windows names a family per weight ("Kozuka Gothic Pr6N M"); every weight is
+ * given the regular one ("Kozuka Gothic Pr6N R"), the run's bold carrying the weight.
+ */
+const KOZUKA = /^koz(go|min)(pr6n|pro|std)/;
+/** Nanum's faces: an ExtraBold is a family of its own ("NanumMyeongjo ExtraBold"), Bold is not. */
+const NANUM = /^nanum(gothic|myeongjo)(otf)?(extrabold)?(?!coding|eco|ultra)/;
+
+/**
+ * The families by their own names in Chinese, Japanese and Korean (full-width letters made narrow,
+ * spaces out), as PDFs name them in a legacy code page or UTF-8 ("#CB#CE#CC#E5" is GBK for 宋体).
+ */
+const CJK_NATIVE_FAMILIES: Readonly<Record<string, string>> = {
+  細明體: "MingLiU",
+  细明体: "MingLiU",
+  新細明體: "PMingLiU",
+  新细明体: "PMingLiU",
+  細明體_HKSCS: "MingLiU_HKSCS",
+  標楷體: "DFKai-SB",
+  标楷体: "DFKai-SB",
+  微軟正黑體: "Microsoft JhengHei",
+  微软正黑体: "Microsoft JhengHei",
+  宋体: "SimSun",
+  宋體: "SimSun",
+  新宋体: "NSimSun",
+  新宋體: "NSimSun",
+  黑体: "SimHei",
+  黑體: "SimHei",
+  楷体: "KaiTi",
+  楷体_GB2312: "KaiTi",
+  仿宋: "FangSong",
+  仿宋_GB2312: "FangSong",
+  微软雅黑: "Microsoft YaHei",
+  微軟雅黑: "Microsoft YaHei",
+  等线: "DengXian",
+  华文宋体: "STSong",
+  华文中宋: "STZhongsong",
+  华文楷体: "STKaiti",
+  华文仿宋: "STFangsong",
+  华文细黑: "STXihei",
+  华文黑体: "STHeiti",
+  MS明朝: "MS Mincho",
+  MSP明朝: "MS PMincho",
+  MSゴシック: "MS Gothic",
+  MSPゴシック: "MS PGothic",
+  MSUIゴシック: "MS UI Gothic",
+  メイリオ: "Meiryo",
+  游ゴシック: "Yu Gothic",
+  游明朝: "Yu Mincho",
+  BIZUDゴシック: "BIZ UDGothic",
+  BIZUDPゴシック: "BIZ UDPGothic",
+  BIZUD明朝: "BIZ UDMincho",
+  BIZUDP明朝: "BIZ UDPMincho",
+  바탕: "Batang",
+  바탕체: "BatangChe",
+  굴림: "Gulim",
+  굴림체: "GulimChe",
+  돋움: "Dotum",
+  돋움체: "DotumChe",
+  궁서: "Gungsuh",
+  궁서체: "GungsuhChe",
+  맑은고딕: "Malgun Gothic",
+};
+
+/** The code pages a PDF writer may have spelled a CJK font's own name in, after UTF-8. */
+const NAME_CODE_PAGES = ["gbk", "big5", "shift_jis", "euc-kr"] as const;
+
+/** A PostScript name as the CJK table reads it: lower case, letters and digits, no subset tag. */
+function cjkKey(baseFont: string): string {
+  return baseFont
+    .replace(/^[A-Z]{6}\+/, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
+}
+
+/**
+ * The family of a CJK font named in its own script, its name's bytes read as UTF-8 or, failing
+ * that, as each of `NAME_CODE_PAGES` (the reading the table knows wins); null for another name.
+ */
+function nativeFamily(baseFont: string): string | null {
+  const bare = baseFont.replace(/^[A-Z]{6}\+/, "");
+  if (!/[\u0080-\u00ff]/.test(bare)) return null;
+  const bytes = Uint8Array.from(bare, (c) => c.charCodeAt(0) & 0xff);
+  for (const label of ["utf-8", ...NAME_CODE_PAGES]) {
+    let text: string;
+    try {
+      text = new TextDecoder(label, { fatal: true }).decode(bytes);
+    } catch {
+      continue;
+    }
+    const family = CJK_NATIVE_FAMILIES[text.normalize("NFKC").split(/[-,]/)[0].replace(/\s/g, "")];
+    if (family) return family;
+  }
+  return null;
+}
+
+/**
+ * The family Word knows a Chinese, Japanese or Korean font by (`CJK_FAMILIES`, Noto's, Source
+ * Han's and Kozuka's families, `CJK_NATIVE_FAMILIES`); null for any other font. What Word is given
+ * as the East Asian face of the run (`w:eastAsia`).
+ */
+export function cjkFamily(baseFont: string): string | null {
+  const key = cjkKey(baseFont);
+  for (const [pattern, family] of CJK_FAMILIES) if (pattern.test(key)) return family;
+  const noto = key.match(NOTO_CJK);
+  if (noto) {
+    const [, face, mono, cjk, region] = noto;
+    return `Noto ${face === "sans" ? "Sans" : "Serif"}${mono ? " Mono" : ""}${cjk ? " CJK" : ""} ${region.toUpperCase()}`;
+  }
+  const han = key.match(SOURCE_HAN);
+  if (han) {
+    const [, face, hw, region] = han;
+    return `Source Han ${face === "sans" ? "Sans" : "Serif"}${hw ? " HW" : ""}${region ? ` ${region.toUpperCase()}` : ""}`;
+  }
+  const koz = key.match(KOZUKA);
+  if (koz) {
+    const [, face, set] = koz;
+    const version = set === "pr6n" ? "Pr6N" : set === "pro" ? "Pro" : "Std";
+    return `Kozuka ${face === "go" ? "Gothic" : "Mincho"} ${version} R`;
+  }
+  const nanum = key.match(NANUM);
+  if (nanum) {
+    const [, face, otf, extra] = nanum;
+    return `Nanum${face === "gothic" ? "Gothic" : "Myeongjo"}${otf ? "OTF" : ""}${extra ? " ExtraBold" : ""}`;
+  }
+  return nativeFamily(baseFont);
+}
+
 /** Font Awesome 5 and later: one family per version and set ("Font Awesome 5 Free"). */
 const FONT_AWESOME = /^fontawesome(\d+)(free|brands|pro)/;
 
@@ -357,11 +571,18 @@ function aliasFamily(baseFont: string): string | null {
 
 /**
  * The family name Word knows a PDF /BaseFont by: a symbol or icon font's (`symbolFamily`), a
- * text face's under another name (`FONT_ALIASES`), else the name as spelled (`ownFamily`); null
- * when the name says nothing about the typeface.
+ * text face's under another name (`FONT_ALIASES`), else the name as spelled (`ownFamily`), a CJK
+ * font's spelled as Word spells it (`cjkFamily`: "MingLiU", not "Ming Li U"); null when the
+ * spelling gives no family: then a CJK font ("宋体" in GBK, "MS-Gothic") keeps the renderer's face
+ * for its Latin letters, and Word is given its family for the CJK ones alone (`w:eastAsia`).
  */
 export function wordFamily(baseFont: string): string | null {
-  return symbolFamily(baseFont) ?? aliasFamily(baseFont) ?? ownFamily(baseFont);
+  const own = ownFamily(baseFont);
+  return (
+    symbolFamily(baseFont) ??
+    aliasFamily(baseFont) ??
+    (own === null ? null : (cjkFamily(baseFont) ?? own))
+  );
 }
 
 /**

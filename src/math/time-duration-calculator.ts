@@ -1,6 +1,7 @@
 /**
- * Time arithmetic: the duration between two clock times, shifting a time by hours and
- * minutes, and adding or subtracting durations such as 1:30 or 2h 15m.
+ * Time arithmetic: the duration between two clock times (on the same day, overnight or
+ * several days apart), shifting a time by hours and minutes, and adding or subtracting
+ * durations such as 1:30, 2h 15m or 1d 6h.
  */
 
 export interface DurationBetweenResult {
@@ -11,6 +12,8 @@ export interface DurationBetweenResult {
   decimalHours: number;
   crossesMidnight: boolean;
   breakDeducted: number;
+  /** True when the break is longer than the span, so the total was cut to zero. */
+  breakExceedsSpan: boolean;
 }
 
 export interface ShiftTimeResult {
@@ -44,20 +47,41 @@ function emptyDuration(): DurationBetweenResult {
     decimalHours: 0,
     crossesMidnight: false,
     breakDeducted: 0,
+    breakExceedsSpan: false,
   };
 }
 
+/** The longest gap between the start and the end day the calculator accepts (about 100 years). */
+export const MAX_END_DAY_OFFSET = 36_600;
+
+/**
+ * Minutes from `start` to `end`, less an unpaid break.
+ *
+ * `endDayOffset` says on which day the end falls: 0 is the start's day, and then an end
+ * earlier than the start is read as the next morning (an overnight shift); 1 is the next
+ * day, 2 the day after, and so on, so 08:00 to 08:00 with an offset of 1 is 24 hours.
+ * A negative, fractional or too large offset gives an invalid result.
+ */
 export function durationBetween(
   start: string,
   end: string,
   breakMinutes = 0,
+  endDayOffset = 0,
 ): DurationBetweenResult {
   const startMin = parseTimeToMinutes(start);
   const endMin = parseTimeToMinutes(end);
   if (startMin === null || endMin === null) return emptyDuration();
+  if (!Number.isInteger(endDayOffset) || endDayOffset < 0 || endDayOffset > MAX_END_DAY_OFFSET) {
+    return emptyDuration();
+  }
 
-  const crossesMidnight = endMin < startMin;
-  const rawMinutes = crossesMidnight ? 1440 - startMin + endMin : endMin - startMin;
+  const crossesMidnight = endDayOffset > 0 || endMin < startMin;
+  const rawMinutes =
+    endDayOffset > 0
+      ? endDayOffset * 1440 + endMin - startMin
+      : endMin < startMin
+        ? 1440 - startMin + endMin
+        : endMin - startMin;
   // A clock shows whole minutes, so a fractional break (0.5) is rounded to one.
   const deduction =
     Number.isFinite(breakMinutes) && breakMinutes > 0 ? Math.round(breakMinutes) : 0;
@@ -72,6 +96,7 @@ export function durationBetween(
     decimalHours: Math.round((totalMinutes / 60) * 100) / 100,
     crossesMidnight,
     breakDeducted,
+    breakExceedsSpan: deduction > rawMinutes,
   };
 }
 
@@ -98,7 +123,7 @@ export function shiftTime(
 export interface DurationSumItem {
   /** 1 adds the duration, -1 subtracts it. */
   sign: 1 | -1;
-  /** "1:45", "1:45:30", "2ч 30м", "1 h 15 min", "90 мин", "45" (minutes), "2,5 ч". */
+  /** "1:45", "1:45:30", "2ч 30м", "1 h 15 min", "1d 6h", "90 мин", "45" (minutes), "2,5 ч". */
   text: string;
 }
 
@@ -124,6 +149,7 @@ export interface DurationSumResult {
 }
 
 const UNIT_SECONDS: Array<[RegExp, number]> = [
+  [/^(?:д|дн|день|дня|дней|сут|сутки|суток|d|day|days)$/, 86400],
   [/^(?:ч|час|часа|часов|h|hr|hrs|hour|hours)$/, 3600],
   [/^(?:м|мин|минута|минуты|минут|m|min|mins|minute|minutes)$/, 60],
   [/^(?:с|сек|секунда|секунды|секунд|s|sec|secs|second|seconds)$/, 1],
@@ -132,8 +158,8 @@ const UNIT_SECONDS: Array<[RegExp, number]> = [
 /**
  * Reads one duration and returns whole seconds, or null when it cannot be read.
  * Clock style "h:mm" and "h:mm:ss" (hours may exceed 24, minutes and seconds
- * stay below 60), unit style "2ч 30м", "1 h 15 min 20 s", "2,5 ч", or a bare
- * number, which counts as minutes.
+ * stay below 60), unit style "2ч 30м", "1 h 15 min 20 s", "1d 6h", "1 day, 2 hours", "2 суток",
+ * "2,5 ч", or a bare number, which counts as minutes.
  */
 export function parseDuration(text: string): number | null {
   const t = text.trim().toLowerCase().replace(/\s+/g, " ");
@@ -147,19 +173,21 @@ export function parseDuration(text: string): number | null {
   const bare = /^(\d+(?:[.,]\d+)?)$/.exec(t);
   if (bare) return Math.round(Number(bare[1].replace(",", ".")) * 60);
 
-  // Unit style: number + unit, repeated ("1 h 30 min", "2ч30м", "2,5 ч").
+  // Unit style: number + unit, repeated ("1 h 30 min", "2ч30м", "2,5 ч"). A comma or "and" / "и"
+  // between two units is dropped first ("1 day, 2 hours", "1 ч и 30 мин").
+  const units = t.replace(/([a-zа-яё.])(?:\s*,\s*(?:(?:and|и)\s+)?|\s+(?:and|и)\s+)(?=\d)/g, "$1 ");
   const token = /(\d+(?:[.,]\d+)?)\s*([a-zа-яё]+)\.?\s*/gy;
   let total = 0;
   let pos = 0;
   let found = false;
-  for (let m = token.exec(t); m; m = token.exec(t)) {
+  for (let m = token.exec(units); m; m = token.exec(units)) {
     const unit = UNIT_SECONDS.find(([re]) => re.test(m[2]));
     if (!unit) return null;
     total += Number(m[1].replace(",", ".")) * unit[1];
     pos = token.lastIndex;
     found = true;
   }
-  if (!found || pos !== t.length) return null;
+  if (!found || pos !== units.length) return null;
   return Math.round(total);
 }
 
@@ -195,4 +223,32 @@ export function sumDurations(items: DurationSumItem[]): DurationSumResult {
     invalid,
     counted,
   };
+}
+
+export interface DayParts {
+  days: number;
+  hours: number;
+  minutes: number;
+  seconds: number;
+}
+
+/** Splits a non-negative number of seconds into whole days, hours, minutes and seconds. */
+export function splitDays(totalSeconds: number): DayParts {
+  const abs = Math.abs(Math.round(totalSeconds));
+  return {
+    days: Math.floor(abs / 86400),
+    hours: Math.floor((abs % 86400) / 3600),
+    minutes: Math.floor((abs % 3600) / 60),
+    seconds: abs % 60,
+  };
+}
+
+/**
+ * Joins row numbers the way a sentence lists them: "1", "1 and 2", "1, 2 and 4".
+ * `and` is the word of the page language ("and", "и").
+ */
+export function joinNumbers(numbers: number[], and: string): string {
+  const parts = numbers.map(String);
+  if (parts.length < 2) return parts.join("");
+  return `${parts.slice(0, -1).join(", ")} ${and} ${parts[parts.length - 1]}`;
 }

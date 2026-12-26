@@ -11,8 +11,10 @@ import { type ZipEntry, buildZip } from "../_zip.js";
 import {
   type Block,
   CELL_MARGIN,
+  CELL_SLACK_PT,
   type Columns,
   type DocumentBlocks,
+  EAST_ASIAN,
   FIELD_DIGIT,
   FIELD_END,
   FIELD_PAGE,
@@ -69,6 +71,9 @@ const twips = (pt: number) => Math.round(pt * 20);
 
 /** Where a section's note properties go, before its type, as the schema orders them. */
 const NOTE_START = "<!--note-start-->";
+/** The placeholders of note references (noteRef), and with them NOTE_START. */
+const NOTE_REFS = /<!--note:(\d+)-->/g;
+const NOTE_REFS_AND_START = new RegExp(`${NOTE_REFS.source}|${NOTE_START}`, "g");
 
 const emu = (pt: number) => Math.max(1, Math.round(pt * 12700));
 
@@ -149,7 +154,16 @@ class Writer {
     else if (this.titleRun) o.push(`<w:rStyle w:val="${RUNNING_TITLE_STYLE.id}"/>`);
     const font = formatted && mathFont(text, style.font) ? MATH_FONT : style.font;
     // Text at a symbol font's private-use values shows only in that font: named even unformatted.
-    if (formatted ? font !== base.font : PRIVATE_USE.test(text)) o.push(fontXml(font));
+    if (!formatted) {
+      if (PRIVATE_USE.test(text)) o.push(fontXml(font));
+    } else if (font !== style.font) {
+      if (font !== base.font) o.push(fontXml(font));
+    } else {
+      // CJK text drawn in a CJK font Word knows is set in that family, whatever the paragraph's.
+      const own = style.eastAsia !== undefined && EAST_ASIAN.test(text);
+      if (font !== base.font || (own && style.eastAsia !== this.inherited(base)))
+        o.push(fontXml(font, this.eastAsia(style, text)));
+    }
     if (style.bold !== base.bold) o.push(style.bold ? "<w:b/>" : '<w:b w:val="0"/>');
     if (style.italic !== base.italic) o.push(style.italic ? "<w:i/>" : '<w:i w:val="0"/>');
     if (style.strike) o.push("<w:strike/>");
@@ -165,6 +179,34 @@ class Writer {
       o.push(`<w:shd w:val="clear" w:color="auto" w:fill="${style.shade}"/>`);
     if (style.vert) o.push(`<w:vertAlign w:val="${style.vert}"/>`);
     return o.join("");
+  }
+
+  /**
+   * What a run's or a style's `w:eastAsia` says (`fontXml`): the family of its CJK font; null (the
+   * attribute left out, the paragraph's style decides) for CJK text in no CJK font in a document
+   * that has such text (`DocumentBlocks.eastAsia`), and for a paragraph style there (`text`
+   * null); undefined (its font, as for Latin text) for anything else.
+   */
+  private eastAsia(style: TextStyle, text: string | null): string | null | undefined {
+    if (style.eastAsia !== undefined) return style.eastAsia;
+    return this.doc.eastAsia && (text === null || EAST_ASIAN.test(text)) ? null : undefined;
+  }
+
+  /**
+   * The `w:eastAsia` of the document's defaults: the body's CJK family; in a document with CJK
+   * text in no CJK font, the family most of its CJK text is in (none when no CJK font is named);
+   * else the body's font, as for Latin text.
+   */
+  private defaultEastAsia(): string | null | undefined {
+    return this.doc.body.eastAsia ?? this.doc.eastAsia?.family;
+  }
+
+  /** The East Asian face a paragraph of style `base` takes from styles.xml (`styles`). */
+  private inherited(base: TextStyle): string | null {
+    const defaults = this.defaultEastAsia();
+    const shown = defaults === undefined ? this.doc.body.font : defaults;
+    if (base === this.doc.body) return shown;
+    return base.eastAsia ?? (this.doc.eastAsia ? shown : base.font);
   }
 
   private textRun(text: string, style: TextStyle, base: TextStyle): string {
@@ -298,10 +340,11 @@ class Writer {
     }
   }
 
-  /** `xml` with the placeholders of noteRef replaced by references. */
-  private noteRefsXml(xml: string): string {
+  /** `xml` with the placeholders of noteRef replaced by references, and NOTE_START by `start`. */
+  private noteRefsXml(xml: string, start?: string): string {
     const style = '<w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr>';
-    return xml.replace(/<!--note:(\d+)-->/g, (_, n: string) => {
+    return xml.replace(start === undefined ? NOTE_REFS : NOTE_REFS_AND_START, (_, n?: string) => {
+      if (n === undefined) return start ?? "";
       const ref = this.noteRefs[Number(n) - 1];
       if (ref.auto) return `<w:r>${style}<w:footnoteReference w:id="${n}"/></w:r>`;
       return `<w:r>${style}<w:footnoteReference w:customMarkFollows="1" w:id="${n}"/><w:t>${escapeXml(ref.mark)}</w:t></w:r>`;
@@ -649,7 +692,23 @@ class Writer {
     const borders = (["top", "left", "bottom", "right", "insideH", "insideV"] as const)
       .map(edge)
       .join("");
-    const margin = t.border ? twips(CELL_MARGIN) : 0;
+    // A grid scaled down is the PDF's cells scaled: their margins with them, down to what the
+    // widest line leaves of a cell (`need`, as `cellMargin` keeps it in the PDF's cell).
+    const pad = t.border ? CELL_MARGIN * fit : 0;
+    const margin = twips(pad);
+    const marginOf = (cell: TableCell, width: number): TableCell["margin"] => {
+      if (fit === 1 || !t.border) return cell.margin;
+      let left = (cell.margin?.left ?? CELL_MARGIN) * fit;
+      let right = (cell.margin?.right ?? CELL_MARGIN) * fit;
+      const room =
+        cell.need === undefined ? left + right : Math.max(0, width - cell.need - 2 * CELL_SLACK_PT);
+      if (left + right > room) {
+        const share = room / (left + right);
+        left *= share;
+        right *= share;
+      }
+      return twips(left) === margin && twips(right) === margin ? undefined : { left, right };
+    };
     // A cell whose text stands closer to its walls in the PDF has margins of its own; laid out
     // from the right, the narrower of the two on both sides.
     const cellMar = (m: TableCell["margin"]) => {
@@ -658,6 +717,18 @@ class Writer {
         ? [Math.min(m.left, m.right), Math.min(m.left, m.right)]
         : [m.left, m.right];
       return `<w:tcMar><w:left w:w="${twips(l)}" w:type="dxa"/><w:right w:w="${twips(r)}" w:type="dxa"/></w:tcMar>`;
+    };
+    // The stops and indents of a scaled cell's paragraphs: a stop stands where the PDF's scaled
+    // cell has it, measured from the text's edge in the cell's margin (`from` before, `to` after).
+    const scaled = (b: Block, from: number, to: number): Block => {
+      if (b.t !== "p") return b;
+      return {
+        ...b,
+        indent: b.indent * fit,
+        right: b.right * fit,
+        first: b.first * fit,
+        tabs: b.tabs.map((x) => ({ ...x, pos: Math.max(0, (x.pos + from) * fit - to) })),
+      };
     };
     const layout = t.border || t.fixed ? "fixed" : "autofit";
     const pr =
@@ -678,9 +749,12 @@ class Writer {
         if (cell.ruleBelow) o.push(`<w:tcBorders>${line("bottom")}</w:tcBorders>`);
         if (cell.shade && this.options.formatting)
           o.push(`<w:shd w:val="clear" w:color="auto" w:fill="${cell.shade}"/>`);
-        o.push(cellMar(cell.margin));
+        const own = marginOf(cell, width);
+        o.push(cellMar(own));
         if (cell.vAlign !== "top") o.push(`<w:vAlign w:val="${cell.vAlign}"/>`);
-        const inner = cell.blocks
+        const from = t.border ? (cell.margin?.left ?? CELL_MARGIN) : 0;
+        const to = own?.left ?? pad;
+        const inner = (fit < 1 ? cell.blocks.map((b) => scaled(b, from, to)) : cell.blocks)
           .map((b) => this.block(b, Math.max(10, width - 8)))
           .filter(Boolean)
           .join("");
@@ -769,15 +843,20 @@ class Writer {
    * those of the pages before the first numbering run (`front`), or those of the k-th stretch of
    * pages with lines of its own (`span k`); `flip` swaps the odd and even parts, `first` adds the
    * first page's, and `all` names an empty part for a missing one (a later section would inherit
-   * the part of the section before it).
+   * the part of the section before it). The XML comes in pieces, a block's or a section's each:
+   * the body of a long document is never one string.
    */
-  private body(refs: (set: string, flip: boolean, first: boolean, all: boolean) => string): string {
+  private body(
+    refs: (set: string, flip: boolean, first: boolean, all: boolean) => string,
+  ): string[] {
     interface Section {
       width: number;
       height: number;
       type: string;
       cols: Columns | null;
       blocks: Block[];
+      /** The column each block of a section of columns stands in, counted from the left. */
+      column: Map<Block, number>;
       run: NumberingRun | null;
       /** The number of its first page when it starts its run, else null. */
       runStart: number | null;
@@ -838,6 +917,7 @@ class Writer {
           type,
           cols,
           blocks: [],
+          column: new Map(),
           run,
           // The run's first page may be printed with the page before it (a table that fills it):
           // the section starts at the number of the page it opens on.
@@ -850,7 +930,10 @@ class Writer {
         sections.push(next);
         return next;
       };
-      const blocks = page.blocks.length ? page.blocks : [emptyParagraph()];
+      const full = page.width - page.margins.left - page.margins.right;
+      const blocks = (page.blocks.length ? page.blocks : [emptyParagraph()]).flatMap((b) =>
+        b.t === "columns" && standsAcross(b) ? oneAfterAnother(b, full) : [b],
+      );
       for (const b of blocks) {
         const open = sections[sections.length - 1] as Section | undefined;
         const same =
@@ -872,7 +955,11 @@ class Writer {
             oc.widths.every((w, i) => Math.abs(w - b.widths[i]) < 8)
           ) {
             newPage = false;
-            for (const col of b.cols) open.blocks.push(...col);
+            for (const [i, col] of b.cols.entries())
+              for (const x of col) {
+                open.blocks.push(x);
+                open.column.set(x, i);
+              }
             continue;
           }
           // A page of another size cannot share a section.
@@ -882,12 +969,18 @@ class Writer {
           // Columns that end on their page get balanced, and LibreOffice does not come to an end
           // when a footnote of the page takes part: there the second column starts by force.
           const after = this.doc.pages[index + 1]?.blocks.find((x) => !isFloat(x));
-          const ends = after?.t !== "columns" || after.widths.length !== b.widths.length;
+          const ends =
+            after?.t !== "columns" ||
+            after.widths.length !== b.widths.length ||
+            standsAcross(after);
           const force = ends && page.blocks.some(hasNote);
           for (const [i, col] of b.cols.entries()) {
             const list: Block[] = col.length ? col : [emptyParagraph()];
             if (i > 0 && (force || !b.flows[i - 1])) markBreak(list, "column", sect.blocks);
-            sect.blocks.push(...list);
+            for (const x of list) {
+              sect.blocks.push(x);
+              sect.column.set(x, i);
+            }
           }
           continue;
         }
@@ -916,7 +1009,7 @@ class Writer {
       if (newPage && pageBreaks)
         sections[sections.length - 1]?.blocks.push({ ...emptyParagraph(), pageBreak: true });
     }
-    if (sections.length === 0) return "<w:p/>";
+    if (sections.length === 0) return ["<w:p/>"];
 
     const out: string[] = [];
     for (const [i, s] of sections.entries()) {
@@ -938,6 +1031,9 @@ class Writer {
         else if (b.t === "image") xml = this.image(b, width, closing ? sect : "");
         else if (b.t === "table" && !s.cols)
           xml = this.table(b, width, { left: m.left, right: m.right });
+        else if (b.t === "table" && s.cols)
+          // A table in a section of columns is fitted to the column it stands in.
+          xml = this.table(b, s.cols.widths[s.column.get(b) ?? -1] ?? width);
         else xml = this.block(b, width);
         if (closing && b.t !== "table") sectDone = true;
         if (floats && b.t === "p") {
@@ -961,7 +1057,7 @@ class Writer {
       if (!lastSection && !sectDone) out.push(smallParagraph(sect));
       if (lastSection) out.push(sect);
     }
-    return out.join("");
+    return out;
   }
 
   /* ---------------- parts ---------------- */
@@ -977,7 +1073,7 @@ class Writer {
       }
       const own = Math.round(h.size * 2);
       return [
-        fontXml(h.font),
+        fontXml(h.font, this.eastAsia(h, null)),
         h.bold ? "<w:b/>" : "",
         h.italic ? "<w:i/>" : "",
         h.color ? `<w:color w:val="${h.color}"/>` : "",
@@ -998,7 +1094,7 @@ class Writer {
       )
       .join("");
     return [
-      `${XML}<w:styles ${NS_W}><w:docDefaults><w:rPrDefault><w:rPr>${fontXml(font)}<w:sz w:val="${size}"/><w:szCs w:val="${size}"/></w:rPr></w:rPrDefault>`,
+      `${XML}<w:styles ${NS_W}><w:docDefaults><w:rPrDefault><w:rPr>${fontXml(font, formatted ? this.defaultEastAsia() : undefined)}<w:sz w:val="${size}"/><w:szCs w:val="${size}"/></w:rPr></w:rPrDefault>`,
       `<w:pPrDefault><w:pPr>${formatted ? "" : '<w:spacing w:after="120"/>'}</w:pPr></w:pPrDefault></w:docDefaults>`,
       `<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/><w:pPr><w:widowControl w:val="0"/></w:pPr></w:style>${titleStyle}${headingStyles}${noteStyles}`,
       `<w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:basedOn w:val="Normal"/><w:uiPriority w:val="34"/><w:qFormat/></w:style>`,
@@ -1221,14 +1317,13 @@ class Writer {
       return out;
     };
 
-    const raw = this.body(refs);
+    const body = this.body(refs);
     this.numberNotes();
     const firstNote = this.noteRefs.find((r) => r.auto)?.auto ?? 1;
     // Word takes the start of its note numbers from each section (settings.xml's is ignored).
-    const body = this.noteRefsXml(raw).replaceAll(
-      NOTE_START,
-      firstNote > 1 ? `<w:footnotePr><w:numStart w:val="${firstNote}"/></w:footnotePr>` : "",
-    );
+    const start =
+      firstNote > 1 ? `<w:footnotePr><w:numStart w:val="${firstNote}"/></w:footnotePr>` : "";
+    for (const [i, piece] of body.entries()) body[i] = this.noteRefsXml(piece, start);
     for (const part of parts) part.xml = this.noteRefsXml(part.xml);
     if (this.noteRefs.length) {
       const { xml, rels } = this.footnotes();
@@ -1246,7 +1341,14 @@ class Writer {
     const notePr = this.noteRefs.length
       ? `<w:footnotePr>${firstNote > 1 ? `<w:numStart w:val="${firstNote}"/>` : ""}<w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr>`
       : "";
-    const document = `${XML}<w:document ${NS_W} ${NS_R} ${NS_WP} ${NS_A} ${NS_PIC}${nsM(body)}><w:body>${body}</w:body></w:document>`;
+    // The body is encoded piece by piece, never joined into one string.
+    const maths = body.some((piece) => piece.includes("<m:"));
+    const document = [
+      `${XML}<w:document ${NS_W} ${NS_R} ${NS_WP} ${NS_A} ${NS_PIC}${maths ? ` ${NS_M}` : ""}><w:body>`,
+      ...body,
+      "</w:body></w:document>",
+    ];
+    body.length = 0;
     const settings = `${XML}<w:settings ${NS_W}><w:defaultTabStop w:val="708"/>${this.doc.hyphenated ? "<w:autoHyphenation/>" : ""}${oddEven ? "<w:evenAndOddHeaders/>" : ""}${notePr}<w:compat>${this.doc.lineNumbers?.kept ? "<w:doNotExpandShiftReturn/>" : ""}<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat></w:settings>`;
     docRels.push(
       `<Relationship Id="rId1" Type="${REL}/styles" Target="styles.xml"/>`,
@@ -1278,7 +1380,7 @@ class Writer {
     ].join("");
     const app = `${XML}<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">${application ? `<Application>${escapeXml(application)}</Application>` : ""}</Properties>`;
 
-    const all: Array<{ name: string; xml: string }> = [
+    const all: Array<{ name: string; xml: string | string[] }> = [
       { name: "[Content_Types].xml", xml: contentTypes },
       { name: "_rels/.rels", xml: rootRels },
       { name: "docProps/core.xml", xml: core },
@@ -1295,7 +1397,9 @@ class Writer {
     ];
     const entries: ZipEntry[] = [];
     for (const part of all) {
-      const data = new TextEncoder().encode(part.xml);
+      const data = encodeXml(part.xml);
+      // Encoded, the text is let go.
+      part.xml = "";
       const deflated = await this.pack(data);
       entries.push({ name: part.name, data, ...(deflated ? { deflated } : {}) });
     }
@@ -1348,9 +1452,14 @@ function mathFont(text: string, font: string): boolean {
   return wide;
 }
 
-function fontXml(font: string): string {
+/**
+ * A run's fonts: `font` for Latin and complex-script text; for CJK text `eastAsia`, the font
+ * when undefined, and nothing when null (the style's face holds).
+ */
+function fontXml(font: string, eastAsia?: string | null): string {
   const f = escapeXml(font);
-  return `<w:rFonts w:ascii="${f}" w:hAnsi="${f}" w:eastAsia="${f}" w:cs="${f}"/>`;
+  const e = eastAsia === null ? "" : ` w:eastAsia="${escapeXml(eastAsia ?? font)}"`;
+  return `<w:rFonts w:ascii="${f}" w:hAnsi="${f}"${e} w:cs="${f}"/>`;
 }
 
 /** Whether most paragraphs with text in a table's cells read right to left. */
@@ -1401,6 +1510,46 @@ function hasNote(b: Block): boolean {
   return b.t === "columns" && b.cols.some((c) => c.some(hasNote));
 }
 
+/**
+ * Word fills the columns of a section one after the other and sets a table at the left of the
+ * column its flow reaches, whatever column it stood in: a table that run into a column before its
+ * own would reach into the column after that one stands across text. True when a column of `b`
+ * holds such a table.
+ */
+function standsAcross(b: Columns): boolean {
+  return b.cols.some(
+    (col, i) =>
+      i > 0 &&
+      col.some((x) => {
+        if (x.t !== "table") return false;
+        const reach = Math.max(0, x.indent) + x.cols.reduce((a, c) => a + c, 0);
+        return b.widths.slice(0, i).some((w, j) => reach > w + (b.gaps[j] ?? 0));
+      }),
+  );
+}
+
+/**
+ * The blocks of `b` one column after the other, for a text area `full` wide: each table where its
+ * column stands when it fits there, else as near to it as it fits; no column break.
+ */
+function oneAfterAnother(b: Columns, full: number): Block[] {
+  const out: Block[] = [];
+  let x = 0;
+  for (const [i, col] of b.cols.entries()) {
+    for (const block of col) {
+      if (block.t === "table") {
+        const wide = block.cols.reduce((a, c) => a + c, 0);
+        const indent = Math.max(block.indent, Math.min(block.indent + x, full - wide));
+        out.push({ ...block, indent });
+      } else if ((block.t === "p" || block.t === "image") && block.columnBreak)
+        out.push({ ...block, columnBreak: false });
+      else out.push(block);
+    }
+    x += b.widths[i] + (b.gaps[i] ?? 0);
+  }
+  return out;
+}
+
 /** Marks where a new page or column starts: on the block itself, or on a carrier before it. */
 function markBreak(list: Block[], kind: "page" | "column", into: Block[]): void {
   const index = list.findIndex((b) => !(b.t === "image" && b.float));
@@ -1412,6 +1561,24 @@ function markBreak(list: Block[], kind: "page" | "column", into: Block[]): void 
   }
   const carrier = emptyParagraph({ pageBreak: kind === "page", columnBreak: kind === "column" });
   into.push(carrier);
+}
+
+/** UTF-8 bytes of a part's text, given whole or in pieces. */
+function encodeXml(xml: string | string[]): Uint8Array {
+  const encoder = new TextEncoder();
+  if (typeof xml === "string") return encoder.encode(xml);
+  // Each piece is let go once it is bytes.
+  const pieces = xml.map((s, i) => {
+    xml[i] = "";
+    return encoder.encode(s);
+  });
+  const out = new Uint8Array(pieces.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of pieces) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
 }
 
 /** The finished .docx. */

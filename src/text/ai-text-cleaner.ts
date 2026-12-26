@@ -28,7 +28,10 @@ export interface AiTextCleanerOptions {
   normalizeEllipsis: boolean;
   /** Bullet characters at the start of a line become a hyphen. */
   normalizeBullets: boolean;
-  /** Strip Markdown bold and italic markers, keeping the words. */
+  /**
+   * Strip Markdown markup, keeping the words: bold and italic markers, the # of a heading and
+   * a line that is only a rule (---, ***, ___).
+   */
   removeBoldMarkers: boolean;
   /** Remove emoji and pictographs. */
   removeEmoji: boolean;
@@ -92,6 +95,11 @@ const BOLD_MARKER = /\*\*(?=\S)([\s\S]*?\S)\*\*|__(?=\S)([\s\S]*?\S)__/g;
 const ITALIC_MARKER = /(^|[^*\w])\*(?=\S)([^*\n]*?\S)\*(?!\*)/g;
 // _word_ only at word borders, as Markdown reads it: snake_case and file_name_v2 stay.
 const UNDERSCORE_ITALIC = /(^|[^\p{L}\p{N}_])_(?=[^\s_])([^_\n]*?[^\s_])_(?![\p{L}\p{N}_])/gu;
+// A heading's #s and the space after them, at the start of a line (up to three spaces in).
+const MD_HEADING = /^([^\S\n]{0,3})#{1,6}[^\S\n]+(?=\S)/gm;
+// A thematic break: a line of three or more -, * or _ (spaces allowed between them).
+const MD_RULE = /^[^\S\n]{0,3}([-*_])(?:[^\S\n]*\1){2,}[^\S\n]*$/;
+const MD_RULE_LINES = /^[^\S\n]{0,3}([-*_])(?:[^\S\n]*\1){2,}[^\S\n]*$/gm;
 // A pictograph with its skin-tone modifiers, FE0F and ZWJ-joined parts; a keycap (1️⃣, #️⃣);
 // a flag (a pair of regional indicators, which are not Extended_Pictographic); or a stray
 // skin-tone modifier.
@@ -154,10 +162,7 @@ export function countAiMarkers(text: string): AiMarkerCounts {
     unicodeSpaces: countMatches(text, UNICODE_SPACE),
     ellipses: countMatches(text, ELLIPSIS),
     bullets: countMatches(text, BULLET_LINE),
-    boldMarkers:
-      countMatches(text, BOLD_MARKER) +
-      countMatches(text, ITALIC_MARKER) +
-      countMatches(text, UNDERSCORE_ITALIC),
+    boldMarkers: countMarkdown(text),
     emoji: countEmoji(text),
     doubleSpaces: countMatches(text, DOUBLE_SPACE),
   };
@@ -176,6 +181,127 @@ export function totalMarkers(counts: AiMarkerCounts): number {
     counts.emoji +
     counts.doubleSpaces
   );
+}
+
+/** Which counter a marker belongs to. */
+export type AiMarkerKind = keyof AiMarkerCounts;
+
+/** One marker found in the text: where it starts (UTF-16 index) and how long it is. */
+export interface AiMarkerHit {
+  index: number;
+  length: number;
+  kind: AiMarkerKind;
+}
+
+/**
+ * Short names for the characters that cannot be seen, as they are usually written
+ * (NBSP for U+00A0). Every character the cleaner removes or replaces unseen is here.
+ */
+export const INVISIBLE_NAMES: Readonly<Record<string, string>> = {
+  "\u00a0": "NBSP",
+  "\u202f": "NNBSP",
+  "\u2009": "THIN",
+  "\u200a": "HAIR",
+  "\u2007": "FIGURE",
+  "\u2008": "PUNCT",
+  "\u2000": "NQSP",
+  "\u2001": "MQSP",
+  "\u2002": "ENSP",
+  "\u2003": "EMSP",
+  "\u2004": "3/EMSP",
+  "\u2005": "4/EMSP",
+  "\u2006": "6/EMSP",
+  "\u205f": "MMSP",
+  "\u3000": "IDSP",
+  "\u1680": "OGHAM",
+  "\u180e": "MVS",
+  "\u200b": "ZWSP",
+  "\u200c": "ZWNJ",
+  "\u2060": "WJ",
+  "\ufeff": "BOM",
+  "\u00ad": "SHY",
+  "\u200e": "LRM",
+  "\u200f": "RLM",
+};
+
+/** "U+00A0" for a character (the first code point of a longer string). */
+export function codePointLabel(char: string): string {
+  const cp = char.codePointAt(0) ?? 0;
+  return `U+${cp.toString(16).toUpperCase().padStart(4, "0")}`;
+}
+
+function pushAll(hits: AiMarkerHit[], text: string, pattern: RegExp, kind: AiMarkerKind) {
+  for (const m of text.matchAll(pattern)) {
+    hits.push({ index: m.index ?? 0, length: m[0].length, kind });
+  }
+}
+
+/** The opening and closing markers of a Markdown pair, not the words between them. */
+function pushPairs(hits: AiMarkerHit[], text: string, pattern: RegExp, marker: number) {
+  for (const m of text.matchAll(pattern)) {
+    // The italic patterns capture the character before the opening marker as group 1.
+    const lead = typeof m[1] === "string" && pattern !== BOLD_MARKER ? m[1].length : 0;
+    const start = (m.index ?? 0) + lead;
+    const end = (m.index ?? 0) + m[0].length;
+    hits.push({ index: start, length: marker, kind: "boldMarkers" });
+    hits.push({ index: end - marker, length: marker, kind: "boldMarkers" });
+  }
+}
+
+/**
+ * Where each marker of countAiMarkers sits in the text, sorted by position and without
+ * overlaps: one hit per dash, quote, invisible character, odd space, ellipsis, bullet and
+ * emoji, one per run of spaces, and the markers (not the words) of Markdown.
+ */
+export function findAiMarkers(text: string): AiMarkerHit[] {
+  if (!text) return [];
+  const hits: AiMarkerHit[] = [];
+  pushAll(hits, text, EM_DASH, "emDashes");
+  pushAll(hits, text, EN_DASH, "enDashes");
+  pushAll(hits, text, SMART_QUOTE, "smartQuotes");
+  for (const m of text.matchAll(ZERO_WIDTH)) {
+    const index = m.index ?? 0;
+    if (!isSpellingZwnj(text, index)) hits.push({ index, length: 1, kind: "zeroWidth" });
+  }
+  pushAll(hits, text, UNICODE_SPACE, "unicodeSpaces");
+  pushAll(hits, text, ELLIPSIS, "ellipses");
+  for (const m of text.matchAll(BULLET_LINE)) {
+    const lead = m[0].match(/^[^\S\n]*/)?.[0].length ?? 0;
+    hits.push({ index: (m.index ?? 0) + lead, length: 1, kind: "bullets" });
+  }
+  // Rule lines first; the same characters are then blanked so they are not read as italic.
+  let rest = text;
+  for (const m of text.matchAll(MD_RULE_LINES)) {
+    const start = m.index ?? 0;
+    const body = m[0].trim();
+    const offset = m[0].indexOf(body);
+    hits.push({ index: start + offset, length: body.length, kind: "boldMarkers" });
+    rest = rest.slice(0, start) + " ".repeat(m[0].length) + rest.slice(start + m[0].length);
+  }
+  for (const m of rest.matchAll(MD_HEADING)) {
+    const indent = m[1].length;
+    const marks = m[0].trimEnd().length - indent;
+    hits.push({ index: (m.index ?? 0) + indent, length: marks, kind: "boldMarkers" });
+  }
+  pushPairs(hits, rest, BOLD_MARKER, 2);
+  pushPairs(hits, rest, ITALIC_MARKER, 1);
+  pushPairs(hits, rest, UNDERSCORE_ITALIC, 1);
+  for (const m of text.matchAll(EMOJI)) {
+    if (!KEEP_PICTOGRAPHS.has(m[0])) {
+      hits.push({ index: m.index ?? 0, length: m[0].length, kind: "emoji" });
+    }
+  }
+  pushAll(hits, text, DOUBLE_SPACE, "doubleSpaces");
+
+  hits.sort((a, b) => a.index - b.index || b.length - a.length);
+  const out: AiMarkerHit[] = [];
+  let end = 0;
+  for (const hit of hits) {
+    if (hit.index < end) continue;
+    out.push(hit);
+    end = hit.index + hit.length;
+  }
+  return out;
 }
 
 /** A line that opens with a dash is dialogue (Russian, French, Spanish) or a list item. */
@@ -227,26 +353,40 @@ function rewriteDashes(text: string, mode: DashMode): string {
  * nesting level resets at every line break.
  */
 function toGuillemets(text: string): string {
-  let out = "";
+  if (!text.includes('"')) return text;
+  // Pieces in an array, the previous output character worked out from the input: reading the
+  // last character of a string that grows by += flattens it on every quote, which is
+  // quadratic and froze the tab on a long paste.
+  const parts: string[] = [];
+  let from = 0;
   let depth = 0;
-  for (const char of text) {
-    if (char === "\n") depth = 0;
-    if (char !== '"') {
-      out += char;
-      continue;
+  let prevQuote = -2;
+  let prevMark = "";
+  let nextBreak = text.indexOf("\n");
+  for (let i = text.indexOf('"'); i !== -1; i = text.indexOf('"', i + 1)) {
+    if (nextBreak !== -1 && nextBreak < i) {
+      depth = 0;
+      nextBreak = text.indexOf("\n", i);
     }
-    const prev = out.length > 0 ? out[out.length - 1] : "";
+    // Output and input differ only where a quote was replaced.
+    const prev = i === 0 ? "" : i - 1 === prevQuote ? prevMark : text[i - 1];
+    let mark: string;
     if (prev === "" || /[\s([{«„—–-]/.test(prev)) {
-      out += depth === 0 ? "«" : "„";
+      mark = depth === 0 ? "«" : "„";
       depth += 1;
     } else if (depth === 0) {
-      out += /\d/.test(prev) ? '"' : "»";
+      mark = /\d/.test(prev) ? '"' : "»";
     } else {
       depth -= 1;
-      out += depth === 0 ? "»" : "“";
+      mark = depth === 0 ? "»" : "“";
     }
+    parts.push(text.slice(from, i), mark);
+    from = i + 1;
+    prevQuote = i;
+    prevMark = mark;
   }
-  return out;
+  parts.push(text.slice(from));
+  return parts.join("");
 }
 
 /** A zero-width non-joiner between two letters of a script that spells with it. */
@@ -274,6 +414,49 @@ function countZeroWidth(text: string): number {
 
 function stripEmoji(text: string): string {
   return text.replace(EMOJI, (match) => (KEEP_PICTOGRAPHS.has(match) ? match : ""));
+}
+
+/** Bold/italic pairs, headings and rule lines; a rule line is not also read as italic. */
+function countMarkdown(text: string): number {
+  const rules = countMatches(text, MD_RULE_LINES);
+  const rest = rules > 0 ? text.replace(MD_RULE_LINES, "") : text;
+  return (
+    rules +
+    countMatches(rest, MD_HEADING) +
+    countMatches(rest, BOLD_MARKER) +
+    countMatches(rest, ITALIC_MARKER) +
+    countMatches(rest, UNDERSCORE_ITALIC)
+  );
+}
+
+/**
+ * Drop rule lines (---, ***) and the blank line after one when there is a blank line before
+ * it too, so "a\n\n---\n\nb" becomes "a\n\nb" rather than three empty lines.
+ */
+function dropRuleLines(text: string): string {
+  if (!MD_RULE_LINES.test(text)) return text;
+  MD_RULE_LINES.lastIndex = 0;
+  const lines = text.split("\n");
+  const kept: string[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!MD_RULE.test(lines[i])) {
+      kept.push(lines[i]);
+      continue;
+    }
+    const blankBefore = kept.length === 0 || kept[kept.length - 1].trim() === "";
+    if (blankBefore && i + 1 < lines.length && lines[i + 1].trim() === "") i += 1;
+  }
+  return kept.join("\n");
+}
+
+function stripMarkdown(text: string): string {
+  return dropRuleLines(text)
+    .replace(MD_HEADING, (_match, indent: string) => indent)
+    .replace(BOLD_MARKER, (_match, bold?: string, underscored?: string) =>
+      bold !== undefined ? bold : (underscored ?? ""),
+    )
+    .replace(ITALIC_MARKER, (_match, lead: string, inner: string) => `${lead}${inner}`)
+    .replace(UNDERSCORE_ITALIC, (_match, lead: string, inner: string) => `${lead}${inner}`);
 }
 
 /** Apply the selected rules. The order is fixed because it matters. */
@@ -316,12 +499,7 @@ export function cleanAiText(text: string, options: AiTextCleanerOptions): string
   }
 
   if (options.removeBoldMarkers) {
-    out = out
-      .replace(BOLD_MARKER, (_match, bold?: string, underscored?: string) =>
-        bold !== undefined ? bold : (underscored ?? ""),
-      )
-      .replace(ITALIC_MARKER, (_match, lead: string, inner: string) => `${lead}${inner}`)
-      .replace(UNDERSCORE_ITALIC, (_match, lead: string, inner: string) => `${lead}${inner}`);
+    out = stripMarkdown(out);
   }
 
   if (options.tidyWhitespace) {

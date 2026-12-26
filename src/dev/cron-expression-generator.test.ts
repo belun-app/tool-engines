@@ -1,7 +1,12 @@
 import { execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
-import { builderCustomLabel, builderOptions, describeCron } from "./cron-expression-generator.js";
+import {
+  builderCustomLabel,
+  builderOptions,
+  describeCron,
+  isKnownTimeZone,
+} from "./cron-expression-generator.js";
 
 // Next runs are computed and formatted in local time; "now" is built with the local
 // Date constructor in winter months (no DST transitions) so the assertions hold in any TZ.
@@ -280,19 +285,156 @@ describe("describeCron — errors", () => {
 
 describe("describeCron — other dialects and dates that never occur", () => {
   it.each([
-    "0 0 ? * MON",
-    "0 0 12 * * ?",
-    "0 15 10 ? * 6L 2027",
-    "0 0 L * *",
-    "0 0 15W * *",
-    "0 0 * * MON#2",
-    "0 0 * * 5L",
-    "0 0 LW * *",
-  ])("names the Quartz / Spring / AWS dialect for %s", (expr) => {
+    ["0 0 ? * MON", /^This looks like a Quartz, Spring or AWS EventBridge expression/],
+    ["0 0 L * *", /^This looks like a Quartz, Spring or AWS EventBridge expression/],
+    ["0 0 15W * *", /^This looks like a Quartz, Spring or AWS EventBridge expression/],
+    ["0 0 * * MON#2", /^This looks like a Quartz, Spring or AWS EventBridge expression/],
+    ["0 0 * * 5L", /^This looks like a Quartz, Spring or AWS EventBridge expression/],
+    ["0 0 LW * *", /^This looks like a Quartz, Spring or AWS EventBridge expression/],
+    ["0 0 12 * * ?", /^This is a Quartz or Spring expression/],
+    ["0 15 10 ? * 6L 2027", /^This is a Quartz expression/],
+    ["cron(0 12 * * ? *)", /^This is an AWS EventBridge expression/],
+  ])("names the dialect of %s", (expr, head) => {
     const r = describeCron(expr, "en", NOW);
     expect(r.valid).toBe(false);
-    expect(r.error).toMatch(/^This looks like a Quartz, Spring or AWS EventBridge expression/);
-    expect(describeCron(expr, "ru", NOW).error).toMatch(/^Похоже на выражение Quartz/);
+    expect(r.nextRuns).toEqual([]);
+    expect(r.error).toMatch(head);
+    expect(describeCron(expr, "ru", NOW).error).toMatch(/^(Похоже на выражение|Это выражение) /);
+  });
+
+  it.each([
+    // Quartz and Spring read these the same way: seconds first, ? for the open day field.
+    ["0 0 12 * * ?", [["any", "0 12 * * *"]]],
+    ["0 15 10 ? * MON-FRI", [["any", "15 10 * * MON-FRI"]]],
+    ["0 0/30 * * * ?", [["any", "*/30 * * * *"]]],
+    ["0 0 9/2 * * ?", [["any", "0 9-23/2 * * *"]]],
+    ["0 0 12 1/5 * ?", [["any", "0 12 */5 * *"]]],
+    // Weekday numbers: Quartz counts Sunday as 1, Spring as 0 (like crontab).
+    [
+      "0 15 10 ? * 2-6",
+      [
+        ["quartz", "15 10 * * 1-5"],
+        ["spring", "15 10 * * 2-6"],
+      ],
+    ],
+    [
+      "0 0 12 ? * 1/2",
+      [
+        ["quartz", "0 12 * * 0-6/2"],
+        ["spring", "0 12 * * 1-7/2"],
+      ],
+    ],
+    // Quartz has no weekday 0, so a 0 means Spring.
+    ["0 15 10 ? * 0,6", [["spring", "15 10 * * 0,6"]]],
+    // Seven fields are Quartz only; a year of * keeps the line.
+    ["0 30 9 ? * 2 *", [["quartz", "30 9 * * 1"]]],
+    // AWS EventBridge: no seconds, a year last, Sunday as 1, cron(...) around it or not.
+    ["cron(0 12 * * ? *)", [["aws", "0 12 * * *"]]],
+    ["cron(15 10 ? * 2-6 *)", [["aws", "15 10 * * 1-5"]]],
+    ["0 18 ? * MON-FRI *", [["aws", "0 18 * * MON-FRI"]]],
+    ["0 0 ? * MON", [["any", "0 0 * * MON"]]],
+    // No ? in a day field: Quartz refuses the line, so six fields are Spring only.
+    ["0 0 12 * * 5", [["spring", "0 12 * * 5"]]],
+    ["0 0 12 * * 1-7", [["spring", "0 12 * * 1-7"]]],
+    ["0 0 0 * * *", [["spring", "0 0 * * *"]]],
+    ["0 0 12 ? * ?", [["spring", "0 12 * * *"]]],
+    // Spring numbers the full week from Monday, so its */2 is Monday, Wednesday, Friday, Sunday.
+    [
+      "0 0 12 ? * */2",
+      [
+        ["quartz", "0 12 * * */2"],
+        ["spring", "0 12 * * 1-7/2"],
+      ],
+    ],
+    ["0 0 12 * * */2", [["spring", "0 12 * * 1-7/2"]]],
+    // A day-of-month step from the 1st is */N in crontab, so both schedulers need both days.
+    ["0 0 12 1/2 * MON", [["spring", "0 12 */2 * MON"]]],
+  ])("converts %s to crontab", (expr, expected) => {
+    const r = describeCron(expr, "en", NOW);
+    expect(r.valid).toBe(false);
+    expect(r.conversions.map((c) => [c.reading, c.expression])).toEqual(expected);
+    for (const c of r.conversions) expect(describeCron(c.expression, "en", NOW).valid).toBe(true);
+  });
+
+  it("the converted Spring */2 weekday line runs on the days Spring picks", () => {
+    const [line] = describeCron("0 0 12 * * */2", "en", NOW).conversions;
+    const runs = describeCron(line.expression, "en", NOW, { count: 4 }).nextRuns;
+    expect(runs.map((t) => t.slice(0, 3)).sort()).toEqual(["Fri", "Mon", "Sun", "Wed"]);
+  });
+
+  it("names Spring, not Quartz, for six fields without ? in a day field", () => {
+    for (const expr of ["0 0 0 * * *", "0 0 12 * * 5", "*/10 * * * * *"]) {
+      const error = describeCron(expr, "en", NOW).error;
+      expect(error).toMatch(/^This is a Spring expression/);
+      expect(error).not.toContain("Quartz");
+      expect(describeCron(expr, "ru", NOW).error).toMatch(/^Это выражение Spring/);
+    }
+  });
+
+  it.each([["0 0 9 1-7 * MON"], ["0 0 12 13 * 5"], ["0 0 0 13 * FRI"], ["0 0 12 2/2 * MON"]])(
+    "gives no crontab line for %s: Spring needs both days, crontab runs on either",
+    (expr) => {
+      const r = describeCron(expr, "en", NOW);
+      expect(r.valid).toBe(false);
+      expect(r.conversions).toEqual([]);
+      expect(r.error).toContain(
+        "Both day fields are set: Spring runs only on days that match both, crontab runs on days that match either, so no crontab line has the same days.",
+      );
+      expect(r.error).not.toContain("The same schedule in crontab");
+      expect(describeCron(expr, "ru", NOW).error).toContain("Заданы оба поля дней");
+    },
+  );
+
+  it.each([
+    ["0 0 12 * * * 2027", "Quartz needs ? in exactly one of the two day fields"],
+    ["0 0 12 ? * ? *", "Quartz needs ? in exactly one of the two day fields"],
+    ["cron(0 12 * * * *)", "AWS EventBridge needs ? in exactly one of the two day fields"],
+    ["cron(0 12 1 * MON *)", "AWS EventBridge needs ? in exactly one of the two day fields"],
+  ])("says that %s is not a valid Quartz or AWS expression", (expr, reason) => {
+    const r = describeCron(expr, "en", NOW);
+    expect(r.conversions).toEqual([]);
+    expect(r.error).toContain(reason);
+    expect(describeCron(expr, "ru", NOW).error).toContain("ровно в одном из двух полей дней");
+  });
+
+  it("the converted Quartz weekday line runs on the same days as Quartz", () => {
+    // Quartz 2-6 is Monday to Friday.
+    const [quartz] = describeCron("0 15 10 ? * 2-6", "en", NOW).conversions;
+    expect(describeCron(quartz.expression, "en", NOW).description).toBe(
+      "At 10:15, on Monday through Friday.",
+    );
+  });
+
+  it("says two lines when Quartz and Spring read the weekday numbers differently", () => {
+    expect(describeCron("0 15 10 ? * 2-6", "en", NOW).error).toBe(
+      "This is a Quartz or Spring expression: a seconds field first, and ? where crontab writes *. Quartz counts Sunday as 1 and Spring as 0, so the weekday numbers give two crontab lines:",
+    );
+    expect(describeCron("0 0 12 * * ?", "ru", NOW).error).toBe(
+      "Это выражение Quartz или Spring: первое поле — секунды, а ? стоит там, где в crontab пишут *. То же расписание в crontab:",
+    );
+  });
+
+  it.each([
+    ["*/30 * * * * ?", 'the seconds field "*/30" has no crontab line'],
+    ["*/10 * * * * *", 'the seconds field "*/10" has no crontab line'],
+    ["0 15 10 * * ? 2027", 'a schedule limited to "2027" has no crontab line'],
+    ["0 15 10 ? * 6L 2027", 'a schedule limited to "2027" has no crontab line'],
+    ["0 0 12 L * ?", "Crontab has no L, W or #"],
+    ["0 0 12 ? * 6#3", "Crontab has no L, W or #"],
+    ["cron(0 10 ? * 6L *)", "Crontab has no L, W or #"],
+    ["0 0 ? * 1", "Quartz and AWS count Sunday as 1, crontab counts it as 0."],
+    ["0 0 * jul wed *", "Converted to crontab, its fields do not make a valid line."],
+  ])("explains why %s has no crontab line", (expr, reason) => {
+    const r = describeCron(expr, "en", NOW);
+    expect(r.valid).toBe(false);
+    expect(r.conversions).toEqual([]);
+    expect(r.error).toContain(reason);
+  });
+
+  it("a single non-zero second converts, with a note that crontab starts at second 0", () => {
+    const r = describeCron("15 0 12 * * ?", "en", NOW);
+    expect(r.conversions.map((c) => c.expression)).toEqual(["0 12 * * *"]);
+    expect(r.error).toContain("Crontab starts jobs at second 0, not 15.");
   });
 
   it("month and weekday names with L or W are still names", () => {
@@ -381,6 +523,101 @@ describe.runIf(stripsTypes)("describeCron — daylight saving time", () => {
       "Sun, 14 Nov 2027, 01:30",
     ]);
     expect(fixed.notes).toEqual([]);
+  });
+});
+
+describe("describeCron — time zone and count", () => {
+  // 22:30 UTC on 24 Dec 2026 is 01:30 on 25 Dec in Moscow (UTC+3) and 17:30 in New York.
+  const AT = new Date(Date.UTC(2026, 11, 24, 22, 30));
+
+  it("lists runs in the chosen IANA zone", () => {
+    const moscow = describeCron("0 * * * *", "ru", AT, { timeZone: "Europe/Moscow" });
+    expect(moscow.timeZone).toBe("Europe/Moscow");
+    expect(moscow.nextRuns.slice(0, 2)).toEqual([
+      "пт, 25 дек 2026, 02:00",
+      "пт, 25 дек 2026, 03:00",
+    ]);
+    const utc = describeCron("0 9 * * *", "en", AT, { timeZone: "UTC" });
+    expect(utc.nextRuns[0]).toBe("Fri, 25 Dec 2026, 09:00");
+    const ny = describeCron("0 18 * * *", "en", AT, { timeZone: "America/New_York" });
+    expect(ny.nextRuns[0]).toBe("Thu, 24 Dec 2026, 18:00");
+    // A zone with a 45-minute offset: 22:30 UTC is 04:15 in Kathmandu (UTC+5:45).
+    const ktm = describeCron("*/15 * * * *", "en", AT, { timeZone: "Asia/Kathmandu" });
+    expect(ktm.nextRuns[0]).toBe("Fri, 25 Dec 2026, 04:30");
+  });
+
+  it("falls back to the device zone for an unknown name", () => {
+    const r = describeCron("0 9 * * *", "en", NOW, { timeZone: "Mars/Olympus" });
+    expect(r.timeZone).toBe("");
+    expect(r.nextRuns).toEqual(describeCron("0 9 * * *", "en", NOW).nextRuns);
+    expect(isKnownTimeZone("Mars/Olympus")).toBe(false);
+    expect(isKnownTimeZone("Europe/Moscow")).toBe(true);
+  });
+
+  it("marks a fixed time skipped by the clock change in the chosen zone", () => {
+    const r = describeCron("30 2 * 3 0", "en", new Date(Date.UTC(2027, 0, 1)), {
+      timeZone: "America/New_York",
+    });
+    expect(r.nextRuns.slice(0, 3)).toEqual([
+      "Sun, 7 Mar 2027, 02:30",
+      "Sun, 14 Mar 2027, 02:30 — skipped by the clock change",
+      "Sun, 21 Mar 2027, 02:30",
+    ]);
+    expect(r.notes[0]).toMatch(/^02:30 does not exist on 14 March 2027 in America\/New_York:/);
+    const ru = describeCron("30 2 * 3 0", "ru", new Date(Date.UTC(2027, 0, 1)), {
+      timeZone: "America/New_York",
+    });
+    expect(ru.notes[0]).toMatch(
+      /^Времени 02:30 14 марта 2027 в часовом поясе America\/New_York нет/,
+    );
+  });
+
+  it("lists several skipped times in wall-clock order at the moment the clocks jump", () => {
+    const r = describeCron("0,30 1-3 * * *", "en", new Date(Date.UTC(2027, 2, 27, 12)), {
+      timeZone: "Europe/Berlin",
+      count: 6,
+    });
+    expect(r.nextRuns).toEqual([
+      "Sun, 28 Mar 2027, 01:00",
+      "Sun, 28 Mar 2027, 01:30",
+      "Sun, 28 Mar 2027, 02:00 — skipped by the clock change",
+      "Sun, 28 Mar 2027, 02:30 — skipped by the clock change",
+      "Sun, 28 Mar 2027, 03:00",
+      "Sun, 28 Mar 2027, 03:30",
+    ]);
+    const lordHowe = describeCron("0,15,30,45 2 * * *", "en", new Date(Date.UTC(2027, 9, 1)), {
+      timeZone: "Australia/Lord_Howe",
+      count: 8,
+    });
+    expect(lordHowe.nextRuns.filter((t) => t.includes("skipped"))).toEqual([
+      "Sun, 3 Oct 2027, 02:00 — skipped by the clock change",
+      "Sun, 3 Oct 2027, 02:15 — skipped by the clock change",
+    ]);
+  });
+
+  it("lists a wildcard job twice in the hour repeated in the chosen zone", () => {
+    const r = describeCron("*/30 1 * 11 0", "en", new Date(Date.UTC(2027, 10, 1, 12)), {
+      timeZone: "America/New_York",
+    });
+    expect(r.runs.slice(0, 5).map((x) => x.repeated)).toEqual([false, false, true, true, false]);
+  });
+
+  it("Moscow has no clock changes, so nothing is skipped there", () => {
+    const r = describeCron("30 2 * 3 0", "en", new Date(Date.UTC(2027, 0, 1)), {
+      timeZone: "Europe/Moscow",
+    });
+    expect(r.runs.every((x) => !x.skipped && !x.repeated)).toBe(true);
+    expect(r.notes).toEqual([]);
+  });
+
+  it("lists as many runs as asked, up to 50, quickly", () => {
+    expect(describeCron("0 9 * * 1-5", "en", NOW, { count: 10 }).nextRuns).toHaveLength(10);
+    expect(describeCron("* * * * *", "en", NOW, { count: 500 }).nextRuns).toHaveLength(50);
+    expect(describeCron("* * * * *", "en", NOW, { count: 0 }).nextRuns).toHaveLength(5);
+    const t0 = performance.now();
+    describeCron("0 0 13 * 5", "en", NOW, { count: 50, timeZone: "Europe/Berlin" });
+    describeCron("0 0 30 2 *", "en", NOW, { timeZone: "Europe/Berlin" });
+    expect(performance.now() - t0).toBeLessThan(2000);
   });
 });
 

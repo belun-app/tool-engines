@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatSql, minifySql } from "./sql-formatter.js";
+import { SQL_DIALECTS, type SqlDialect, formatSql, minifySql } from "./sql-formatter.js";
 
 // Expected layouts follow the engine's documented block-indent style: each top-level
 // clause on its own line, its arguments one level deeper, AND/OR/JOIN on new argument lines.
@@ -508,5 +508,457 @@ describe("dialect operators and layout notes", () => {
     ).toBe(
       "CREATE TRIGGER trg BEFORE INSERT OR UPDATE OF a ON t FOR EACH ROW EXECUTE FUNCTION f()",
     );
+  });
+});
+
+describe("CASE expressions", () => {
+  it("a CASE with several branches gets a line per WHEN and ELSE, END under CASE", () => {
+    expect(
+      formatSql(
+        "select id, case when a > 1 and b < 2 then 'x' when a < 0 or c = 1 then 'y' else 'z' end as c from t",
+      ).output,
+    ).toBe(
+      [
+        "SELECT",
+        "  id,",
+        "  CASE",
+        "    WHEN a > 1 AND b < 2 THEN 'x'",
+        "    WHEN a < 0 OR c = 1 THEN 'y'",
+        "    ELSE 'z'",
+        "  END AS c",
+        "FROM",
+        "  t",
+      ].join("\n"),
+    );
+  });
+
+  it("AND and OR inside a short CASE stay on its line", () => {
+    expect(formatSql("select case when a and b then 1 end x from t").output).toBe(
+      "SELECT\n  CASE WHEN a AND b THEN 1 END x\nFROM\n  t",
+    );
+  });
+
+  it("a CASE inside a function call gets a line per branch too, END before the bracket", () => {
+    expect(
+      formatSql("select sum(case when s = 'a' then 1 when s = 'b' then 2 else 0 end) n from t")
+        .output,
+    ).toBe(
+      [
+        "SELECT",
+        "  sum(CASE",
+        "    WHEN s = 'a' THEN 1",
+        "    WHEN s = 'b' THEN 2",
+        "    ELSE 0",
+        "  END) n",
+        "FROM",
+        "  t",
+      ].join("\n"),
+    );
+    expect(formatSql("select max(case when a then 1 end) m from t").output).toBe(
+      "SELECT\n  max(CASE WHEN a THEN 1 END) m\nFROM\n  t",
+    );
+  });
+
+  it("with leading commas the branches and END line up under the item, not the comma", () => {
+    const r = formatSql(
+      "select a, case when b = 1 then 'x' when b = 2 then 'y' end c, sum(case when d then 1 when e then 2 end) s from t",
+      { commaPosition: "leading" },
+    );
+    expect(r.output).toBe(
+      [
+        "SELECT",
+        "  a",
+        "  , CASE",
+        "      WHEN b = 1 THEN 'x'",
+        "      WHEN b = 2 THEN 'y'",
+        "    END c",
+        "  , sum(CASE",
+        "      WHEN d THEN 1",
+        "      WHEN e THEN 2",
+        "    END) s",
+        "FROM",
+        "  t",
+      ].join("\n"),
+    );
+  });
+
+  it("thousands of unclosed CASEs are laid out in linear time and size", () => {
+    const sql = `select ${"case when a then ".repeat(40_000)}1 from t`;
+    const started = performance.now();
+    const r = formatSql(sql);
+    expect(performance.now() - started).toBeLessThan(3000);
+    expect(r.output.startsWith("SELECT\n  CASE")).toBe(true);
+    // Nesting deeper than 40 levels stays at the 40th indent.
+    expect(r.output.length).toBeLessThan(sql.length * 100);
+    const deepest = r.output
+      .split("\n")
+      .reduce((most, l) => Math.max(most, l.length - l.trimStart().length), 0);
+    expect(deepest).toBe(80);
+  });
+
+  it("a nested CASE is laid out one level deeper and closes its own END", () => {
+    expect(
+      formatSql(
+        "select case when a = 1 then case when b = 1 then 'x' when b = 2 then 'y' end else 'z' end from t",
+      ).output,
+    ).toBe(
+      [
+        "SELECT",
+        "  CASE",
+        "    WHEN a = 1 THEN CASE",
+        "      WHEN b = 1 THEN 'x'",
+        "      WHEN b = 2 THEN 'y'",
+        "    END",
+        "    ELSE 'z'",
+        "  END",
+        "FROM",
+        "  t",
+      ].join("\n"),
+    );
+  });
+});
+
+describe("comma position", () => {
+  it("leading commas start each item's line in SELECT lists and CREATE TABLE", () => {
+    const opts = { commaPosition: "leading" } as const;
+    expect(formatSql("select a, b, c from t", opts).output).toBe(
+      "SELECT\n  a\n  , b\n  , c\nFROM\n  t",
+    );
+    expect(formatSql("create table t (id int, name text)", opts).output).toBe(
+      "CREATE TABLE t (\n  id INT\n  , name TEXT\n)",
+    );
+  });
+
+  it("leading commas leave inline lists and commented commas alone", () => {
+    const opts = { commaPosition: "leading" } as const;
+    expect(formatSql("select f(a, b) from t where x in (1, 2)", opts).output).toBe(
+      "SELECT\n  f(a, b)\nFROM\n  t\nWHERE\n  x IN (1, 2)",
+    );
+    expect(formatSql("select a, -- first\n b from t", opts).output).toBe(
+      "SELECT\n  a, -- first\n  b\nFROM\n  t",
+    );
+  });
+
+  it("minify ignores the comma position", () => {
+    expect(minifySql("select a,\n b from t", { commaPosition: "leading" } as never).output).toBe(
+      "select a, b from t",
+    );
+  });
+});
+
+describe("SQLite, Oracle and BigQuery", () => {
+  it("lists every dialect the tokenizer knows", () => {
+    expect(SQL_DIALECTS).toEqual([
+      "standard",
+      "mysql",
+      "postgresql",
+      "sqlserver",
+      "sqlite",
+      "oracle",
+      "bigquery",
+    ]);
+  });
+
+  it("BigQuery: double-quoted, raw, bytes and triple-quoted strings stay whole", () => {
+    const r = formatSql("select r'\\d+' re, b'ab', \"it's\", '''two\nlines''', rb\"x\\y\" from t", {
+      dialect: "bigquery",
+    });
+    expect(r.valid).toBe(true);
+    expect(r.output).toContain("r'\\d+' re");
+    expect(r.output).toContain('"it\'s"');
+    expect(r.output).toContain("'''two\nlines'''");
+    expect(r.output).toContain('rb"x\\y"');
+  });
+
+  it("BigQuery: an escaped quote does not end a string; # starts a comment", () => {
+    const r = formatSql("select 'a\\'b' x # note\nfrom t", { dialect: "bigquery" });
+    expect(r.output).toBe("SELECT\n  'a\\'b' x # note\nFROM\n  t");
+    expect(r.valid).toBe(true);
+  });
+
+  it("BigQuery: ARRAY<…> and STRUCT<…> types, back-tick paths and QUALIFY", () => {
+    expect(
+      formatSql(
+        "select cast(x as array<int64>) from `proj.ds.t` qualify row_number() over (order by d) = 1",
+        { dialect: "bigquery" },
+      ).output,
+    ).toBe(
+      [
+        "SELECT",
+        "  CAST(x AS ARRAY<int64>)",
+        "FROM",
+        "  `proj.ds.t`",
+        "QUALIFY",
+        "  row_number() OVER (ORDER BY d) = 1",
+      ].join("\n"),
+    );
+    expect(
+      formatSql("create table ds.t (tags array<string>, m struct<a string, b array<int64>>)", {
+        dialect: "bigquery",
+      }).output,
+    ).toBe("CREATE TABLE ds.t (\n  tags ARRAY<string>,\n  m STRUCT<a string, b array<int64>>\n)");
+  });
+
+  it("BigQuery: a < comparison is still spaced out", () => {
+    expect(formatSql("select a from t where a<b", { dialect: "bigquery" }).output).toBe(
+      "SELECT\n  a\nFROM\n  t\nWHERE\n  a < b",
+    );
+  });
+
+  it("Oracle: q'[…]' strings, # in names and :1 binds stay whole", () => {
+    const r = formatSql(
+      "select emp#, v$session.sid, q'[it's]', nq'{да}', q'!a'b!' from emp where id = :1 and n = :name",
+      { dialect: "oracle" },
+    );
+    expect(r.valid).toBe(true);
+    for (const piece of ["emp#", "v$session.sid", "q'[it's]'", "nq'{да}'", "q'!a'b!'"]) {
+      expect(r.output).toContain(piece);
+    }
+    expect(r.output).toContain("id = :1\n  AND n = :name");
+  });
+
+  it("Oracle: an unclosed q-quote is reported", () => {
+    expect(formatSql("select q'[abc from t", { dialect: "oracle" }).code).toBe(
+      "unterminated-string",
+    );
+  });
+
+  it("SQLite: [brackets], ?1, :1 and $name stay whole", () => {
+    expect(
+      formatSql("select [order], ?1, :1, $x from [my table] where a == 1", { dialect: "sqlite" })
+        .output,
+    ).toBe("SELECT\n  [order],\n  ?1,\n  :1,\n  $x\nFROM\n  [my table]\nWHERE\n  a == 1");
+  });
+
+  it("# is a temp table only in SQL Server and standard SQL", () => {
+    expect(formatSql("select * from #t", { dialect: "sqlserver" }).output).toContain("  #t");
+    expect(formatSql("select emp# from t", { dialect: "oracle" }).output).toContain("  emp#\n");
+  });
+});
+
+describe("spacing details", () => {
+  it("a schema-qualified table keeps the blank before its column list", () => {
+    expect(formatSql("insert into s.t (a, b) values (1, 2)").output).toBe(
+      "INSERT INTO\n  s.t (a, b)\nVALUES\n  (1, 2)",
+    );
+    expect(formatSql("create table s.t (a int)").output).toBe("CREATE TABLE s.t (\n  a INT\n)");
+  });
+
+  it("a PostgreSQL array slice keeps its colon tight and never becomes a parameter", () => {
+    const r = formatSql("select arr[1:2], arr[lo:hi], arr[:3] from t where id = :id", {
+      dialect: "postgresql",
+    });
+    expect(r.output).toBe(
+      "SELECT\n  arr[1:2],\n  arr[lo:hi],\n  arr[:3]\nFROM\n  t\nWHERE\n  id = :id",
+    );
+    expect(formatSql(r.output, { dialect: "postgresql" }).output).toBe(r.output);
+  });
+});
+
+describe("every dialect keeps every character of the query", () => {
+  const samples: Record<SqlDialect, string> = {
+    standard:
+      "select a, case when b then 1 when c then 2 else 3 end x from s.t (a) where d between 1 and 2 and e = %s;",
+    mysql: "insert into `t` (a) values ('it\\'s') on duplicate key update a = values(a) # note\n;",
+    postgresql:
+      "select data #>> '{a}', arr[1:2], x::int from t where tags @> array['x'] and body = $$ a; b $$;",
+    sqlserver: "select top 5 N'да', @@rowcount, [a b] from #tmp where created<@end;",
+    sqlite: "select [order], ?1, :1 from t where a == 1;",
+    oracle: "select emp#, q'[it's]' from emp where id = :1 and rownum <= 10;",
+    bigquery: "select r'\\d', \"x\", '''y''' from `p.d.t` where a = @a qualify x = 1;",
+  };
+  for (const dialect of SQL_DIALECTS) {
+    it(`${dialect}: only blanks change with Preserve, in both layouts, and twice is once`, () => {
+      const sql = samples[dialect];
+      const squash = (s: string) => s.replace(/\s+/g, "");
+      for (const commaPosition of ["trailing", "leading"] as const) {
+        const r = formatSql(sql, { dialect, keywordCase: "preserve", commaPosition });
+        expect(r.valid).toBe(true);
+        expect(squash(r.output)).toBe(squash(sql));
+        expect(
+          formatSql(r.output, { dialect, keywordCase: "preserve", commaPosition }).output,
+        ).toBe(r.output);
+      }
+      const m = minifySql(sql, { dialect, removeComments: false });
+      expect(squash(m.output).replace(/\/\*note\*\//, "#note")).toBe(squash(sql));
+    });
+  }
+});
+
+describe("JOIN conditions", () => {
+  it("an AND that continues a JOIN's ON goes one level under the JOIN", () => {
+    expect(
+      formatSql(
+        "select * from a join b on b.id = a.id and b.x = 1 left join c on c.id = b.id where a.y = 2 and a.z = 3",
+      ).output,
+    ).toBe(
+      [
+        "SELECT",
+        "  *",
+        "FROM",
+        "  a",
+        "  JOIN b ON b.id = a.id",
+        "    AND b.x = 1",
+        "  LEFT JOIN c ON c.id = b.id",
+        "WHERE",
+        "  a.y = 2",
+        "  AND a.z = 3",
+      ].join("\n"),
+    );
+  });
+
+  it("a joined subquery keeps its own AND layout and the ON after it", () => {
+    expect(
+      formatSql(
+        "select * from a join (select id from b where p and q) s on s.id = a.id and s.k = 1",
+      ).output,
+    ).toBe(
+      [
+        "SELECT",
+        "  *",
+        "FROM",
+        "  a",
+        "  JOIN (",
+        "    SELECT",
+        "      id",
+        "    FROM",
+        "      b",
+        "    WHERE",
+        "      p",
+        "      AND q",
+        "  ) s ON s.id = a.id",
+        "    AND s.k = 1",
+      ].join("\n"),
+    );
+  });
+});
+
+describe("bind parameters and colons", () => {
+  const binds = [
+    ["select * from docs where docs match :q", "docs match :q"],
+    ["select * from t order by a fetch first :n rows only", "FETCH FIRST :n ROWS ONLY"],
+    ["select * from t order by a fetch first :1 rows only", "FETCH FIRST :1 ROWS ONLY"],
+    ["select * from t where a rlike :re", "a rlike :re"],
+    ["begin execute immediate :stmt using in :a, out :b; end;", "immediate :stmt"],
+    ["begin execute immediate :stmt using in :a, out :b; end;", "out :b"],
+  ] as const;
+  for (const dialect of ["standard", "oracle", "sqlite", "postgresql"] as const) {
+    it(`${dialect}: a :name or :1 bind after any word keeps its blank in format and minify`, () => {
+      for (const [sql, kept] of binds) {
+        expect(formatSql(sql, { dialect }).output).toContain(kept);
+        expect(minifySql(sql, { dialect, keywordCase: "upper" }).output).toContain(kept);
+      }
+    });
+  }
+
+  it("a colon is a slice only inside brackets", () => {
+    expect(
+      formatSql("select a[1:2], b[i:j], c[:3], d[2:] from t", { dialect: "postgresql" }).output,
+    ).toBe("SELECT\n  a[1:2],\n  b[i:j],\n  c[:3],\n  d[2:]\nFROM\n  t");
+    expect(minifySql("select a[1:2] from t where x = :x and y = :1").output).toBe(
+      "select a[1:2] from t where x = :x and y = :1",
+    );
+    expect(formatSql("select x::int, y from t").output).toContain("x::INT,");
+  });
+
+  it("psql :'var' and :\"var\" interpolations keep the colon on the quote", () => {
+    const sql = "select * from :\"tbl\" where name = :'name'";
+    expect(formatSql(sql, { dialect: "postgresql" }).output).toBe(
+      "SELECT\n  *\nFROM\n  :\"tbl\"\nWHERE\n  name = :'name'",
+    );
+    expect(minifySql(sql, { dialect: "postgresql" }).output).toBe(sql);
+  });
+
+  it("a T-SQL label keeps its colon on the label", () => {
+    expect(formatSql("label: select 1", { dialect: "sqlserver" }).output).toBe("label: SELECT 1");
+  });
+
+  it("Oracle substitution variables &name, &1 and &&name stay whole", () => {
+    const r = formatSql("select * from t where id = &id and b = &1 and c = &&x", {
+      dialect: "oracle",
+    });
+    expect(r.output).toContain("id = &id\n  AND b = &1\n  AND c = &&x");
+    expect(minifySql("select a from t where id=&id", { dialect: "oracle" }).output).toBe(
+      "select a from t where id = &id",
+    );
+  });
+});
+
+describe("BigQuery raw strings and table paths", () => {
+  // In a raw string a backslash escapes nothing, but the quote after it does not end it.
+  const raws = [
+    String.raw`r"\"a  b\""`,
+    String.raw`r'\'x  y\''`,
+    String.raw`rb"\"q  w\""`,
+    String.raw`r'''a \''' b  c'''`,
+    String.raw`R"\\"`,
+  ];
+  it("a backslash-quote pair inside r'…', r\"…\", rb\"…\" and r'''…''' stays in the string", () => {
+    for (const lit of raws) {
+      const sql = `select regexp_contains(s, ${lit}) as c, 1 as d from t`;
+      const f = formatSql(sql, { dialect: "bigquery" });
+      expect(f.valid).toBe(true);
+      expect(f.output).toContain(`regexp_contains(s, ${lit}) AS c`);
+      expect(minifySql(sql, { dialect: "bigquery" }).output).toBe(sql);
+    }
+  });
+
+  it("an unquoted project name with dashes stays one name in FROM and JOIN", () => {
+    const r = formatSql(
+      "select * from my-project-1.ds.events e join other-proj.ds.users u on u.id = e.uid where a-b > 1",
+      { dialect: "bigquery" },
+    );
+    expect(r.output).toContain("my-project-1.ds.events e");
+    expect(r.output).toContain("JOIN other-proj.ds.users u");
+    expect(r.output).toContain("a - b > 1");
+  });
+});
+
+describe("dialect clause words", () => {
+  it("SQLite and MySQL INSERT OR IGNORE / OR REPLACE / IGNORE INTO stay one clause", () => {
+    expect(formatSql("insert or ignore into t (a) values (1)", { dialect: "sqlite" }).output).toBe(
+      "INSERT OR IGNORE INTO\n  t (a)\nVALUES\n  (1)",
+    );
+    expect(formatSql("insert or replace into t (a) values (1)", { dialect: "sqlite" }).output).toBe(
+      "INSERT OR REPLACE INTO\n  t (a)\nVALUES\n  (1)",
+    );
+    expect(formatSql("insert ignore into t (a) values (1)", { dialect: "mysql" }).output).toBe(
+      "INSERT IGNORE INTO\n  t (a)\nVALUES\n  (1)",
+    );
+  });
+
+  it("Oracle START WITH / CONNECT BY PRIOR and FETCH FIRST start their own lines", () => {
+    expect(
+      formatSql(
+        "select id from emp start with mgr is null connect by prior id = mgr order by id fetch first 10 rows only",
+        { dialect: "oracle" },
+      ).output,
+    ).toBe(
+      [
+        "SELECT",
+        "  id",
+        "FROM",
+        "  emp",
+        "START WITH mgr IS NULL",
+        "CONNECT BY PRIOR id = mgr",
+        "ORDER BY",
+        "  id",
+        "FETCH FIRST 10 ROWS ONLY",
+      ].join("\n"),
+    );
+  });
+
+  it("FIRST, LAST, START and CONNECT alone are names and keep their case", () => {
+    expect(
+      formatSql("select first, last, start, connect from t order by a nulls last").output,
+    ).toBe("SELECT\n  first,\n  last,\n  start,\n  connect\nFROM\n  t\nORDER BY\n  a NULLS LAST");
+  });
+
+  it("ClickHouse PREWHERE and ARRAY JOIN are laid out as clauses", () => {
+    expect(
+      formatSql("select a from events array join arr prewhere d = 1 where x = 2", {
+        dialect: "mysql",
+      }).output,
+    ).toBe("SELECT\n  a\nFROM\n  events\n  ARRAY JOIN arr\nPREWHERE\n  d = 1\nWHERE\n  x = 2");
   });
 });

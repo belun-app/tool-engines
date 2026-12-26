@@ -171,3 +171,62 @@ describe("calculateStatistics", () => {
     expect(calculateStatisticsFromText("1,2,3,4").mean).toBe(2.5);
   });
 });
+
+describe("shape, precision and frequencies", () => {
+  it("matches Excel SKEW and KURT on Microsoft's documented example", () => {
+    // SKEW(3,4,5,2,3,4,5,6,4,7) = 0.359543, KURT(...) = -0.151799637
+    const r = calculateStatistics([3, 4, 5, 2, 3, 4, 5, 6, 4, 7]);
+    expect(r.skewness).toBeCloseTo(0.359543, 6);
+    expect(r.kurtosis).toBeCloseTo(-0.151799637, 9);
+  });
+
+  it("gives the standard error, the coefficient of variation and the sum of squares", () => {
+    const r = calculateStatistics([2, 4, 4, 4, 5, 5, 7, 9]);
+    expect(r.sumOfSquares).toBe(32);
+    expect(r.standardError).toBeCloseTo(Math.sqrt(32 / 7) / Math.sqrt(8), 12);
+    expect(r.coefficientOfVariation).toBeCloseTo(Math.sqrt(32 / 7) / 5, 12);
+    // A negative mean does not flip the sign of a spread measure.
+    const neg = calculateStatistics([-2, -4, -4, -4, -5, -5, -7, -9]);
+    expect(neg.coefficientOfVariation).toBeCloseTo(r.coefficientOfVariation ?? 0, 12);
+    expect(neg.skewness).toBeCloseTo(-(r.skewness ?? 0), 12);
+  });
+
+  it("leaves a measure empty when the data cannot define it", () => {
+    expect(calculateStatistics([5])).toMatchObject({
+      standardError: null,
+      coefficientOfVariation: null,
+      skewness: null,
+      kurtosis: null,
+    });
+    // Two values: a standard error, but no skewness (needs 3) and no kurtosis (needs 4).
+    expect(calculateStatistics([1, 3])).toMatchObject({ skewness: null, kurtosis: null });
+    expect(calculateStatistics([1, 2, 6]).skewness).not.toBeNull();
+    expect(calculateStatistics([1, 2, 6]).kurtosis).toBeNull();
+    // Mean 0: the coefficient of variation has no value.
+    expect(calculateStatistics([-1, 1]).coefficientOfVariation).toBeNull();
+    // Equal values, also equal only up to floating-point rounding: no shape.
+    expect(calculateStatistics([7, 7, 7, 7]).skewness).toBeNull();
+    expect(calculateStatistics([0.1, 0.1, 0.1, 0.1]).kurtosis).toBeNull();
+    expect(calculateStatistics([]).frequencies).toEqual([]);
+  });
+
+  it("counts every distinct value in ascending order", () => {
+    const r = calculateStatistics([3, 1, 3, 2, 3, 1]);
+    expect(r.frequencies).toEqual([
+      { value: 1, count: 2 },
+      { value: 2, count: 1 },
+      { value: 3, count: 3 },
+    ]);
+    expect(r.mode).toEqual([3]);
+    expect(r.modeFrequency).toBe(3);
+  });
+
+  it("reads and summarises 200,000 values quickly", () => {
+    const text = Array.from({ length: 200_000 }, (_, i) => ((i * 7919) % 1000) / 10).join("\n");
+    const start = performance.now();
+    const r = calculateStatistics(parseNumberInput(text).values);
+    expect(r.count).toBe(200_000);
+    expect(r.frequencies.length).toBe(1000);
+    expect(performance.now() - start).toBeLessThan(10_000);
+  });
+});
